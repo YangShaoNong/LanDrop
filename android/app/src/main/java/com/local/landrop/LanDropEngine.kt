@@ -1,0 +1,2174 @@
+package com.local.landrop
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import android.util.AtomicFile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.Proxy
+import java.security.MessageDigest
+import java.security.DigestInputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.net.ConnectException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import javax.net.ssl.HttpsURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URL
+import java.net.UnknownHostException
+import java.util.Collections
+import java.util.LinkedHashSet
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+class AuthException(message: String) : IOException(message)
+
+/**
+ * The always-on brain of the Android client. It is independent of the Mac /
+ * Windows app: it runs its own HTTPS transfer server and LAN beacon/listener,
+ * discovers nearby desktops, opens received files itself and serves files from
+ * its own shared box.
+ */
+class LanDropEngine private constructor(private val app: Context) {
+    companion object {
+        const val MAGIC = "LANDROP_DISCOVER_V1"
+        const val DISCOVERY_PORT = 8766
+        const val DEFAULT_HTTP_PORT = 8765
+        const val PREFS = "landrop_native"
+        const val PEER_TTL = 30_000L
+        const val MAX_HISTORY = 200
+        const val VERSION = "2.3.0"
+        const val DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024
+        const val MIN_CHUNK_SIZE = 64 * 1024
+        const val MAX_CHUNK_SIZE = 8 * 1024 * 1024
+        private const val MAX_RESUMABLE_SESSIONS = 64
+        private const val RESUMABLE_TTL_MS = 24L * 3600L * 1000L
+        private const val SPACE_MARGIN_BYTES = 16L * 1024L * 1024L
+        private const val PREF_CONFLICT_POLICY = "conflict_policy"
+        private const val MAX_HISTORY_BYTES = 4 * 1024 * 1024
+        private const val MAX_PEERS = 256
+        private val uploadIdPattern = Regex("[0-9a-f]{32}")
+        private val validConflictPolicies = setOf("rename", "overwrite", "skip")
+
+        @Volatile
+        private var instance: LanDropEngine? = null
+
+        fun get(context: Context): LanDropEngine =
+            instance ?: synchronized(this) {
+                instance ?: LanDropEngine(context.applicationContext).also { instance = it }
+            }
+    }
+
+    private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    internal val secureLink = SecureLink(app)
+    internal val trustStore = TrustStore(prefs)
+    private val resolver = app.contentResolver
+    val fileStore = FileStore(app)
+    private val executor = Executors.newFixedThreadPool(4)
+    private val lock = Any()
+    private val timeline = ArrayList<TimelineItem>()
+    private var nextId: Long = 1
+
+    /** Changes whenever UI-visible state changes. UI still polls progress while active. */
+    val version = AtomicLong(0)
+
+    private val peers = java.util.concurrent.ConcurrentHashMap<String, Peer>()
+    private val manualPeers: MutableSet<String> = Collections.synchronizedSet(
+        LinkedHashSet(prefs.getStringSet("manual_peers", emptySet()) ?: emptySet())
+    )
+
+    @Volatile private var selectedId: String = prefs.getString("selected_peer", "") ?: ""
+    @Volatile private var selectedUrl = prefs.getString("selected_url", "").orEmpty()
+    @Volatile private var selectedFingerprint = prefs.getString("selected_fingerprint", "").orEmpty()
+    @Volatile private var sharedCache: List<SharedFile> = emptyList()
+    @Volatile private var httpPort: Int = 0
+    @Volatile private var server: LanHttpServer? = null
+    @Volatile private var started = false
+    @Volatile private var nameCache: String = ""
+    @Volatile private var ipCache: List<String> = emptyList()
+    @Volatile private var ipCacheAt: Long = 0
+
+    val deviceId: String
+    val deviceName: String get() = nameCache
+    val fingerprint: String get() = secureLink.fingerprint
+    val port: Int get() = httpPort
+
+    private val connectivity = app.getSystemService(ConnectivityManager::class.java)
+    private data class Wifi(val network: Network, val links: LinkProperties, val gateway: String?)
+    @Volatile private var wifi: Wifi? = null
+    @Volatile private var receiver: DatagramSocket? = null
+    @Volatile private var generation = 0L
+    private val probePool = Executors.newFixedThreadPool(3)
+    private val outbound = ConcurrentHashMap.newKeySet<HttpsURLConnection>()
+    private val probing = ConcurrentHashMap.newKeySet<String>()
+    private val discovery = Executors.newSingleThreadScheduledExecutor()
+    private var periodic: java.util.concurrent.ScheduledFuture<*>? = null
+
+    private class SpeedTracker(initialBytes: Long = 0L) {
+        private var startAt = SystemClock.elapsedRealtime()
+        private var lastAt = startAt
+        private var startBytes = initialBytes
+        private var lastBytes = initialBytes
+        private var emaBps = 0.0
+
+        @Synchronized
+        fun reset(currentBytes: Long) {
+            val now = SystemClock.elapsedRealtime()
+            startAt = now
+            lastAt = now
+            startBytes = currentBytes
+            lastBytes = currentBytes
+            emaBps = 0.0
+        }
+
+        @Synchronized
+        fun update(currentBytes: Long, totalBytes: Long): Pair<Long, Long> {
+            val now = SystemClock.elapsedRealtime()
+            val dt = now - lastAt
+            if (dt >= 250L) {
+                val delta = (currentBytes - lastBytes).coerceAtLeast(0L)
+                val instant = (delta.toDouble() * 1000.0) / dt.toDouble()
+                emaBps = if (emaBps <= 0.0) instant else emaBps * 0.65 + instant * 0.35
+                lastAt = now
+                lastBytes = currentBytes
+            } else if (emaBps <= 0.0) {
+                val totalDt = now - startAt
+                val totalDelta = (currentBytes - startBytes).coerceAtLeast(0L)
+                if (totalDt >= 150L && totalDelta > 0L) {
+                    emaBps = (totalDelta.toDouble() * 1000.0) / totalDt.toDouble()
+                }
+            }
+            val bps = emaBps.toLong().coerceAtLeast(0L)
+            val remaining = (totalBytes - currentBytes).coerceAtLeast(0L)
+            val eta = if (bps > 0L && totalBytes > 0L) (remaining + bps - 1L) / bps else -1L
+            return Pair(bps, eta)
+        }
+    }
+
+    private class TransferControl {
+        val paused = AtomicBoolean(false)
+        val cancelled = AtomicBoolean(false)
+        val pauseLock = Object()
+        val uploadId = AtomicReference<String?>(null)
+        val activeConn = AtomicReference<HttpsURLConnection?>(null)
+    }
+
+    private data class UploadSession(
+        val uploadId: String,
+        val senderDeviceId: String,
+        val senderName: String,
+        val relPath: String,
+        val filename: String,
+        val mime: String?,
+        val size: Long,
+        val sha256: String,
+        val chunkSize: Int,
+        val totalChunks: Int,
+        var conflict: String,
+        val receivedChunks: MutableSet<Int>,
+        var createdAt: Long,
+        var updatedAt: Long,
+        var timelineId: Long = 0L,
+    )
+
+    private val activeTransfers = ConcurrentHashMap<Long, TransferControl>()
+    private val resumableLock = Any()
+    private val sessionLocks = ConcurrentHashMap<String, Any>()
+    private val receiveSpeedTrackers = ConcurrentHashMap<String, SpeedTracker>()
+    private val resumableTimelineIds = ConcurrentHashMap<String, Long>()
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = rescanNow()
+        override fun onAvailable(network: Network) = rescanNow()
+        override fun onLost(network: Network) = rescanNow()
+    }
+
+    init {
+        nameCache = prefs.getString("device_name", null)?.takeIf { it.isNotBlank() }
+            ?: defaultDeviceName()
+        if (prefs.contains("pin")) prefs.edit().remove("pin").apply()
+        if (prefs.getString("device_id", null).isNullOrBlank()) {
+            deviceId = UUID.randomUUID().toString().replace("-", "").take(12)
+            prefs.edit().putString("device_id", deviceId).apply()
+        } else {
+            deviceId = prefs.getString("device_id", "")!!
+        }
+        loadHistory()
+        refreshSharedCache(notify = false)
+        executor.execute { runCatching { cleanupExpiredResumableSessions() } }
+        resumeNetworking()
+    }
+
+    private fun defaultDeviceName(): String {
+        val model = Build.MODEL?.trim().orEmpty()
+        return if (model.isNotEmpty()) "Android · $model" else "Android 设备"
+    }
+
+    private fun bump() {
+        version.incrementAndGet()
+    }
+
+    private fun startServer() {
+        val candidate = LanHttpServer(this, DEFAULT_HTTP_PORT)
+        if (candidate.start()) {
+            server = candidate
+            httpPort = DEFAULT_HTTP_PORT
+        }
+    }
+
+    // ---------------- public device settings ----------------
+    fun setDeviceName(raw: String) {
+        val name = raw.trim().take(40).ifBlank { defaultDeviceName() }
+        nameCache = name
+        prefs.edit().putString("device_name", name).apply()
+        bump()
+        executor.execute { sendBeaconOnce() }
+    }
+
+    fun conflictPolicy(): String {
+        val saved = prefs.getString(PREF_CONFLICT_POLICY, "rename") ?: "rename"
+        return if (saved in validConflictPolicies) saved else "rename"
+    }
+
+    fun setConflictPolicy(policy: String) {
+        val clean = if (policy in validConflictPolicies) policy else "rename"
+        prefs.edit().putString(PREF_CONFLICT_POLICY, clean).apply()
+        bump()
+    }
+
+    fun pauseTransfer(itemId: Long) {
+        val ctrl = activeTransfers[itemId] ?: return
+        if (ctrl.cancelled.get()) return
+        ctrl.paused.set(true)
+        updateItem(itemId) {
+            if (it.status == "active") it.copy(status = "paused", speedBps = 0L, etaSec = -1L) else it
+        }
+    }
+
+    fun resumeTransfer(itemId: Long) {
+        val ctrl = activeTransfers[itemId] ?: return
+        if (ctrl.cancelled.get()) return
+        ctrl.paused.set(false)
+        synchronized(ctrl.pauseLock) { ctrl.pauseLock.notifyAll() }
+        updateItem(itemId) {
+            if (it.status == "paused") it.copy(status = "active") else it
+        }
+    }
+
+    fun cancelTransfer(itemId: Long) {
+        val ctrl = activeTransfers[itemId] ?: return
+        ctrl.cancelled.set(true)
+        ctrl.paused.set(false)
+        synchronized(ctrl.pauseLock) { ctrl.pauseLock.notifyAll() }
+        val conn = ctrl.activeConn.getAndSet(null)
+        if (conn != null) {
+            Thread({ runCatching { conn.disconnect() } }, "landrop-cancel-http").start()
+        }
+        updateItem(itemId, persist = true) {
+            if (it.status == "active" || it.status == "paused") {
+                it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
+            } else it
+        }
+    }
+
+    fun isTrusted(peer: Peer): Boolean = trustStore.find(peer.deviceId)?.fingerprint == peer.fingerprint
+
+    private fun Peer.matchesTarget(other: Peer): Boolean =
+        deviceId == other.deviceId && url == other.url && fingerprint == other.fingerprint
+
+    @Synchronized fun trustPeer(peer: Peer): Boolean {
+        val current = livePeers().firstOrNull { it.matchesTarget(peer) } ?: return false
+        if (current.deviceName != peer.deviceName || !trustStore.add(current)) return false
+        bump()
+        return true
+    }
+
+    @Synchronized fun revokeTrust(deviceId: String) {
+        trustStore.revoke(deviceId)
+        bump()
+    }
+
+    // ---------------- discovery ----------------
+    @Synchronized fun resumeNetworking() {
+        if (started) return
+        startServer()
+        started = true
+        val epoch = ++generation
+        Thread({ udpReceiveLoop(epoch) }, "landrop-udp-rx").apply { isDaemon = true; start() }
+        runCatching {
+            val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+            connectivity?.registerNetworkCallback(request, networkCallback)
+        }
+        var tick = 0
+        periodic = discovery.scheduleWithFixedDelay({
+            if (epoch == generation) {
+                runCatching { sendBeaconOnce() }
+                if (tick++ % 4 == 0) runCatching { refreshNetwork() }
+            }
+        }, 0, 2, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    @Synchronized fun pauseNetworking() {
+        started = false
+        generation++
+        periodic?.cancel(false)
+        runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
+        receiver?.close()
+        val pending = outbound.toList()
+        if (pending.isNotEmpty()) Thread({
+            pending.forEach { runCatching { it.disconnect() } }
+        }, "landrop-stop-http").start()
+        server?.stop()
+        server = null
+        httpPort = 0
+        peers.clear()
+        wifi = null
+        bump()
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try { Thread.sleep(ms) } catch (_: InterruptedException) {}
+    }
+
+    private fun udpReceiveLoop(epoch: Long) {
+        var socket: DatagramSocket? = null
+        while (epoch == generation && socket == null) {
+            try {
+                val s = DatagramSocket(null)
+                s.reuseAddress = true
+                s.broadcast = true
+                s.bind(InetSocketAddress(DISCOVERY_PORT))
+                s.soTimeout = 1000
+                socket = s
+            } catch (_: Throwable) {
+                sleepQuietly(2000)
+            }
+        }
+        val s = socket ?: return
+        synchronized(this) {
+            if (epoch != generation) { s.close(); return }
+            receiver = s
+        }
+        val buf = ByteArray(8192)
+        while (epoch == generation) {
+            try {
+                val packet = DatagramPacket(buf, buf.size)
+                s.receive(packet)
+                val obj = JSONObject(String(packet.data, packet.offset, packet.length, Charsets.UTF_8))
+                if (obj.optString("magic") != MAGIC) continue
+                val p = parsePeer(obj, packet.address?.hostAddress ?: "", "udp", null)
+                // Beacons are hints, not identities: obtain the certificate over TLS first.
+                if (p.deviceId == deviceId || packet.address !is Inet4Address || epoch != generation) continue
+                val old = peers[p.deviceId]
+                if (old != null && old.matchesTarget(p) &&
+                    SystemClock.elapsedRealtime() - old.lastSeen < 8_000L) continue
+                probe("${p.ip}:${p.port}", "udp", wifi)
+            } catch (_: SocketTimeoutException) {
+                // idle, keep listening
+            } catch (_: Throwable) {
+                // ignore malformed datagrams
+            }
+        }
+    }
+
+    private fun beaconAddresses(): Set<String> {
+        val out = LinkedHashSet<String>()
+        out += "255.255.255.255"
+        runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                if (nif.isUp && !nif.isLoopback) {
+                    nif.interfaceAddresses?.forEach { ia ->
+                        ia.broadcast?.hostAddress?.let { out += it }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun sendBeaconOnce() {
+        val port = httpPort
+        if (port == 0) return
+        val obj = infoJson().put("magic", MAGIC)
+        val bytes = obj.toString().toByteArray(Charsets.UTF_8)
+        val socket = DatagramSocket()
+        try {
+            socket.broadcast = true
+            for (addr in beaconAddresses()) {
+                try {
+                    socket.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(addr), DISCOVERY_PORT))
+                } catch (_: Throwable) {}
+            }
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    // A hotspot without Internet may not be the default network. Never probe a
+    // cellular or VPN gateway, a guessed subnet, or ports other than LanDrop's.
+    @Suppress("DEPRECATION")
+    private fun currentWifi(): Wifi? {
+        val cm = connectivity ?: return null
+        val active = cm.activeNetwork
+        for (network in cm.allNetworks.sortedByDescending { it == active }) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+            val links = cm.getLinkProperties(network) ?: continue
+            val gateway = links.routes.firstOrNull {
+                it.isDefaultRoute && it.gateway is Inet4Address && it.gateway?.isSiteLocalAddress == true
+            }?.gateway?.hostAddress
+            return Wifi(network, links, gateway)
+        }
+        return null
+    }
+
+    private fun Wifi.onLink(host: String): Boolean {
+        if (!host.matches(Regex("""(\d{1,3}\.){3}\d{1,3}"""))) return false
+        val address = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+        // RouteInfo.hasGateway() was only made public in API 29.
+        return address.isSiteLocalAddress && links.routes.any {
+            !it.isDefaultRoute && it.gateway?.isAnyLocalAddress != false && it.matches(address)
+        }
+    }
+
+    private fun refreshNetwork() {
+        val current = currentWifi()
+        synchronized(this) {
+            if (!started) return
+            val old = wifi
+            if (old?.network != current?.network || old?.gateway != current?.gateway ||
+                old?.links?.linkAddresses != current?.links?.linkAddresses) {
+                peers.clear()
+                ipCacheAt = 0
+                bump()
+            }
+            wifi = current
+        }
+        val now = SystemClock.elapsedRealtime()
+        peers.forEach { (id, peer) -> if (now - peer.lastSeen > PEER_TTL) peers.remove(id, peer) }
+        current?.gateway?.let { probe("$it:$DEFAULT_HTTP_PORT", "gateway", current) }
+        for (key in synchronized(manualPeers) { manualPeers.toList() }) probe(key, "manual", current)
+        // Only addresses the user explicitly selected are eligible for reconnection.
+        if (current != null) for (key in prefs.getStringSet("recent_peers", emptySet()).orEmpty()) {
+            if (current.onLink(key.substringBefore(':'))) probe(key, "recent", current)
+        }
+    }
+
+    private fun probe(key: String, source: String, current: Wifi?) {
+        val epoch = generation
+        val tag = "$epoch:${current?.network}:$key"
+        if (probing.size >= 48 || !probing.add(tag)) return
+        probePool.execute {
+            try {
+                if (!started || epoch != generation || current?.network != wifi?.network) return@execute
+                val uri = URI("https://$key")
+                val info = fetchInfo("https://$key/api/info", 1800, current)
+                val peer = parsePeer(info, uri.host ?: return@execute, source, uri.port)
+                synchronized(this) {
+                    if (epoch == generation && current?.network == wifi?.network &&
+                        current?.gateway == wifi?.gateway) recordPeer(peer)
+                }
+            } catch (_: Exception) {
+                // A normal router will not run LanDrop.
+            } finally { probing.remove(tag) }
+        }
+    }
+
+    private fun parsePeer(obj: JSONObject, fallbackIp: String, source: String, forcedPort: Int?): Peer {
+        fun label(key: String) = (obj.opt(key) as? String).orEmpty().take(128)
+            .trimEnd { it.isHighSurrogate() }
+            .filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }.trim()
+        val name = label("device_name")
+        val id = obj.opt("device_id") as? String ?: throw IOException("无效的设备 ID")
+        val ip = fallbackIp // Never let a beacon or info response redirect traffic.
+        val port = forcedPort ?: obj.optInt("http_port", 0)
+        val fingerprint = obj.opt("fingerprint") as? String ?: throw IOException("设备未提供指纹")
+        if (!id.matches(deviceIdPattern) || port !in 1..65535 || !fingerprint.matches(digestPattern) ||
+            name.isBlank() || obj.opt("secure") != true ||
+            obj.optInt("http_port") !in 1..65535) throw IOException("不是有效的 LanDrop 设备")
+        return Peer(
+            deviceId = id,
+            deviceName = name,
+            ip = ip,
+            port = port,
+            os = label("os"),
+            fingerprint = fingerprint,
+            source = source,
+        )
+    }
+
+    @Synchronized private fun recordPeer(raw: Peer) {
+        if (!started || raw.deviceId == deviceId || raw.ip.isBlank()) return
+        val now = SystemClock.elapsedRealtime()
+        val old = peers[raw.deviceId]
+        if (old == null && peers.size >= MAX_PEERS) return
+        if (old != null && old.url != raw.url && old.url == selectedUrl &&
+            now - old.lastSeen <= PEER_TTL) return
+        val updated = raw.copy(lastSeen = now)
+        peers[raw.deviceId] = updated
+        if (old?.copy(lastSeen = now, source = updated.source) != updated) bump()
+    }
+
+    private fun livePeers(): List<Peer> {
+        val now = SystemClock.elapsedRealtime()
+        return peers.values
+            .filter { now - it.lastSeen <= PEER_TTL }
+            .sortedWith(compareBy<Peer> { it.deviceName.lowercase(Locale.ROOT) }.thenBy { it.deviceId })
+    }
+
+    private fun chooseSelected(live: List<Peer>): Peer? =
+        live.firstOrNull { it.deviceId == selectedId && it.url == selectedUrl && it.fingerprint == selectedFingerprint }
+
+    fun selectedPeer(): Peer? = synchronized(lock) { chooseSelected(livePeers()) }
+
+    fun selectPeer(peer: Peer): Boolean = synchronized(lock) {
+        if (livePeers().none { it.matchesTarget(peer) }) return false
+        selectedId = peer.deviceId
+        selectedUrl = peer.url
+        selectedFingerprint = peer.fingerprint
+        val recent = prefs.getStringSet("recent_peers", emptySet()).orEmpty().toMutableList()
+        val key = peer.url.removePrefix("http://")
+        recent.remove(key)
+        recent.add(key)
+        prefs.edit().putString("selected_peer", selectedId).putString("selected_url", selectedUrl)
+            .putString("selected_fingerprint", selectedFingerprint)
+            .putStringSet("recent_peers", recent.takeLast(8).toSet()).apply()
+        bump()
+        true
+    }
+
+    fun rescanNow() {
+        discovery.execute {
+            if (started) {
+                runCatching { refreshNetwork() }
+                runCatching { sendBeaconOnce() }
+                bump()
+            }
+        }
+    }
+
+    fun addManualPeer(raw: String, callback: (Result<Peer>) -> Unit) {
+        val key = normalizeAuthority(raw)
+        if (key == null) {
+            callback(Result.failure(IllegalArgumentException("请输入“IP:端口”，例如 192.168.1.20:8765")))
+            return
+        }
+        executor.execute {
+            try {
+                val info = fetchInfo("https://$key/api/info", 4500)
+                val uri = URI("https://$key")
+                val host = uri.host ?: ""
+                val p = uri.port.takeIf { it > 0 } ?: DEFAULT_HTTP_PORT
+                val peer = parsePeer(info, host, "manual", p)
+                if (peer.deviceId == deviceId) throw IOException("这是本机的地址，请输入另一台设备的地址")
+                manualPeers.add(key)
+                prefs.edit().putStringSet("manual_peers", HashSet(manualPeers)).apply()
+                recordPeer(peer.copy(source = "manual"))
+                bump()
+                callback(Result.success(peer))
+            } catch (e: Exception) {
+                callback(Result.failure(e))
+            }
+        }
+    }
+
+    private fun normalizeAuthority(raw: String): String? {
+        var s = raw.trim()
+        if (s.isEmpty()) return null
+        if (!s.contains("://")) s = "https://$s"
+        return try {
+            val uri = URI(s)
+            if (uri.scheme != "http" && uri.scheme != "https") return null
+            val host = uri.host?.trim('[', ']')?.takeIf { it.isNotBlank() } ?: return null
+            val port = uri.port.takeIf { it in 1..65535 } ?: DEFAULT_HTTP_PORT
+            if (host.contains(':')) "[$host]:$port" else "$host:$port"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun localIps(): List<String> {
+        val now = System.currentTimeMillis()
+        if (now - ipCacheAt < 4000 && ipCache.isNotEmpty()) return ipCache
+        val found = ArrayList<Pair<Int, String>>()
+        runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                if (!nif.isUp || nif.isLoopback) return@forEach
+                val n = nif.name.lowercase(Locale.ROOT)
+                val score = when {
+                    n.startsWith("wlan") || n.startsWith("wifi") -> 0
+                    n.startsWith("eth") || n.startsWith("ap") -> 1
+                    n.startsWith("tun") || n.startsWith("ppp") || n.startsWith("rmnet") -> 9
+                    else -> 3
+                }
+                for (addr in nif.inetAddresses.toList()) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress &&
+                        addr.isSiteLocalAddress
+                    ) {
+                        val ip = addr.hostAddress ?: continue
+                        if (ip.startsWith("198.18.") || ip.startsWith("198.19.")) continue
+                        found += Pair(score, ip)
+                    }
+                }
+            }
+        }
+        val result = found.distinctBy { it.second }.sortedBy { it.first }.map { it.second }
+        ipCache = result
+        ipCacheAt = now
+        return result
+    }
+
+    // ---------------- shared snapshot ----------------
+    private fun refreshSharedCache(notify: Boolean = true) {
+        sharedCache = runCatching { fileStore.listShared() }.getOrDefault(emptyList())
+        if (notify) bump()
+    }
+
+    fun refreshShared() = refreshSharedCache()
+
+    fun importToShared(uris: List<Uri>, callback: (Int, String?) -> Unit) {
+        executor.execute {
+            var ok = 0
+            var lastError: String? = null
+            for (uri in uris) {
+                try {
+                    fileStore.importToShared(uri)
+                    ok++
+                } catch (e: Exception) {
+                    lastError = e.message ?: "导入失败"
+                }
+            }
+            refreshSharedCache()
+            callback(ok, lastError)
+        }
+    }
+
+    fun deleteShared(relPath: String): Boolean {
+        val ok = fileStore.deleteShared(relPath)
+        if (ok) refreshSharedCache()
+        return ok
+    }
+
+    fun uiState(): UiState {
+        val currentPeers = livePeers()
+        val selected = synchronized(lock) { chooseSelected(currentPeers)?.deviceId }
+        val selfIps = localIps()
+        val copy: List<TimelineItem>
+        synchronized(lock) { copy = timeline.toList() }
+        return UiState(
+            deviceId = deviceId,
+            deviceName = nameCache,
+            ip = selfIps.firstOrNull() ?: "0.0.0.0",
+            port = httpPort,
+            discoveryPort = DISCOVERY_PORT,
+            fingerprint = fingerprint,
+            trusted = trustStore.list(),
+            peers = currentPeers,
+            selectedPeerId = selected,
+            timeline = copy,
+            shared = sharedCache.toList(),
+        )
+    }
+
+    // ---------------- timeline persistence ----------------
+    private fun historyFile() = File(app.filesDir, "history.json")
+
+    private fun loadHistory() {
+        try {
+            val bytes = AtomicFile(historyFile()).openRead().use { input ->
+                if (input.channel.size() > 2 * MAX_HISTORY_BYTES) return
+                input.readBytes()
+            }
+            val arr = JSONObject(String(bytes, Charsets.UTF_8)).optJSONArray("items") ?: JSONArray()
+            var maxId = 0L
+            for (i in maxOf(0, arr.length() - MAX_HISTORY) until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                var status = o.optString("status", "done")
+                var error = o.optString("error", "")
+                if (status == "active" || status == "paused") {
+                    status = "error"
+                    error = "上次传输被中断"
+                }
+                val item = TimelineItem(
+                    id = o.optLong("id", 0),
+                    type = o.optString("type", "file"),
+                    direction = o.optString("direction", "received"),
+                    peer = o.optString("peer", ""),
+                    text = o.optString("text", ""),
+                    filename = o.optString("filename", ""),
+                    total = o.optLong("total", 0),
+                    bytes = o.optLong("bytes", 0),
+                    status = status,
+                    error = error,
+                    timestamp = o.optLong("timestamp", System.currentTimeMillis()),
+                    savedUri = o.optString("savedUri", ""),
+                    savedPath = o.optString("savedPath", ""),
+                    skipped = o.optBoolean("skipped", false),
+                )
+                if (item.id > maxId) maxId = item.id
+                timeline.add(item)
+            }
+            while (timeline.size > MAX_HISTORY) timeline.removeAt(0)
+            nextId = maxOf(maxId + 1, timeline.size.toLong() + 1)
+        } catch (_: Throwable) {
+            // A corrupt history file must not stop the transfer service.
+        }
+    }
+
+    private fun itemJson(it: TimelineItem): JSONObject = JSONObject()
+        .put("id", it.id).put("type", it.type).put("direction", it.direction)
+        .put("peer", it.peer).put("text", it.text).put("filename", it.filename)
+        .put("total", it.total).put("bytes", it.bytes).put("status", it.status)
+        .put("error", it.error).put("timestamp", it.timestamp)
+        .put("savedUri", it.savedUri).put("savedPath", it.savedPath)
+        .put("skipped", it.skipped)
+
+    // Bound serialized history even for large clipboard messages. Keep the newest
+    // records and replace the file only after every byte was written successfully.
+    private fun boundedHistory(): List<ByteArray> {
+        var remaining = MAX_HISTORY_BYTES - 12 // {"items":[]}
+        val records = ArrayList<ByteArray>()
+        for (item in timeline.asReversed()) {
+            val bytes = itemJson(item).toString().toByteArray(Charsets.UTF_8)
+            if (bytes.size + 1 > remaining) break
+            records.add(bytes)
+            remaining -= bytes.size + 1
+        }
+        while (timeline.size > records.size) timeline.removeAt(0)
+        return records.asReversed()
+    }
+
+    private fun persistHistoryLocked() {
+        val file = AtomicFile(historyFile())
+        try {
+            val records = boundedHistory()
+            val out = file.startWrite()
+            try {
+                out.write("{\"items\":[".toByteArray())
+                records.forEachIndexed { i, record ->
+                    if (i > 0) out.write(','.code)
+                    out.write(record)
+                }
+                out.write("]}".toByteArray())
+                file.finishWrite(out)
+            } catch (e: Exception) {
+                file.failWrite(out)
+            }
+        } catch (_: Exception) {
+            // History failure must not abort an otherwise successful transfer.
+        }
+    }
+
+    private fun addItem(item: TimelineItem): TimelineItem {
+        val withId: TimelineItem
+        synchronized(lock) {
+            withId = item.copy(id = nextId++)
+            timeline.add(withId)
+            while (timeline.size > MAX_HISTORY) timeline.removeAt(0)
+            persistHistoryLocked()
+        }
+        bump()
+        return withId
+    }
+
+    private fun updateItem(id: Long, persist: Boolean = false, transform: (TimelineItem) -> TimelineItem) {
+        synchronized(lock) {
+            val idx = timeline.indexOfFirst { it.id == id }
+            if (idx < 0) return
+            val old = timeline[idx]
+            val next = transform(old)
+            timeline[idx] = next
+            if (persist || (next.status != "active" && next.status != "paused")) persistHistoryLocked()
+        }
+        bump()
+    }
+
+    private fun failItem(id: Long, message: String) {
+        updateItem(id, persist = true) { it.copy(status = "error", error = message, bytes = 0) }
+    }
+
+    // ---------------- HTTPS helpers ----------------
+    private fun connection(raw: String, expected: String?, route: Wifi?): HttpsURLConnection {
+        if (!started) throw IOException("后台传输已暂停，请重新打开 LanDrop")
+        val url = URL(raw)
+        require(url.protocol == "https" && (expected != null || url.file == "/api/info"))
+        val network = route?.takeIf { url.host == it.gateway || it.onLink(url.host) }?.network
+        val conn = network?.openConnection(url, Proxy.NO_PROXY) ?: url.openConnection(Proxy.NO_PROXY)
+        return (conn as HttpsURLConnection).apply {
+            secureLink.configure(this, expected)
+            instanceFollowRedirects = false
+            useCaches = false
+            setRequestProperty("Accept-Encoding", "identity")
+            synchronized(this@LanDropEngine) {
+                if (!started) throw IOException("后台传输已暂停")
+                outbound.add(this)
+            }
+        }
+    }
+
+    private fun release(conn: HttpsURLConnection) {
+        outbound.remove(conn)
+        runCatching { conn.disconnect() }
+    }
+
+    private fun readStreamText(stream: InputStream?, limit: Int = 2_000_000): String {
+        if (stream == null) return ""
+        return stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val text = StringBuilder()
+            val buf = CharArray(4096)
+            while (true) {
+                val n = reader.read(buf)
+                if (n < 0) break
+                if (text.length + n > limit) throw IOException("设备响应过大")
+                text.append(buf, 0, n)
+            }
+            text.toString()
+        }
+    }
+
+    private fun authenticated(peer: Peer, method: String, path: String): HttpsURLConnection {
+        val route = wifi
+        val expected = trustStore.find(peer.deviceId)?.fingerprint
+        if (expected == null || expected != peer.fingerprint) throw AuthException("请先核对指纹并信任此设备")
+        val challenge = connection("${peer.endpoint}/api/challenge", expected, route)
+        val nonce = try {
+            challenge.connectTimeout = 3500
+            challenge.readTimeout = 3500
+            challenge.requestMethod = "GET"
+            if (challenge.responseCode != 200) throw AuthException("无法获取设备验证请求")
+            JSONObject(readStreamText(challenge.inputStream, 4096)).getString("nonce")
+        } finally {
+            release(challenge)
+        }
+        if (!nonce.matches(digestPattern)) throw AuthException("无效的设备验证请求")
+        val signature = secureLink.sign(signedRequest(expected, deviceId, nonce, method, path))
+        if (!isTrusted(peer) || wifi?.network != route?.network) throw AuthException("设备或网络已变化，请重新选择")
+        return connection(peer.endpoint + path, expected, route).apply {
+            requestMethod = method
+            setRequestProperty("X-LD-Id", deviceId)
+            setRequestProperty("X-LD-Cert", secureLink.certificate)
+            setRequestProperty("X-LD-Nonce", nonce)
+            setRequestProperty("X-LD-Signature", signature)
+        }
+    }
+
+    private fun errorFromResponse(body: String, fallback: String): String {
+        if (body.isBlank()) return fallback
+        return runCatching {
+            val o = JSONObject(body)
+            val e = o.optString("error", "").ifBlank { o.optString("message", "") }
+            e.take(512).trimEnd { it.isHighSurrogate() }.ifBlank { fallback }
+        }.getOrDefault(fallback)
+    }
+
+    private fun friendly(e: Throwable): String = when (e) {
+        is javax.net.ssl.SSLException -> "安全连接失败，请重新核对设备指纹"
+        is SocketTimeoutException -> "连接超时，对方可能已离开"
+        is ConnectException -> "无法连接，对方可能已离开"
+        is UnknownHostException -> "找不到对方设备地址"
+        else -> e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+    }
+
+    private fun fetchInfo(url: String, timeoutMs: Int, route: Wifi? = wifi): JSONObject {
+        val conn = connection(url, null, route)
+        conn.connectTimeout = minOf(timeoutMs, 6000)
+        conn.readTimeout = timeoutMs
+        conn.requestMethod = "GET"
+        conn.setRequestProperty("X-LD-Discover", deviceId)
+        conn.setRequestProperty("Accept", "application/json")
+        try {
+            val code = conn.responseCode
+            if (code != 200) throw IOException("设备信息请求失败：$code")
+            val cert = conn.serverCertificates.first().encoded
+            val actual = MessageDigest.getInstance("SHA-256").digest(cert).toHexStringLower()
+            val info = JSONObject(readStreamText(conn.inputStream, 65536))
+            if (info.opt("fingerprint") != actual || actual == fingerprint) {
+                throw AuthException("设备证书指纹不匹配或地址指向本机")
+            }
+            return info
+        } finally {
+            release(conn)
+        }
+    }
+
+    private fun postJson(peer: Peer, path: String, body: JSONObject): JSONObject {
+        val conn = authenticated(peer, "POST", path)
+        conn.connectTimeout = 5000
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.readTimeout = 15000
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        try {
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+            if (code == 401 || code == 403) throw AuthException(errorFromResponse(text, "请在对方设备核对指纹并信任本机"))
+            if (code !in 200..299) throw IOException(errorFromResponse(text, "服务器返回 $code"))
+            return JSONObject(text).also { if (it.opt("ok") != true) throw IOException("对方未确认接收") }
+        } finally {
+            release(conn)
+        }
+    }
+
+    fun probeTrust(peer: Peer, callback: (Result<Unit>) -> Unit) {
+        executor.execute {
+            callback(runCatching {
+                val conn = authenticated(peer, "GET", "/api/auth-check")
+                try {
+                    conn.connectTimeout = 3500
+                    conn.readTimeout = 3500
+                    when (val code = conn.responseCode) {
+                        200 -> Unit
+                        401, 403 -> throw AuthException("请在对方设备核对指纹并信任本机")
+                        else -> throw IOException("服务器返回 $code")
+                    }
+                } finally {
+                    release(conn)
+                }
+            })
+        }
+    }
+
+    private fun checkDigest(expected: String?, actual: String) {
+        if (expected != actual) throw IOException("文件 SHA-256 校验失败")
+    }
+
+    // ---------------- outgoing text/files ----------------
+    fun sendText(peer: Peer, text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty() || clean.length > MAX_JSON_BODY) return false
+        val body = JSONObject().put("text", clean).put("sender", nameCache).put("direction", "received")
+        if (body.toString().toByteArray().size > MAX_JSON_BODY) return false
+        val item = addItem(
+            TimelineItem(
+                id = 0, type = "text", direction = "sent", peer = peer.deviceName,
+                text = clean, status = "active",
+            )
+        )
+        executor.execute {
+            try {
+                postJson(peer, "/api/clipboard", body)
+                updateItem(item.id, persist = true) { it.copy(status = "done") }
+            } catch (e: Exception) {
+                updateItem(item.id, persist = true) {
+                    it.copy(status = "error", error = "发送失败：${friendly(e)}")
+                }
+            }
+        }
+        return true
+    }
+
+    private fun postJsonRaw(
+        peer: Peer,
+        path: String,
+        body: JSONObject,
+        ctrl: TransferControl? = null,
+        readTimeoutMs: Int = 15_000,
+    ): Pair<Int, String> {
+        val conn = authenticated(peer, "POST", path)
+        ctrl?.activeConn?.set(conn)
+        conn.connectTimeout = 5000
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.readTimeout = readTimeoutMs
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        return try {
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+            Pair(code, text)
+        } finally {
+            ctrl?.activeConn?.compareAndSet(conn, null)
+            release(conn)
+        }
+    }
+
+    private fun readChunkBytes(uri: Uri, temp: File?, offset: Long, length: Int): ByteArray {
+        if (length == 0) return ByteArray(0)
+        val buf = ByteArray(length)
+        if (temp != null) {
+            RandomAccessFile(temp, "r").use { raf ->
+                raf.seek(offset)
+                raf.readFully(buf)
+            }
+            return buf
+        }
+        val viaPfd = runCatching {
+            resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                FileInputStream(pfd.fileDescriptor).use { fis ->
+                    val ch = fis.channel
+                    ch.position(offset)
+                    var readTotal = 0
+                    while (readTotal < length) {
+                        val n = fis.read(buf, readTotal, length - readTotal)
+                        if (n < 0) throw EOFException("文件读取不完整")
+                        readTotal += n
+                    }
+                }
+                true
+            } ?: false
+        }.getOrDefault(false)
+        if (viaPfd) return buf
+
+        val ins = resolver.openInputStream(uri) ?: throw IOException("无法读取文件")
+        ins.use { stream ->
+            var skipped = 0L
+            val skipBuf = ByteArray(64 * 1024)
+            while (skipped < offset) {
+                val s = stream.skip(offset - skipped)
+                if (s > 0) {
+                    skipped += s
+                } else {
+                    val want = minOf(skipBuf.size.toLong(), offset - skipped).toInt()
+                    val n = stream.read(skipBuf, 0, want)
+                    if (n < 0) throw EOFException("文件读取不完整")
+                    skipped += n
+                }
+            }
+            var readTotal = 0
+            while (readTotal < length) {
+                val n = stream.read(buf, readTotal, length - readTotal)
+                if (n < 0) throw EOFException("文件读取不完整")
+                readTotal += n
+            }
+        }
+        return buf
+    }
+
+    private fun sendCancelRemote(peer: Peer, uploadId: String?) {
+        if (uploadId.isNullOrBlank()) return
+        runCatching {
+            postJsonRaw(peer, "/api/upload/cancel", JSONObject().put("upload_id", uploadId), readTimeoutMs = 5000)
+        }
+    }
+
+    private fun sendFileResumable(
+        peer: Peer,
+        uri: Uri,
+        temp: File?,
+        name: String,
+        total: Long,
+        expectedSha: String,
+        itemId: Long,
+        ctrl: TransferControl,
+        epoch: Long,
+    ): Boolean {
+        val initBody = JSONObject()
+            .put("rel_path", name)
+            .put("filename", name)
+            .put("size", total)
+            .put("sha256", expectedSha)
+            .put("chunk_size", DEFAULT_CHUNK_SIZE)
+            .put("conflict", conflictPolicy())
+        val (initCode, initText) = postJsonRaw(peer, "/api/upload/init", initBody, ctrl, readTimeoutMs = 15_000)
+        if (initCode == 404) return false
+        if (initCode == 401 || initCode == 403) {
+            throw AuthException(errorFromResponse(initText, "请在对方设备核对指纹并信任本机"))
+        }
+        if (initCode == 507) {
+            throw IOException(errorFromResponse(initText, "接收端磁盘空间不足"))
+        }
+        if (initCode !in 200..299) {
+            throw IOException(errorFromResponse(initText, "服务器返回 $initCode"))
+        }
+        val initResp = JSONObject(initText)
+        if (!initResp.optBoolean("ok", false)) {
+            throw IOException(errorFromResponse(initText, "对方拒绝初始化上传"))
+        }
+        val uploadId = initResp.optString("upload_id", "")
+        if (uploadId.isBlank()) throw IOException("对方未返回有效的 upload_id")
+        ctrl.uploadId.set(uploadId)
+
+        if (initResp.optBoolean("skipped", false)) {
+            updateItem(itemId, persist = true) {
+                it.copy(status = "done", bytes = total, total = total, speedBps = 0L, etaSec = 0L, skipped = true, error = "")
+            }
+            return true
+        }
+
+        val chunkSize = initResp.optInt("chunk_size", DEFAULT_CHUNK_SIZE).coerceIn(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE)
+        val totalChunks = initResp.optInt(
+            "total_chunks",
+            if (total == 0L) 0 else ((total + chunkSize.toLong() - 1L) / chunkSize.toLong()).toInt(),
+        )
+        val receivedSet = HashSet<Int>()
+        val recArr = initResp.optJSONArray("received_chunks")
+        if (recArr != null) {
+            for (i in 0 until recArr.length()) {
+                val idx = recArr.optInt(i, -1)
+                if (idx >= 0) receivedSet.add(idx)
+            }
+        }
+        var receivedBytes = initResp.optLong("received_bytes", 0L).coerceIn(0L, total)
+        updateItem(itemId) { it.copy(resumable = true, bytes = receivedBytes) }
+        val speedTracker = SpeedTracker(receivedBytes)
+
+        for (chunkIndex in 0 until totalChunks) {
+            if (chunkIndex in receivedSet) continue
+            while (true) {
+                if (ctrl.cancelled.get()) {
+                    sendCancelRemote(peer, uploadId)
+                    updateItem(itemId, persist = true) {
+                        it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
+                    }
+                    return true
+                }
+                if (generation != epoch) throw IOException("后台传输已暂停")
+                if (ctrl.paused.get()) {
+                    updateItem(itemId) { it.copy(status = "paused", speedBps = 0L, etaSec = -1L) }
+                    synchronized(ctrl.pauseLock) {
+                        while (ctrl.paused.get() && !ctrl.cancelled.get() && generation == epoch) {
+                            try { ctrl.pauseLock.wait(250) } catch (_: InterruptedException) {}
+                        }
+                    }
+                    if (ctrl.cancelled.get()) continue
+                    if (generation != epoch) throw IOException("后台传输已暂停")
+                    speedTracker.reset(receivedBytes)
+                    updateItem(itemId) { it.copy(status = "active") }
+                    continue
+                }
+
+                val offset = chunkIndex.toLong() * chunkSize.toLong()
+                val expectedLen = minOf(chunkSize.toLong(), total - offset).toInt()
+                val chunkBytes = readChunkBytes(uri, temp, offset, expectedLen)
+                val chunkSha = MessageDigest.getInstance("SHA-256").digest(chunkBytes).toHexStringLower()
+
+                var chunkDone = false
+                var lastErr: Exception? = null
+                for (attempt in 0 until 3) {
+                    if (ctrl.cancelled.get() || ctrl.paused.get() || generation != epoch) break
+                    var chunkConn: HttpsURLConnection? = null
+                    try {
+                        chunkConn = authenticated(peer, "POST", "/api/upload/chunk").apply {
+                            connectTimeout = 6000
+                            readTimeout = 60_000
+                            requestMethod = "POST"
+                            doOutput = true
+                            setRequestProperty("Content-Type", "application/octet-stream")
+                            setRequestProperty("X-Upload-Id", uploadId)
+                            setRequestProperty("X-Chunk-Index", chunkIndex.toString())
+                            setRequestProperty("X-Chunk-SHA256", chunkSha)
+                            setFixedLengthStreamingMode(chunkBytes.size)
+                        }
+                        ctrl.activeConn.set(chunkConn)
+                        chunkConn.outputStream.use { out ->
+                            out.write(chunkBytes)
+                            out.flush()
+                        }
+                        val code = chunkConn.responseCode
+                        val resp = readStreamText(if (code in 200..299) chunkConn.inputStream else chunkConn.errorStream)
+                        if (code == 401 || code == 403) {
+                            throw AuthException(errorFromResponse(resp, "请在对方设备核对指纹并信任本机"))
+                        }
+                        if (code in 200..299) {
+                            val obj = JSONObject(resp)
+                            if (!obj.optBoolean("ok", true)) {
+                                throw IOException(errorFromResponse(resp, "分块上传未被确认"))
+                            }
+                            receivedBytes = obj.optLong("received_bytes", receivedBytes + expectedLen).coerceIn(0L, total)
+                            val (bps, eta) = speedTracker.update(receivedBytes, total)
+                            val rb = receivedBytes
+                            updateItem(itemId) { it.copy(bytes = rb, speedBps = bps, etaSec = eta) }
+                            chunkDone = true
+                            break
+                        }
+                        lastErr = IOException(errorFromResponse(resp, "分块上传失败：$code"))
+                    } catch (e: AuthException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastErr = e
+                    } finally {
+                        chunkConn?.let {
+                            ctrl.activeConn.compareAndSet(it, null)
+                            release(it)
+                        }
+                    }
+                    if (!chunkDone && attempt < 2 && !ctrl.cancelled.get() && !ctrl.paused.get() && generation == epoch) {
+                        sleepQuietly(500L shl attempt)
+                    }
+                }
+                if (chunkDone) break
+                if (ctrl.cancelled.get() || ctrl.paused.get()) continue
+                if (generation != epoch) throw IOException("后台传输已暂停")
+                throw lastErr ?: IOException("分块上传失败")
+            }
+        }
+
+        if (ctrl.cancelled.get()) {
+            sendCancelRemote(peer, uploadId)
+            updateItem(itemId, persist = true) {
+                it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
+            }
+            return true
+        }
+        if (generation != epoch) throw IOException("后台传输已暂停")
+
+        val (compCode, compText) = postJsonRaw(
+            peer,
+            "/api/upload/complete",
+            JSONObject().put("upload_id", uploadId),
+            ctrl,
+            readTimeoutMs = 120_000,
+        )
+        if (compCode == 401 || compCode == 403) {
+            throw AuthException(errorFromResponse(compText, "请在对方设备核对指纹并信任本机"))
+        }
+        if (compCode !in 200..299) {
+            throw IOException(errorFromResponse(compText, "完成上传失败：$compCode"))
+        }
+        val receipt = JSONObject(compText)
+        if (!receipt.optBoolean("ok", false)) {
+            throw IOException(errorFromResponse(compText, "对方未确认接收"))
+        }
+        val skipped = receipt.optBoolean("skipped", false)
+        if (!skipped) {
+            checkDigest(expectedSha, receipt.optString("sha256", ""))
+        }
+        updateItem(itemId, persist = true) {
+            it.copy(
+                status = "done", bytes = total, total = total,
+                speedBps = 0L, etaSec = 0L, skipped = skipped, error = "",
+            )
+        }
+        return true
+    }
+
+    private fun sendFileLegacy(
+        peer: Peer,
+        uri: Uri,
+        temp: File?,
+        name: String,
+        total: Long,
+        expected: String,
+        itemId: Long,
+        ctrl: TransferControl,
+        epoch: Long,
+    ) {
+        var conn: HttpsURLConnection? = null
+        try {
+            val hash = MessageDigest.getInstance("SHA-256")
+            conn = authenticated(peer, "POST", "/api/upload").apply {
+                setRequestProperty("X-Content-SHA256", expected)
+                connectTimeout = 6000
+                readTimeout = 60_000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", fileStore.mimeOfUri(uri, name))
+                setRequestProperty("X-Filename", Uri.encode(name))
+                setRequestProperty("X-Relative-Path", Uri.encode(name))
+                setRequestProperty("X-Sender", Uri.encode(nameCache))
+                setFixedLengthStreamingMode(total)
+            }
+            ctrl.activeConn.set(conn)
+            val input = if (temp != null) temp.inputStream()
+            else resolver.openInputStream(uri) ?: throw IOException("无法读取文件")
+            var sent = 0L
+            val speedTracker = SpeedTracker(0L)
+            DigestInputStream(input, hash).use { ins ->
+                conn.outputStream.use { out ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        if (ctrl.cancelled.get()) throw IOException("已取消")
+                        if (generation != epoch) throw IOException("后台传输已暂停")
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        out.write(buf, 0, n)
+                        sent += n
+                        val s = sent
+                        val (bps, eta) = speedTracker.update(s, total)
+                        updateItem(itemId) { it.copy(bytes = s, speedBps = bps, etaSec = eta) }
+                    }
+                    out.flush()
+                }
+            }
+            if (sent != total) throw IOException("文件读取不完整（已读取 ${formatSize(sent)}）")
+            val code = conn.responseCode
+            val resp = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+            if (code == 401 || code == 403) {
+                throw AuthException(errorFromResponse(resp, "请在对方设备核对指纹并信任本机"))
+            }
+            if (code !in 200..299) throw IOException(errorFromResponse(resp, "服务器返回 $code"))
+            checkDigest(expected, hash.digest().toHexStringLower())
+            val receipt = JSONObject(resp)
+            if (!receipt.optBoolean("ok", true)) throw IOException("对方未确认接收")
+            checkDigest(expected, receipt.optString("sha256", ""))
+            updateItem(itemId, persist = true) {
+                it.copy(status = "done", bytes = total, total = total, speedBps = 0L, etaSec = 0L, error = "")
+            }
+        } finally {
+            conn?.let {
+                ctrl.activeConn.compareAndSet(it, null)
+                release(it)
+            }
+        }
+    }
+
+    fun sendFiles(peer: Peer, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val epoch = generation
+        executor.execute {
+            for (uri in uris) {
+                if (epoch != generation) break
+                var item: TimelineItem? = null
+                var name = "文件"
+                var temp: File? = null
+                val ctrl = TransferControl()
+                try {
+                    fileStore.requireExternalDocument(uri)
+                    name = fileStore.safeName(fileStore.displayName(uri))
+                    val hash = MessageDigest.getInstance("SHA-256")
+                    var total = fileStore.sizeOf(uri)
+                    item = addItem(
+                        TimelineItem(
+                            id = 0, type = "file", direction = "sent", peer = peer.deviceName,
+                            filename = name, total = total.coerceAtLeast(0), bytes = 0, status = "active",
+                        )
+                    )
+                    activeTransfers[item.id] = ctrl
+                    if (total < 0) temp = File(app.cacheDir, "upload_${UUID.randomUUID()}")
+                    val inp = resolver.openInputStream(uri) ?: throw IOException("无法读取文件")
+                    var measured = 0L
+                    DigestInputStream(inp, hash).use { stream ->
+                        temp?.outputStream().use { cache ->
+                            val buf = ByteArray(128 * 1024)
+                            while (true) {
+                                if (ctrl.cancelled.get()) break
+                                if (generation != epoch) throw IOException("后台传输已暂停")
+                                val n = stream.read(buf)
+                                if (n < 0) break
+                                cache?.write(buf, 0, n)
+                                measured += n
+                            }
+                        }
+                    }
+                    if (ctrl.cancelled.get()) {
+                        updateItem(item.id, persist = true) {
+                            it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
+                        }
+                        continue
+                    }
+                    if (total >= 0 && total != measured) throw IOException("文件长度已变化，请重新选择")
+                    total = measured
+                    updateItem(item.id) { it.copy(total = measured) }
+                    val expected = hash.digest().toHexStringLower()
+                    if (generation != epoch) throw IOException("后台传输已暂停")
+
+                    val usedResumable = sendFileResumable(
+                        peer = peer, uri = uri, temp = temp, name = name,
+                        total = total, expectedSha = expected, itemId = item.id,
+                        ctrl = ctrl, epoch = epoch,
+                    )
+                    if (!usedResumable) {
+                        sendFileLegacy(
+                            peer = peer, uri = uri, temp = temp, name = name,
+                            total = total, expected = expected, itemId = item.id,
+                            ctrl = ctrl, epoch = epoch,
+                        )
+                    }
+                } catch (e: Exception) {
+                    val existing = item
+                    if (ctrl.cancelled.get()) {
+                        sendCancelRemote(peer, ctrl.uploadId.get())
+                        if (existing != null) {
+                            updateItem(existing.id, persist = true) {
+                                it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
+                            }
+                        }
+                    } else {
+                        val msg = if (e is AuthException) "发送失败：${e.message ?: "请在对方设备核对指纹并信任本机"}" else "发送失败：${friendly(e)}"
+                        if (existing != null) {
+                            updateItem(existing.id, persist = true) {
+                                it.copy(status = "error", error = msg, speedBps = 0L, etaSec = -1L)
+                            }
+                        } else {
+                            addItem(
+                                TimelineItem(
+                                    id = 0, type = "file", direction = "sent", peer = peer.deviceName,
+                                    filename = name,
+                                    status = "error", error = msg,
+                                )
+                            )
+                        }
+                    }
+                } finally {
+                    item?.let { activeTransfers.remove(it.id) }
+                    runCatching { temp?.delete() }
+                }
+            }
+        }
+    }
+
+    // ---------------- outgoing shared-box downloads ----------------
+    fun fetchRemoteShared(peer: Peer, callback: (Result<List<SharedFile>>) -> Unit) {
+        executor.execute {
+            try {
+                val conn = authenticated(peer, "GET", "/api/shared")
+                conn.connectTimeout = 5000
+                conn.readTimeout = 7000
+                conn.requestMethod = "GET"
+                conn.setRequestProperty("Accept", "application/json")
+                try {
+                    val code = conn.responseCode
+                    val body = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+                    if (code == 401 || code == 403) {
+                        throw AuthException(errorFromResponse(body, "请在对方设备核对指纹并信任本机"))
+                    }
+                    if (code !in 200..299) throw IOException(errorFromResponse(body, "服务器返回 $code"))
+                    val arr = JSONObject(body).optJSONArray("files") ?: JSONArray()
+                    val out = ArrayList<SharedFile>()
+                    for (i in 0 until minOf(arr.length(), 500)) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val rel = o.optString("rel_path", "").ifBlank { o.optString("name", "") }
+                        if (rel.isBlank() || rel.length > 4096 || rel.any { it.isISOControl() }) continue
+                        val size = o.optLong("size", -1)
+                        if (size < 0) continue
+                        out += SharedFile(
+                            name = fileStore.safeName(rel),
+                            relPath = rel,
+                            size = size,
+                            mtime = o.optLong("mtime", 0),
+                        )
+                    }
+                    callback(Result.success(out))
+                } finally {
+                    release(conn)
+                }
+            } catch (e: Exception) {
+                callback(Result.failure(e))
+            }
+        }
+    }
+
+    fun downloadShared(peer: Peer, file: SharedFile) {
+        val item = addItem(
+            TimelineItem(
+                id = 0, type = "file", direction = "received", peer = peer.deviceName,
+                filename = file.name, total = file.size, bytes = 0, status = "active",
+            )
+        )
+        executor.execute {
+            var target: FileStore.IncomingTarget? = null
+            var conn: HttpsURLConnection? = null
+            try {
+                val path = "/api/shared/download?path=" + Uri.encode(file.relPath, "/")
+                conn = authenticated(peer, "GET", path).apply {
+                    connectTimeout = 6000
+                    readTimeout = 30_000
+                    requestMethod = "GET"
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                val code = conn.responseCode
+                if (code == 401 || code == 403) {
+                    val msg = readStreamText(conn.errorStream)
+                    throw AuthException(errorFromResponse(msg, "请在对方设备核对指纹并信任本机"))
+                }
+                if (code !in 200..299) {
+                    throw IOException(errorFromResponse(readStreamText(conn.errorStream), "服务器返回 $code"))
+                }
+                val expected = conn.getHeaderField("X-Content-SHA256")
+                if (expected == null || !expected.matches(digestPattern)) throw IOException("缺少有效的 SHA-256 校验值")
+                val hash = MessageDigest.getInstance("SHA-256")
+                val total = conn.contentLengthLong
+                if (total < 0 || total != file.size) throw IOException("文件大小已变化，请刷新共享箱后重试")
+                val t = fileStore.createIncoming(file.relPath, null)
+                target = t
+                updateItem(item.id) { it.copy(total = total, filename = t.displayName) }
+                var got = 0L
+                val speedTracker = SpeedTracker(0L)
+                DigestInputStream(conn.inputStream, hash).use { ins ->
+                    t.open().use { out ->
+                        val buf = ByteArray(128 * 1024)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            if (n > total - got) throw IOException("下载文件长度不符")
+                            out.write(buf, 0, n)
+                            got += n
+                            val g = got
+                            val (bps, eta) = speedTracker.update(g, total)
+                            updateItem(item.id) { it.copy(bytes = g, speedBps = bps, etaSec = eta) }
+                        }
+                    }
+                }
+                if (total >= 0 && got != total) throw EOFException("下载文件长度不符")
+                checkDigest(expected, hash.digest().toHexStringLower())
+                t.finish()
+                updateItem(item.id, persist = true) {
+                    it.copy(
+                        status = "done", bytes = got, total = if (total > 0) total else got,
+                        filename = t.displayName, savedUri = t.savedUri, savedPath = t.savedPath,
+                        speedBps = 0L, etaSec = 0L, error = "",
+                    )
+                }
+            } catch (e: Exception) {
+                runCatching { target?.abort() }
+                val msg = if (e is AuthException) "下载失败：${e.message ?: "请在对方设备核对指纹并信任本机"}" else "下载失败：${friendly(e)}"
+                updateItem(item.id, persist = true) { it.copy(status = "error", error = msg) }
+            } finally {
+                conn?.let { release(it) }
+            }
+        }
+    }
+
+    // ---------------- HTTPS endpoints used by other devices ----------------
+    fun infoJson(): JSONObject = JSONObject()
+        .put("device_id", deviceId)
+        .put("device_name", nameCache)
+        .put("http_port", httpPort)
+        .put("discovery_port", DISCOVERY_PORT)
+        .put("secure", true)
+        .put("fingerprint", fingerprint)
+        .put("version", VERSION)
+        .put("os", "Android ${Build.VERSION.RELEASE}")
+        .put("upload_sha256", true)
+        .put("resumable_upload", true)
+        .put("chunk_size", DEFAULT_CHUNK_SIZE)
+        .put("conflict_policies", JSONArray().put("rename").put("overwrite").put("skip"))
+        .put("client", "landrop-android-native")
+
+    fun peersJson(): JSONObject {
+        val arr = JSONArray()
+        for (p in livePeers()) {
+            arr.put(
+                JSONObject().put("id", p.deviceId).put("device_id", p.deviceId)
+                    .put("name", p.deviceName).put("device_name", p.deviceName)
+                    .put("ip", p.ip).put("port", p.port)
+                    .put("os", p.os).put("fingerprint", p.fingerprint).put("source", p.source)
+            )
+        }
+        return JSONObject().put("peers", arr)
+    }
+
+    fun sharedJson(): JSONObject {
+        val arr = JSONArray()
+        for (f in fileStore.listShared()) {
+            arr.put(
+                JSONObject().put("name", f.name).put("rel_path", f.relPath)
+                    .put("size", f.size).put("size_text", f.sizeText).put("mtime", f.mtime)
+            )
+        }
+        return JSONObject().put("shared_dir", "我的共享箱").put("files", arr)
+    }
+
+    fun historyJson(): JSONObject {
+        val arr = JSONArray()
+        synchronized(lock) {
+            for (it in timeline.takeLast(80)) {
+                arr.put(
+                    itemJson(it).put("filename", it.filename).put("rel_path", it.filename)
+                        .put("size", it.total).put("size_text", formatSize(it.total))
+                        .put("peer", it.peer).put("speed_mbps", 0).put("sha256", "")
+                )
+            }
+        }
+        return JSONObject().put("entries", arr).put("items", arr)
+    }
+
+    fun receiveClipboard(text: String, sender: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        val who = sender.trim().ifBlank { "未知设备" }
+        addItem(
+            TimelineItem(
+                id = 0, type = "text", direction = "received", peer = who,
+                text = clean, status = "done",
+            )
+        )
+        return true
+    }
+
+    internal fun handleUpload(headers: Map<String, String>, input: InputStream, length: Long, sender: String): Pair<Int, JSONObject> {
+        if (length < 0) return Pair(411, errorJson("缺少 Content-Length"))
+        val expected = headers["x-content-sha256"]
+        if (expected == null || !expected.matches(digestPattern)) {
+            return Pair(400, errorJson("SHA-256 格式无效"))
+        }
+        val hash = MessageDigest.getInstance("SHA-256")
+        val rawName = percentDecode(headers["x-filename"] ?: "", plusAsSpace = false).ifBlank { "file" }
+        val rel = percentDecode(headers["x-relative-path"] ?: "", plusAsSpace = false).ifBlank { rawName }
+        if (rawName.length > 255 || rel.length > 4096) return Pair(400, errorJson("文件名或路径过长"))
+        val target = try {
+            fileStore.createIncoming(rel, headers["content-type"])
+        } catch (e: Exception) {
+            return Pair(500, errorJson("无法创建接收文件"))
+        }
+        val item = addItem(
+            TimelineItem(
+                id = 0, type = "file", direction = "received", peer = sender,
+                filename = target.displayName, total = length, bytes = 0, status = "active",
+            )
+        )
+        try {
+            var remaining = length
+            var got = 0L
+            val speedTracker = SpeedTracker(0L)
+            target.open().use { out ->
+                val buf = ByteArray(128 * 1024)
+                while (remaining > 0) {
+                    val want = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = input.read(buf, 0, want)
+                    if (n < 0) throw EOFException("上传中断：还需要 ${formatSize(remaining)}")
+                    if (n == 0) continue
+                    out.write(buf, 0, n)
+                    hash.update(buf, 0, n)
+                    remaining -= n
+                    got += n
+                    val g = got
+                    val (bps, eta) = speedTracker.update(g, length)
+                    updateItem(item.id) { it.copy(bytes = g, speedBps = bps, etaSec = eta) }
+                }
+                out.flush()
+            }
+            val digest = hash.digest().toHexStringLower()
+            if (expected != digest) {
+                runCatching { target.abort() }
+                failItem(item.id, "文件 SHA-256 校验失败")
+                return Pair(422, errorJson("文件 SHA-256 校验失败"))
+            }
+            target.finish()
+            updateItem(item.id, persist = true) {
+                it.copy(
+                    status = "done", bytes = length, total = length,
+                    filename = target.displayName, savedUri = target.savedUri, savedPath = target.savedPath,
+                    speedBps = 0L, etaSec = 0L, error = "",
+                )
+            }
+            val entry = JSONObject()
+                .put("id", item.id).put("direction", "received").put("filename", target.displayName)
+                .put("rel_path", rel).put("size", length).put("size_text", formatSize(length))
+                .put("peer", sender).put("speed_mbps", 0).put("sha256", digest)
+                .put("status", "done")
+            return Pair(200, JSONObject().put("ok", true).put("sha256", digest).put("entry", entry))
+        } catch (e: Exception) {
+            runCatching { target.abort() }
+            val message = e.message ?: "接收失败"
+            updateItem(item.id, persist = true) { it.copy(status = "error", error = message, speedBps = 0L, etaSec = -1L) }
+            return Pair(500, errorJson("接收失败，请检查接收端的保存位置和剩余空间"))
+        }
+    }
+
+    // ---------------- resumable upload server (2.3.0) ----------------
+    private fun resumableDir(): File = File(app.cacheDir, "resumable").apply { if (!exists()) mkdirs() }
+    private fun partFileFor(uploadId: String): File = File(resumableDir(), "$uploadId.part")
+    private fun metaFileFor(uploadId: String): File = File(resumableDir(), "$uploadId.meta.json")
+
+    private fun computeUploadId(senderDeviceId: String, sanitizedRel: String, size: Long, sha256: String): String {
+        val raw = "$senderDeviceId:$sanitizedRel:$size:$sha256"
+        return MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .toHexStringLower()
+            .take(32)
+    }
+
+    private fun expectedChunkLength(session: UploadSession, chunkIndex: Int): Long {
+        if (session.totalChunks <= 0 || chunkIndex !in 0 until session.totalChunks) return -1L
+        return if (chunkIndex < session.totalChunks - 1) {
+            session.chunkSize.toLong()
+        } else {
+            session.size - chunkIndex.toLong() * session.chunkSize.toLong()
+        }
+    }
+
+    private fun computeReceivedBytes(session: UploadSession): Long {
+        var total = 0L
+        for (idx in session.receivedChunks) {
+            val len = expectedChunkLength(session, idx)
+            if (len > 0) total += len
+        }
+        return total.coerceAtMost(session.size)
+    }
+
+    private fun loadSessionLocked(uploadId: String): UploadSession? {
+        if (!uploadId.matches(uploadIdPattern)) return null
+        val metaFile = metaFileFor(uploadId)
+        if (!metaFile.isFile) return null
+        return try {
+            val obj = JSONObject(metaFile.readText(Charsets.UTF_8))
+            val recSet = LinkedHashSet<Int>()
+            val arr = obj.optJSONArray("received_chunks")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val idx = arr.optInt(i, -1)
+                    if (idx >= 0) recSet.add(idx)
+                }
+            }
+            UploadSession(
+                uploadId = obj.getString("upload_id"),
+                senderDeviceId = obj.getString("sender_device_id"),
+                senderName = obj.optString("sender_name", ""),
+                relPath = obj.getString("rel_path"),
+                filename = obj.getString("filename"),
+                mime = obj.optString("mime", "").takeIf { it.isNotBlank() },
+                size = obj.getLong("size"),
+                sha256 = obj.getString("sha256"),
+                chunkSize = obj.getInt("chunk_size"),
+                totalChunks = obj.getInt("total_chunks"),
+                conflict = obj.optString("conflict", "rename"),
+                receivedChunks = recSet,
+                createdAt = obj.optLong("created_at", System.currentTimeMillis()),
+                updatedAt = obj.optLong("updated_at", System.currentTimeMillis()),
+                timelineId = resumableTimelineIds[uploadId] ?: 0L,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveSessionLocked(session: UploadSession) {
+        val sorted = session.receivedChunks.sorted()
+        val arr = JSONArray()
+        for (idx in sorted) arr.put(idx)
+        val obj = JSONObject()
+            .put("upload_id", session.uploadId)
+            .put("sender_device_id", session.senderDeviceId)
+            .put("sender_name", session.senderName)
+            .put("rel_path", session.relPath)
+            .put("filename", session.filename)
+            .put("mime", session.mime ?: "")
+            .put("size", session.size)
+            .put("sha256", session.sha256)
+            .put("chunk_size", session.chunkSize)
+            .put("total_chunks", session.totalChunks)
+            .put("conflict", session.conflict)
+            .put("received_chunks", arr)
+            .put("created_at", session.createdAt)
+            .put("updated_at", session.updatedAt)
+        val metaFile = metaFileFor(session.uploadId)
+        val tmpFile = File(resumableDir(), "${session.uploadId}.meta.tmp")
+        tmpFile.writeText(obj.toString(), Charsets.UTF_8)
+        if (!tmpFile.renameTo(metaFile)) {
+            metaFile.writeText(obj.toString(), Charsets.UTF_8)
+            tmpFile.delete()
+        }
+    }
+
+    private fun deleteSessionFilesLocked(uploadId: String) {
+        runCatching { partFileFor(uploadId).delete() }
+        runCatching { metaFileFor(uploadId).delete() }
+        runCatching { File(resumableDir(), "$uploadId.meta.tmp").delete() }
+        sessionLocks.remove(uploadId)
+        receiveSpeedTrackers.remove(uploadId)
+        resumableTimelineIds.remove(uploadId)
+    }
+
+    private fun cleanupExpiredResumableSessions() {
+        val now = System.currentTimeMillis()
+        synchronized(resumableLock) {
+            val dir = resumableDir()
+            val files = dir.listFiles() ?: return
+            val validIds = HashSet<String>()
+            for (f in files) {
+                if (f.name.endsWith(".meta.json")) {
+                    val id = f.name.removeSuffix(".meta.json")
+                    val s = loadSessionLocked(id)
+                    if (s == null || now - s.updatedAt > RESUMABLE_TTL_MS) {
+                        deleteSessionFilesLocked(id)
+                    } else {
+                        validIds.add(id)
+                    }
+                }
+            }
+            for (f in files) {
+                if (f.name.endsWith(".part")) {
+                    val id = f.name.removeSuffix(".part")
+                    if (id !in validIds && now - f.lastModified() > RESUMABLE_TTL_MS) {
+                        runCatching { f.delete() }
+                    }
+                } else if (f.name.endsWith(".meta.tmp") && now - f.lastModified() > 60_000L) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+    }
+
+    private fun activeSessionCountLocked(): Int {
+        val files = resumableDir().listFiles() ?: return 0
+        return files.count { it.name.endsWith(".meta.json") }
+    }
+
+    internal fun handleUploadInit(obj: JSONObject, sender: TrustedPeer): Pair<Int, JSONObject> {
+        cleanupExpiredResumableSessions()
+        val rawName = (obj.opt("filename") as? String)?.trim().orEmpty()
+        val rawRel = (obj.opt("rel_path") as? String)?.trim().orEmpty().ifBlank { rawName }
+        val effectiveName = rawName.ifBlank { rawRel.substringAfterLast('/') }.ifBlank { "file" }
+        val effectiveRel = rawRel.ifBlank { effectiveName }
+        if (effectiveName.length > 255 || effectiveRel.length > 4096) {
+            return Pair(400, errorJson("文件名或路径过长"))
+        }
+        if (!obj.has("size")) return Pair(400, errorJson("缺少文件大小 size"))
+        val size = obj.optLong("size", -1L)
+        if (size < 0L) return Pair(400, errorJson("无效的文件大小"))
+        val sha256 = (obj.opt("sha256") as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (!sha256.matches(digestPattern)) {
+            return Pair(400, errorJson("SHA-256 格式无效"))
+        }
+        val reqChunkSize = obj.optInt("chunk_size", DEFAULT_CHUNK_SIZE)
+        val chunkSize = if (reqChunkSize <= 0) DEFAULT_CHUNK_SIZE else reqChunkSize.coerceIn(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE)
+        val rawConflict = (obj.opt("conflict") as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val conflict = when {
+            rawConflict.isEmpty() -> "rename"
+            rawConflict in validConflictPolicies -> rawConflict
+            else -> return Pair(400, errorJson("不支持的冲突策略：$rawConflict"))
+        }
+        val mime = (obj.opt("mime") as? String)?.trim()?.takeIf { it.isNotBlank() }
+        val sanitizedRel = fileStore.safeRelativePath(effectiveRel, effectiveName)
+        val safeFilename = sanitizedRel.substringAfterLast('/')
+        val uploadId = computeUploadId(sender.deviceId, sanitizedRel, size, sha256)
+
+        if (conflict == "skip" && fileStore.existsInReceiveDir(sanitizedRel)) {
+            val totalChunks = if (size == 0L) 0 else ((size + chunkSize.toLong() - 1L) / chunkSize.toLong()).toInt()
+            return Pair(
+                200,
+                JSONObject()
+                    .put("ok", true)
+                    .put("upload_id", uploadId)
+                    .put("chunk_size", chunkSize)
+                    .put("total_chunks", totalChunks)
+                    .put("received_chunks", JSONArray())
+                    .put("received_bytes", size)
+                    .put("skipped", true),
+            )
+        }
+
+        val session: UploadSession
+        val receivedBytes: Long
+        synchronized(resumableLock) {
+            val existing = loadSessionLocked(uploadId)
+            val partFile = partFileFor(uploadId)
+            if (existing != null &&
+                existing.senderDeviceId == sender.deviceId &&
+                existing.size == size &&
+                existing.sha256 == sha256 &&
+                existing.relPath == sanitizedRel
+            ) {
+                if (!partFile.isFile) {
+                    existing.receivedChunks.clear()
+                    partFile.createNewFile()
+                }
+                existing.conflict = conflict
+                existing.updatedAt = System.currentTimeMillis()
+                val recBytes = computeReceivedBytes(existing)
+                val needed = (size - recBytes).coerceAtLeast(0L) + SPACE_MARGIN_BYTES
+                if (fileStore.availableReceiveSpaceBytes() < needed) {
+                    return Pair(507, errorJson("接收端磁盘空间不足", "no_space"))
+                }
+                saveSessionLocked(existing)
+                session = existing
+                receivedBytes = recBytes
+            } else {
+                if (activeSessionCountLocked() >= MAX_RESUMABLE_SESSIONS) {
+                    return Pair(429, errorJson("并发上传会话过多，请稍后重试", "too_many_sessions"))
+                }
+                val needed = size + SPACE_MARGIN_BYTES
+                if (fileStore.availableReceiveSpaceBytes() < needed) {
+                    return Pair(507, errorJson("接收端磁盘空间不足", "no_space"))
+                }
+                val totalChunks = if (size == 0L) 0 else ((size + chunkSize.toLong() - 1L) / chunkSize.toLong()).toInt()
+                val now = System.currentTimeMillis()
+                if (partFile.exists()) partFile.delete()
+                partFile.createNewFile()
+                session = UploadSession(
+                    uploadId = uploadId,
+                    senderDeviceId = sender.deviceId,
+                    senderName = sender.deviceName,
+                    relPath = sanitizedRel,
+                    filename = safeFilename,
+                    mime = mime,
+                    size = size,
+                    sha256 = sha256,
+                    chunkSize = chunkSize,
+                    totalChunks = totalChunks,
+                    conflict = conflict,
+                    receivedChunks = LinkedHashSet(),
+                    createdAt = now,
+                    updatedAt = now,
+                )
+                saveSessionLocked(session)
+                receivedBytes = 0L
+            }
+        }
+
+        val existingTid = resumableTimelineIds[uploadId]
+        if (existingTid == null) {
+            val item = addItem(
+                TimelineItem(
+                    id = 0, type = "file", direction = "received", peer = sender.deviceName,
+                    filename = safeFilename, total = size, bytes = receivedBytes, status = "active",
+                    resumable = true,
+                )
+            )
+            resumableTimelineIds[uploadId] = item.id
+        } else {
+            updateItem(existingTid) { it.copy(status = "active", bytes = receivedBytes, total = size, error = "") }
+        }
+        receiveSpeedTrackers[uploadId] = SpeedTracker(receivedBytes)
+
+        val chunksArr = JSONArray()
+        for (idx in session.receivedChunks.sorted()) chunksArr.put(idx)
+        return Pair(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("upload_id", uploadId)
+                .put("chunk_size", session.chunkSize)
+                .put("total_chunks", session.totalChunks)
+                .put("received_chunks", chunksArr)
+                .put("received_bytes", receivedBytes)
+                .put("skipped", false),
+        )
+    }
+
+    internal fun handleUploadChunk(
+        headers: Map<String, String>,
+        input: InputStream,
+        length: Long,
+        sender: TrustedPeer,
+    ): Pair<Int, JSONObject> {
+        if (length < 0L) return Pair(411, errorJson("缺少 Content-Length"))
+        val uploadId = headers["x-upload-id"]?.trim().orEmpty()
+        if (!uploadId.matches(uploadIdPattern)) return Pair(400, errorJson("无效的 X-Upload-Id"))
+        val chunkIndex = headers["x-chunk-index"]?.trim()?.toIntOrNull()
+            ?: return Pair(400, errorJson("无效的 X-Chunk-Index"))
+        val expectedChunkSha = headers["x-chunk-sha256"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (!expectedChunkSha.matches(digestPattern)) {
+            return Pair(400, errorJson("无效的 X-Chunk-SHA256"))
+        }
+
+        val sessionSnapshot = synchronized(resumableLock) { loadSessionLocked(uploadId) }
+            ?: return Pair(404, errorJson("上传会话不存在或已过期", "session_not_found"))
+        if (sessionSnapshot.senderDeviceId != sender.deviceId) {
+            return Pair(403, errorJson("无权操作其他设备的上传会话"))
+        }
+        val expectedLen = expectedChunkLength(sessionSnapshot, chunkIndex)
+        if (expectedLen <= 0L) {
+            return Pair(400, errorJson("分块索引超出范围"))
+        }
+        if (length != expectedLen) {
+            return Pair(400, errorJson("分块长度不匹配，期望 $expectedLen 字节"))
+        }
+
+        val chunkBytes = ByteArray(expectedLen.toInt())
+        val hash = MessageDigest.getInstance("SHA-256")
+        var offset = 0
+        try {
+            while (offset < chunkBytes.size) {
+                val n = input.read(chunkBytes, offset, chunkBytes.size - offset)
+                if (n < 0) throw EOFException("分块数据读取不完整")
+                if (n == 0) continue
+                hash.update(chunkBytes, offset, n)
+                offset += n
+            }
+        } catch (e: Exception) {
+            return Pair(400, errorJson(e.message ?: "分块读取中断"))
+        }
+
+        val actualSha = hash.digest().toHexStringLower()
+        if (actualSha != expectedChunkSha) {
+            return Pair(400, errorJson("分块校验失败", "chunk_mismatch"))
+        }
+
+        val sLock = sessionLocks.getOrPut(uploadId) { Any() }
+        val receivedBytes: Long
+        val receivedCount: Int
+        synchronized(sLock) {
+            val partFile = partFileFor(uploadId)
+            if (!partFile.exists()) {
+                return Pair(404, errorJson("上传临时文件已不存在", "session_not_found"))
+            }
+            try {
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    raf.seek(chunkIndex.toLong() * sessionSnapshot.chunkSize.toLong())
+                    raf.write(chunkBytes)
+                }
+            } catch (e: Exception) {
+                return Pair(500, errorJson("写入分块失败，请检查存储空间"))
+            }
+            synchronized(resumableLock) {
+                val latest = loadSessionLocked(uploadId)
+                    ?: return Pair(404, errorJson("上传会话已失效", "session_not_found"))
+                latest.receivedChunks.add(chunkIndex)
+                latest.updatedAt = System.currentTimeMillis()
+                saveSessionLocked(latest)
+                receivedBytes = computeReceivedBytes(latest)
+                receivedCount = latest.receivedChunks.size
+            }
+        }
+
+        val tid = resumableTimelineIds[uploadId]
+        if (tid != null) {
+            val tracker = receiveSpeedTrackers.getOrPut(uploadId) { SpeedTracker(receivedBytes) }
+            val (bps, eta) = tracker.update(receivedBytes, sessionSnapshot.size)
+            updateItem(tid) { it.copy(bytes = receivedBytes, speedBps = bps, etaSec = eta) }
+        }
+
+        return Pair(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("chunk_index", chunkIndex)
+                .put("received_bytes", receivedBytes)
+                .put("received_count", receivedCount),
+        )
+    }
+
+    internal fun handleUploadComplete(obj: JSONObject, sender: TrustedPeer): Pair<Int, JSONObject> {
+        val uploadId = (obj.opt("upload_id") as? String)?.trim().orEmpty()
+        if (!uploadId.matches(uploadIdPattern)) return Pair(400, errorJson("无效的 upload_id"))
+
+        val sLock = sessionLocks.getOrPut(uploadId) { Any() }
+        synchronized(sLock) {
+            val session = synchronized(resumableLock) { loadSessionLocked(uploadId) }
+                ?: return Pair(404, errorJson("上传会话不存在或已过期", "session_not_found"))
+            if (session.senderDeviceId != sender.deviceId) {
+                return Pair(403, errorJson("无权操作其他设备的上传会话"))
+            }
+            if (session.receivedChunks.size != session.totalChunks) {
+                return Pair(400, errorJson("分块尚未全部上传（已收到 ${session.receivedChunks.size}/${session.totalChunks}）", "incomplete"))
+            }
+            for (i in 0 until session.totalChunks) {
+                if (i !in session.receivedChunks) {
+                    return Pair(400, errorJson("缺少分块 #$i", "incomplete"))
+                }
+            }
+            val partFile = partFileFor(uploadId)
+            if (!partFile.isFile || partFile.length() != session.size) {
+                return Pair(422, errorJson("临时文件大小不匹配", "size_mismatch"))
+            }
+
+            val digest = try {
+                val hash = MessageDigest.getInstance("SHA-256")
+                partFile.inputStream().use { ins ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        hash.update(buf, 0, n)
+                    }
+                }
+                hash.digest().toHexStringLower()
+            } catch (e: Exception) {
+                return Pair(500, errorJson("校验文件失败"))
+            }
+
+            if (digest != session.sha256) {
+                resumableTimelineIds[uploadId]?.let { failItem(it, "文件 SHA-256 校验失败") }
+                synchronized(resumableLock) { deleteSessionFilesLocked(uploadId) }
+                return Pair(422, errorJson("文件 SHA-256 校验失败", "sha256_mismatch"))
+            }
+
+            val published = try {
+                fileStore.publishStagedFile(partFile, session.relPath, session.mime, session.conflict)
+            } catch (e: Exception) {
+                val msg = e.message ?: "无法保存接收文件"
+                resumableTimelineIds[uploadId]?.let { failItem(it, msg) }
+                return Pair(500, errorJson(msg))
+            }
+
+            val tid = resumableTimelineIds[uploadId]
+            val finalId: Long
+            if (tid != null) {
+                finalId = tid
+                updateItem(tid, persist = true) {
+                    it.copy(
+                        status = "done",
+                        bytes = session.size,
+                        total = session.size,
+                        filename = published.saved.name,
+                        savedUri = published.saved.uri,
+                        savedPath = published.saved.path,
+                        speedBps = 0L,
+                        etaSec = 0L,
+                        skipped = published.skipped,
+                        error = "",
+                    )
+                }
+            } else {
+                val added = addItem(
+                    TimelineItem(
+                        id = 0, type = "file", direction = "received", peer = sender.deviceName,
+                        filename = published.saved.name, total = session.size, bytes = session.size,
+                        status = "done", savedUri = published.saved.uri, savedPath = published.saved.path,
+                        skipped = published.skipped,
+                    )
+                )
+                finalId = added.id
+            }
+
+            synchronized(resumableLock) { deleteSessionFilesLocked(uploadId) }
+
+            val entry = JSONObject()
+                .put("id", finalId)
+                .put("direction", "received")
+                .put("filename", published.saved.name)
+                .put("rel_path", session.relPath)
+                .put("size", session.size)
+                .put("size_text", formatSize(session.size))
+                .put("peer", sender.deviceName)
+                .put("speed_mbps", 0)
+                .put("sha256", digest)
+                .put("skipped", published.skipped)
+                .put("status", "done")
+            return Pair(
+                200,
+                JSONObject()
+                    .put("ok", true)
+                    .put("sha256", digest)
+                    .put("skipped", published.skipped)
+                    .put("entry", entry),
+            )
+        }
+    }
+
+    internal fun handleUploadCancel(obj: JSONObject, sender: TrustedPeer): Pair<Int, JSONObject> {
+        val uploadId = (obj.opt("upload_id") as? String)?.trim().orEmpty()
+        if (!uploadId.matches(uploadIdPattern)) return Pair(400, errorJson("无效的 upload_id"))
+
+        val sLock = sessionLocks[uploadId] ?: resumableLock
+        synchronized(sLock) {
+            synchronized(resumableLock) {
+                val session = loadSessionLocked(uploadId)
+                if (session != null && session.senderDeviceId != sender.deviceId) {
+                    return Pair(403, errorJson("无权取消其他设备的上传会话"))
+                }
+                val tid = resumableTimelineIds[uploadId]
+                if (tid != null) {
+                    updateItem(tid, persist = true) {
+                        it.copy(status = "cancelled", error = "对方已取消发送", speedBps = 0L, etaSec = -1L)
+                    }
+                }
+                deleteSessionFilesLocked(uploadId)
+            }
+        }
+        return Pair(200, JSONObject().put("ok", true))
+    }
+
+    private fun errorJson(message: String, code: String? = null): JSONObject =
+        JSONObject().put("ok", false).put("error", message).apply {
+            if (!code.isNullOrBlank()) put("code", code)
+        }
+}

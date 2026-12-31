@@ -1,0 +1,756 @@
+package com.local.landrop
+
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.StatFs
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Stores received files where the phone's file manager can see them, and owns
+ * the shared-folder directory. Incoming downloads are written as pending
+ * MediaStore entries so other apps never see half-received files.
+ */
+class FileStore(private val context: Context) {
+    companion object {
+        // Public folder shown in the phone's Files app: Internal storage > Download > LanDrop.
+        const val RECEIVE_DIR = "Download/LanDrop"
+        private const val PREF_RECEIVE_TREE = "receive_tree_uri"
+        private const val PREF_RECEIVE_LABEL = "receive_tree_label"
+        private const val TEMP_DOC_KEY = "pending_saf_"
+        private val publishLock = Any()
+    }
+
+    private val prefs = context.getSharedPreferences(LanDropEngine.PREFS, Context.MODE_PRIVATE)
+    private val resolver = context.contentResolver
+    private val pendingDownloads = HashSet<String>()
+
+    init {
+        // The application owns a single FileStore. Snapshot only work left by
+        // the previous process, never delete user documents based on a suffix.
+        runCatching {
+            clearStages(context.filesDir)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { clearStages(it) }
+            }
+        }
+        val pending = prefs.all.filterKeys { it.startsWith(TEMP_DOC_KEY) }
+        if (pending.isNotEmpty()) Thread({
+            for ((key, value) in pending) runCatching {
+                val uri = Uri.parse(value as String)
+                val tempName = key.removePrefix(TEMP_DOC_KEY)
+                // Some providers preserve the document ID when renamed.
+                val actual = displayName(uri)
+                if (actual == tempName || actual.startsWith("$tempName.")) discardDocument(uri, key)
+                else prefs.edit().remove(key).apply()
+            }
+        }, "landrop-cleanup").start()
+    }
+
+    private fun clearStages(root: File) {
+        val stage = File(root.canonicalFile, ".landrop-staging")
+        if (stage.isDirectory && stage.canonicalFile == stage.absoluteFile) {
+            stage.listFiles()?.filter { it.name.startsWith("transfer-") && it.name.endsWith(".part") }
+                ?.forEach { it.delete() }
+        }
+    }
+
+    private fun newStage(root: File): File {
+        val stage = File(root.canonicalFile, ".landrop-staging")
+        if ((!stage.mkdirs() && !stage.isDirectory) || stage.canonicalFile != stage.absoluteFile) {
+            throw IOException("无法创建临时目录")
+        }
+        return File.createTempFile("transfer-", ".part", stage)
+    }
+
+    private fun discardDocument(uri: Uri, key: String) {
+        if (DocumentsContract.deleteDocument(resolver, uri)) prefs.edit().remove(key).apply()
+    }
+
+    internal data class Saved(val name: String, val uri: String = "", val path: String = "")
+    internal data class PublishResult(val skipped: Boolean, val saved: Saved)
+
+    /** finish is the only publication point. Call it after closing and verifying the stream. */
+    class IncomingTarget internal constructor(
+        requestedName: String,
+        val mime: String,
+        private val writer: () -> OutputStream,
+        private val publish: () -> Saved,
+        private val discard: () -> Unit,
+    ) {
+        private var saved = Saved(requestedName)
+        private var opened = false
+        private var closed = false
+        val displayName get() = saved.name
+        val savedUri get() = saved.uri
+        val savedPath get() = saved.path
+
+        @Synchronized fun open(): OutputStream {
+            check(!opened && !closed)
+            opened = true
+            return writer()
+        }
+
+        @Synchronized fun finish() {
+            check(opened && !closed)
+            saved = publish()
+            closed = true
+        }
+
+        @Synchronized fun abort() {
+            if (closed) return
+            runCatching { discard() }
+            closed = true
+        }
+    }
+
+    private fun openOutput(uri: Uri) = resolver.openOutputStream(uri, "w")
+        ?: throw IOException("无法打开接收文件的保存位置")
+
+    fun requireExternalDocument(uri: Uri) {
+        val authority = uri.authority?.substringAfterLast('@')
+        if (uri.scheme != "content" || authority.isNullOrBlank() ||
+            authority.equals("${context.packageName}.files", ignoreCase = true)) {
+            throw IOException("请从系统文件选择器选择文件")
+        }
+    }
+
+    // ---------- editable receive folder ----------
+    fun hasCustomReceiveDir(): Boolean =
+        !prefs.getString(PREF_RECEIVE_TREE, null).isNullOrBlank()
+
+    /** Human-readable location shown only in the local UI. */
+    fun receiveDirLabel(): String =
+        if (hasCustomReceiveDir()) prefs.getString(PREF_RECEIVE_LABEL, null)?.takeIf { it.isNotBlank() } ?: "自定义文件夹"
+        else RECEIVE_DIR
+
+    private fun customReceiveTree(): Uri? =
+        prefs.getString(PREF_RECEIVE_TREE, null)?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+
+    /**
+     * Saves a folder-tree URI returned by the system folder picker and keeps its
+     * persistable read/write grant, so later uploads work after app restarts.
+     */
+    fun setCustomReceiveDir(uri: Uri): String {
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: throw IOException("所选文件夹无效，请重新选择")
+        runCatching {
+            resolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }.getOrElse { throw IOException("无法获得该文件夹的读写权限，请重新选择") }
+        val rootDocument = DocumentsContract.buildDocumentUriUsingTree(uri, treeId)
+        val accessible = runCatching {
+            resolver.query(rootDocument, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
+                ?.use { it.moveToFirst() } ?: false
+        }.getOrDefault(false)
+        if (!accessible) throw IOException("无法读取所选文件夹，请重新选择")
+        val label = describeReceiveTree(uri, treeId)
+        val old = prefs.getString(PREF_RECEIVE_TREE, null)
+        prefs.edit()
+            .putString(PREF_RECEIVE_TREE, uri.toString())
+            .putString(PREF_RECEIVE_LABEL, label)
+            .apply()
+        if (!old.isNullOrBlank() && old != uri.toString()) releaseTreePermission(old)
+        return label
+    }
+
+    fun resetCustomReceiveDir() {
+        val old = prefs.getString(PREF_RECEIVE_TREE, null)
+        prefs.edit().remove(PREF_RECEIVE_TREE).remove(PREF_RECEIVE_LABEL).apply()
+        if (!old.isNullOrBlank()) releaseTreePermission(old)
+    }
+
+    private fun releaseTreePermission(raw: String) {
+        runCatching {
+            resolver.releasePersistableUriPermission(
+                Uri.parse(raw),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+    }
+
+    private fun describeReceiveTree(uri: Uri, treeId: String): String {
+        val volume = treeId.substringBefore(':', "")
+        val rel = treeId.substringAfter(':', "").trim('/')
+        val volumeLabel = when {
+            volume.equals("primary", ignoreCase = true) -> "内部存储"
+            volume.matches(Regex("[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}")) -> "存储卡"
+            else -> ""
+        }
+        if (volumeLabel.isNotEmpty()) return if (rel.isBlank()) volumeLabel else "$volumeLabel/$rel"
+        val rootDocument = DocumentsContract.buildDocumentUriUsingTree(uri, treeId)
+        val displayName = runCatching {
+            resolver.query(
+                rootDocument,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull()
+        return displayName?.takeIf { it.isNotBlank() } ?: "自定义文件夹"
+    }
+
+    internal fun safeName(rawName: String): String {
+        var name = rawName.replace('\\', '/').substringAfterLast('/')
+        name = name.filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }
+        name = name.replace(Regex("[\\x00-\\x1f<>:\"/\\\\|?*]"), "_").trim().trimEnd('.', ' ')
+        // Keep dotfiles, short extensions and complete UTF-8 characters, with
+        // headroom for a conflict suffix and provider-specific pending prefix.
+        val dot = name.lastIndexOf('.')
+        val suffix = if (dot > 0 && name.length - dot <= 20) name.substring(dot) else ""
+        val byteBudget = 220 - suffix.toByteArray().size
+        var stem = name.removeSuffix(suffix).take(180 - suffix.length).trimEnd { it.isHighSurrogate() }
+        while (stem.toByteArray().size > byteBudget) {
+            stem = stem.dropLast(1).trimEnd { it.isHighSurrogate() }
+        }
+        return (stem + suffix).trimEnd('.', ' ').ifEmpty { "file" }
+    }
+
+    private fun safeRelative(relPath: String, fallbackName: String): Pair<List<String>, String> {
+        val parts = relPath.replace('\\', '/').split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .map { safeName(it) }
+            .filter { it.isNotEmpty() }
+        val name = parts.lastOrNull()?.takeIf { it.isNotBlank() } ?: safeName(fallbackName)
+        val dirs = if (parts.isEmpty()) emptyList() else parts.dropLast(1).take(24)
+        return Pair(dirs, name)
+    }
+
+    internal fun safeRelativePath(relPath: String, fallbackName: String): String {
+        val (dirs, name) = safeRelative(relPath, fallbackName)
+        return if (dirs.isEmpty()) name else dirs.joinToString("/") + "/" + name
+    }
+
+    fun availableReceiveSpaceBytes(): Long {
+        val extSpace = runCatching {
+            val dir = Environment.getExternalStorageDirectory()?.takeIf { it.exists() }
+                ?: context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: context.filesDir
+            StatFs(dir.path).availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
+        val cacheSpace = runCatching {
+            StatFs(context.cacheDir.path).availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
+        return minOf(extSpace, cacheSpace)
+    }
+
+    fun existsInReceiveDir(relPath: String): Boolean {
+        val (dirs, requestedName) = safeRelative(relPath, "file")
+        val treeUri = customReceiveTree()
+        if (treeUri != null) {
+            var parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+            for (dir in dirs) {
+                val children = treeChildren(treeUri, parent) ?: return false
+                val existing = children.firstOrNull {
+                    it.mime == DocumentsContract.Document.MIME_TYPE_DIR && it.name == dir
+                } ?: return false
+                parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, existing.documentId)
+            }
+            val children = treeChildren(treeUri, parent) ?: return false
+            return children.any {
+                it.mime != DocumentsContract.Document.MIME_TYPE_DIR &&
+                    it.name.equals(requestedName, ignoreCase = true)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val base = buildString {
+                append(RECEIVE_DIR).append('/')
+                if (dirs.isNotEmpty()) append(dirs.joinToString("/")).append('/')
+            }
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            resolver.query(
+                collection,
+                arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                "${MediaStore.Downloads.RELATIVE_PATH}=?",
+                arrayOf(base),
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val n = cursor.getString(0) ?: continue
+                    if (n.equals(requestedName, ignoreCase = true)) return true
+                }
+            }
+            return false
+        }
+        val root = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return false
+        val dir = File(root.canonicalFile, "LanDrop/" + dirs.joinToString("/"))
+        return File(dir, requestedName).exists()
+    }
+
+    @Synchronized
+    internal fun publishStagedFile(stageFile: File, relPath: String, mime: String?, conflict: String): PublishResult {
+        val (dirs, requestedName) = safeRelative(relPath, "file")
+        val mimeType = mimeOf(requestedName, mime)
+        val policy = when (conflict) {
+            "overwrite", "skip", "rename" -> conflict
+            else -> "rename"
+        }
+        val treeUri = customReceiveTree()
+        if (treeUri != null) {
+            return publishStagedInTree(treeUri, dirs, requestedName, mimeType, stageFile, policy)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return publishStagedInMediaStore(dirs, requestedName, mimeType, stageFile, policy)
+        }
+        val root = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: throw IOException("下载目录不可用")
+        val dir = File(root.canonicalFile, "LanDrop/" + dirs.joinToString("/"))
+        if ((!dir.mkdirs() && !dir.isDirectory) || dir.canonicalFile != dir.absoluteFile) throw IOException("无法创建保存目录")
+        synchronized(publishLock) {
+            val direct = File(dir, requestedName)
+            if (policy == "skip" && direct.exists()) {
+                return PublishResult(skipped = true, saved = Saved(requestedName, path = direct.absolutePath))
+            }
+            val dest = if (policy == "overwrite") {
+                if (direct.exists()) direct.delete()
+                direct
+            } else {
+                val candidate = availableName(requestedName) { File(dir, it).exists() }
+                File(dir, candidate)
+            }
+            stageFile.inputStream().use { ins ->
+                dest.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) }
+            }
+            return PublishResult(skipped = false, saved = Saved(dest.name, path = dest.absolutePath))
+        }
+    }
+
+    private fun publishStagedInMediaStore(
+        dirs: List<String>,
+        requestedName: String,
+        mimeType: String,
+        stageFile: File,
+        policy: String,
+    ): PublishResult {
+        val base = buildString {
+            append(RECEIVE_DIR).append('/')
+            if (dirs.isNotEmpty()) append(dirs.joinToString("/")).append('/')
+        }
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val existingByLower = HashMap<String, MutableList<Long>>()
+        resolver.query(
+            collection,
+            arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME),
+            "${MediaStore.Downloads.RELATIVE_PATH}=?",
+            arrayOf(base),
+            null,
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val n = cursor.getString(1) ?: continue
+                existingByLower.getOrPut(n.lowercase(Locale.ROOT)) { ArrayList() }.add(id)
+            }
+        } ?: throw IOException("无法读取下载目录")
+
+        val reqLower = requestedName.lowercase(Locale.ROOT)
+        val existingIds = existingByLower[reqLower]
+        if (policy == "skip" && !existingIds.isNullOrEmpty()) {
+            val existingUri = ContentUris.withAppendedId(collection, existingIds.first()).toString()
+            return PublishResult(skipped = true, saved = Saved(requestedName, uri = existingUri))
+        }
+
+        val chosen = if (policy == "overwrite") {
+            var cleared = true
+            if (!existingIds.isNullOrEmpty()) {
+                for (id in existingIds) {
+                    val uri = ContentUris.withAppendedId(collection, id)
+                    val deleted = runCatching { resolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+                    if (!deleted) cleared = false
+                }
+            }
+            if (cleared) {
+                requestedName
+            } else {
+                availableName(requestedName) {
+                    it.lowercase(Locale.ROOT) in existingByLower || (base + it).lowercase(Locale.ROOT) in pendingDownloads
+                }
+            }
+        } else {
+            availableName(requestedName) {
+                it.lowercase(Locale.ROOT) in existingByLower || (base + it).lowercase(Locale.ROOT) in pendingDownloads
+            }
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, chosen)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            put(MediaStore.Downloads.RELATIVE_PATH, base)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val finalUri = resolver.insert(collection, values) ?: throw IOException("无法在“Download/LanDrop”创建文件")
+        val reservation = (base + chosen).lowercase(Locale.ROOT)
+        pendingDownloads.add(reservation)
+        try {
+            stageFile.inputStream().use { ins ->
+                openOutput(finalUri).use { outs ->
+                    ins.copyTo(outs, 128 * 1024)
+                    outs.flush()
+                }
+            }
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            if (resolver.update(finalUri, done, null, null) != 1) throw IOException("无法发布接收文件")
+            pendingDownloads.remove(reservation)
+            return PublishResult(skipped = false, saved = Saved(displayName(finalUri), uri = finalUri.toString()))
+        } catch (e: Exception) {
+            runCatching { resolver.delete(finalUri, null, null) }
+            pendingDownloads.remove(reservation)
+            throw e
+        }
+    }
+
+    private fun publishStagedInTree(
+        treeUri: Uri,
+        dirs: List<String>,
+        requestedName: String,
+        mimeType: String,
+        stageFile: File,
+        policy: String,
+    ): PublishResult {
+        var parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+        for (dir in dirs) {
+            val children = treeChildren(treeUri, parent)
+                ?: throw IOException("无法读取自定义接收位置，请重新选择文件夹或恢复默认")
+            val existing = children.firstOrNull {
+                it.mime == DocumentsContract.Document.MIME_TYPE_DIR && it.name == dir
+            }
+            parent = if (existing != null) {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, existing.documentId)
+            } else {
+                runCatching {
+                    DocumentsContract.createDocument(
+                        resolver,
+                        parent,
+                        DocumentsContract.Document.MIME_TYPE_DIR,
+                        dir,
+                    )
+                }.getOrNull() ?: throw IOException("无法在自定义接收位置创建子文件夹")
+            }
+        }
+        synchronized(publishLock) {
+            val initialChildren = treeChildren(treeUri, parent) ?: throw IOException("无法读取接收目录")
+            val existingFile = initialChildren.firstOrNull {
+                it.mime != DocumentsContract.Document.MIME_TYPE_DIR &&
+                    it.name.equals(requestedName, ignoreCase = true)
+            }
+            if (policy == "skip" && existingFile != null) {
+                val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFile.documentId)
+                return PublishResult(skipped = true, saved = Saved(existingFile.name, uri = existingUri.toString()))
+            }
+            val tempName = "landrop-${UUID.randomUUID()}.part"
+            val key = TEMP_DOC_KEY + tempName
+            val created = DocumentsContract.createDocument(resolver, parent, mimeType, tempName)
+                ?: throw IOException("无法写入自定义接收位置，请重新选择文件夹或恢复默认")
+            if (!prefs.edit().putString(key, created.toString()).commit()) {
+                discardDocument(created, key)
+                throw IOException("无法记录临时文件")
+            }
+            try {
+                stageFile.inputStream().use { ins ->
+                    openOutput(created).use { outs ->
+                        ins.copyTo(outs, 128 * 1024)
+                        outs.flush()
+                    }
+                }
+                val children = treeChildren(treeUri, parent) ?: throw IOException("无法读取接收目录")
+                val targetName = if (policy == "overwrite") {
+                    val toDelete = children.filter {
+                        it.mime != DocumentsContract.Document.MIME_TYPE_DIR &&
+                            it.name.equals(requestedName, ignoreCase = true)
+                    }
+                    var cleared = true
+                    for (item in toDelete) {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.documentId)
+                        if (!runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)) {
+                            cleared = false
+                        }
+                    }
+                    if (cleared) requestedName else {
+                        val names = children.mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
+                        availableName(requestedName) { it.lowercase(Locale.ROOT) in names }
+                    }
+                } else {
+                    val names = children.mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
+                    availableName(requestedName) { it.lowercase(Locale.ROOT) in names }
+                }
+                val finalUri = DocumentsContract.renameDocument(resolver, created, targetName)
+                    ?: throw IOException("该文件夹不支持重命名，请恢复默认接收目录")
+                prefs.edit().remove(key).apply()
+                return PublishResult(skipped = false, saved = Saved(displayName(finalUri), uri = finalUri.toString()))
+            } catch (e: Exception) {
+                runCatching { discardDocument(created, key) }
+                throw e
+            }
+        }
+    }
+
+    private fun mimeOf(name: String, provided: String?): String {
+        val type = provided?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+        if (type != null && type.matches(Regex("[a-z0-9.+_-]{1,64}/[a-z0-9.+_-]{1,127}")) &&
+            type != DocumentsContract.Document.MIME_TYPE_DIR) return type
+        return android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.US))
+            ?: "application/octet-stream"
+    }
+
+    @android.annotation.SuppressLint("Range")
+    fun displayName(uri: Uri): String {
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) {
+                    val n = c.getString(0)
+                    if (!n.isNullOrBlank()) return n
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
+    }
+
+    @android.annotation.SuppressLint("Range")
+    fun sizeOf(uri: Uri): Long {
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
+            }
+        }
+        runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { fd ->
+                if (fd.length >= 0) return fd.length
+            }
+        }
+        return -1L
+    }
+
+    fun mimeOfUri(uri: Uri, name: String): String =
+        mimeOf(name, resolver.getType(uri))
+
+    /**
+     * Creates the destination for an incoming upload. Returns a pending entry
+     * on API 29+; older devices get a private external file exposed via the
+     * app's FileProvider.
+     */
+    @Synchronized fun createIncoming(relPath: String, mime: String?): IncomingTarget {
+        val (dirs, requestedName) = safeRelative(relPath, "file")
+        val mimeType = mimeOf(requestedName, mime)
+        val treeUri = customReceiveTree()
+        if (treeUri != null) return createIncomingInTree(treeUri, dirs, requestedName, mimeType)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val base = buildString {
+                append(RECEIVE_DIR).append('/')
+                if (dirs.isNotEmpty()) append(dirs.joinToString("/")).append('/')
+            }
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val names = HashSet<String>()
+            resolver.query(collection, arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                "${MediaStore.Downloads.RELATIVE_PATH}=?", arrayOf(base), null)?.use { cursor ->
+                while (cursor.moveToNext()) cursor.getString(0)?.let { names.add(it.lowercase(Locale.ROOT)) }
+            } ?: throw IOException("无法读取下载目录")
+            // Some providers omit even our own pending entries from queries.
+            val chosen = availableName(requestedName) {
+                it.lowercase(Locale.ROOT) in names || (base + it).lowercase(Locale.ROOT) in pendingDownloads
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, chosen)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, base)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val finalUri = resolver.insert(collection, values) ?: throw IOException("无法在“Download/LanDrop”创建文件")
+            val reservation = (base + chosen).lowercase(Locale.ROOT)
+            pendingDownloads.add(reservation)
+            return IncomingTarget(
+                chosen, mimeType,
+                writer = { openOutput(finalUri) },
+                publish = {
+                    val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                    if (resolver.update(finalUri, done, null, null) != 1) throw IOException("无法发布接收文件")
+                    synchronized(this) { pendingDownloads.remove(reservation) }
+                    Saved(displayName(finalUri), uri = finalUri.toString())
+                },
+                discard = {
+                    try { resolver.delete(finalUri, null, null) }
+                    finally { synchronized(this) { pendingDownloads.remove(reservation) } }
+                },
+            )
+        }
+
+        val root = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: throw IOException("下载目录不可用")
+        val dir = File(root.canonicalFile, "LanDrop/" + dirs.joinToString("/"))
+        if ((!dir.mkdirs() && !dir.isDirectory) || dir.canonicalFile != dir.absoluteFile) throw IOException("无法创建保存目录")
+        val tmp = newStage(root)
+        return IncomingTarget(
+            requestedName, mimeType,
+            writer = { tmp.outputStream() },
+            publish = {
+                val dest = publishFile(tmp, dir, requestedName)
+                Saved(dest.name, path = dest.absolutePath)
+            },
+            discard = { tmp.delete() },
+        )
+    }
+
+    private data class TreeChild(val documentId: String, val name: String, val mime: String)
+
+    private fun treeChildren(treeUri: Uri, parentDocument: Uri): List<TreeChild>? {
+        val parentId = DocumentsContract.getDocumentId(parentDocument)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val out = ArrayList<TreeChild>()
+        val cursor = resolver.query(childrenUri, columns, null, null, null) ?: return null
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                out.add(TreeChild(id, c.getString(1) ?: "", c.getString(2) ?: ""))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Writes into a folder chosen through ACTION_OPEN_DOCUMENT_TREE. Providers
+     * must support rename so we never stream into a final document name.
+     */
+    private fun createIncomingInTree(
+        treeUri: Uri,
+        dirs: List<String>,
+        requestedName: String,
+        mimeType: String,
+    ): IncomingTarget {
+        var parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+        for (dir in dirs) {
+            val children = treeChildren(treeUri, parent)
+                ?: throw IOException("无法读取自定义接收位置，请重新选择文件夹或恢复默认")
+            val existing = children.firstOrNull {
+                it.mime == DocumentsContract.Document.MIME_TYPE_DIR && it.name == dir
+            }
+            parent = if (existing != null) {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, existing.documentId)
+            } else {
+                runCatching {
+                    DocumentsContract.createDocument(
+                        resolver,
+                        parent,
+                        DocumentsContract.Document.MIME_TYPE_DIR,
+                        dir,
+                    )
+                }.getOrNull() ?: throw IOException("无法在自定义接收位置创建子文件夹")
+            }
+        }
+        val tempName = "landrop-${UUID.randomUUID()}.part"
+        val key = TEMP_DOC_KEY + tempName
+        val created = DocumentsContract.createDocument(resolver, parent, mimeType, tempName)
+            ?: throw IOException("无法写入自定义接收位置，请重新选择文件夹或恢复默认")
+        if (!prefs.edit().putString(key, created.toString()).commit()) {
+            discardDocument(created, key)
+            throw IOException("无法记录临时文件")
+        }
+        return IncomingTarget(
+            requestedName, mimeType,
+            writer = { openOutput(created) },
+            publish = {
+                synchronized(publishLock) {
+                    val children = treeChildren(treeUri, parent) ?: throw IOException("无法读取接收目录")
+                    val names = children.mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
+                    val candidate = availableName(requestedName) { it.lowercase(Locale.ROOT) in names }
+                    val finalUri = DocumentsContract.renameDocument(resolver, created, candidate)
+                        ?: throw IOException("该文件夹不支持重命名，请恢复默认接收目录")
+                    prefs.edit().remove(key).apply()
+                    Saved(displayName(finalUri), uri = finalUri.toString())
+                }
+            },
+            discard = { discardDocument(created, key) },
+        )
+    }
+
+    private fun availableName(name: String, exists: (String) -> Boolean): String {
+        if (!exists(name)) return name
+        for (n in 1 until 1000) {
+            val candidate = numberedName(name, n)
+            if (!exists(candidate)) return candidate
+        }
+        throw IOException("同名文件过多，请更换文件名")
+    }
+
+    // Both directories belong to the app and staging is on the same volume.
+    // Only serialize name selection and rename, not the transfer itself.
+    private fun publishFile(tmp: File, dir: File, name: String): File = synchronized(publishLock) {
+        val candidate = availableName(name) { File(dir, it).exists() }
+        val dest = File(dir, candidate)
+        if (!tmp.renameTo(dest)) throw IOException("无法发布接收文件")
+        dest
+    }
+
+    private fun numberedName(name: String, n: Int): String {
+        val dot = name.lastIndexOf('.')
+        return if (dot > 0) name.substring(0, dot) + " ($n)" + name.substring(dot)
+        else "$name ($n)"
+    }
+
+    // ---------- shared box ----------
+    val sharedDir: File
+        get() = File(context.filesDir, "shared").apply { if (!exists()) mkdirs() }
+
+    fun listShared(): List<SharedFile> {
+        val root = sharedDir.canonicalFile
+        val out = ArrayList<SharedFile>()
+        for (f in root.walkTopDown().maxDepth(4).onEnter { it.canonicalFile == it }) {
+            if (out.size == 500) break
+            if (f.isFile && f.canonicalFile == f) {
+                val rel = runCatching { f.canonicalFile.relativeTo(root).invariantSeparatorsPath }.getOrNull()
+                if (!rel.isNullOrBlank()) {
+                    out += SharedFile(f.name, rel, f.length(), f.lastModified())
+                }
+            }
+        }
+        return out.sortedWith(compareByDescending<SharedFile> { it.mtime }.thenBy { it.name })
+    }
+
+    fun findShared(relPath: String): File? {
+        val root = sharedDir.canonicalFile
+        val parts = relPath.replace('\\', '/').split('/')
+        if (parts.size > 4 || parts.any { it.isBlank() || it == "." || it == ".." || '\u0000' in it }) return null
+        val candidate = File(root, parts.joinToString("/"))
+        if (candidate.canonicalFile != candidate) return null
+        if (candidate.path == root.path) return null
+        if (!candidate.path.startsWith(root.path + File.separator)) return null
+        return candidate.takeIf { it.isFile }
+    }
+
+    fun deleteShared(relPath: String): Boolean = synchronized(publishLock) {
+        val f = findShared(relPath) ?: return false
+        runCatching { f.delete() }.getOrDefault(false)
+    }
+
+    /** Copies a user-picked document into the shared box and returns its new listing entry. */
+    fun importToShared(uri: Uri): SharedFile {
+        requireExternalDocument(uri)
+        val original = safeName(displayName(uri))
+        val expected = sizeOf(uri)
+        val tmp = newStage(context.filesDir)
+        try {
+            val input = resolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
+            val copied = input.use { ins -> tmp.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) } }
+            if (expected >= 0 && copied != expected) throw IOException("文件读取不完整，请重新导入")
+            val f = publishFile(tmp, sharedDir, original)
+            return SharedFile(f.name, f.name, copied, f.lastModified())
+        } finally {
+            tmp.delete()
+        }
+    }
+}

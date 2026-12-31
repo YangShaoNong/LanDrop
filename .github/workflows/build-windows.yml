@@ -1,0 +1,41 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Build LanDrop.exe
+        shell: pwsh
+        run: |
+          & '.\windows\打包成EXE.bat' --non-interactive
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $entries = & '.\.venv-win\Scripts\pyi-archive_viewer.exe' -r -b .\dist\LanDrop.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Archive inspection failed' }
+          $entries = $entries | ForEach-Object { $_.Trim() }
+          foreach ($module in 'app.identity','app.storage','app.transport','app.relay','app.server','app.discovery','cryptography.x509','webview.platforms.edgechromium','webview.platforms.winforms') {
+            if ($entries -notcontains $module) { throw "Missing $module" }
+          }
+          if (-not ($entries -match '_rust.*\.pyd$')) { throw 'Missing cryptography extension' }
+          Get-FileHash -Algorithm SHA256 .\dist\LanDrop.exe
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanDrop-Windows-EXE
+          path: dist/LanDrop.exe
+          if-no-files-found: error

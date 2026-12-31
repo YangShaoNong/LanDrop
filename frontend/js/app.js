@@ -1,0 +1,965 @@
+import { LanDropAPI } from "./api.js";
+import { buildSanitizedReport, renderDiagnostics } from "./diagnostics.js";
+import { ICONS, fileIconSvg, osIconSvg } from "./icons.js";
+
+const api = new LanDropAPI();
+
+const WALLPAPER_PRESETS = [
+  {
+    id: "default",
+    name: "默认弥散",
+    tone: "auto",
+    css: "",
+    cpuLight: { sidebar: "rgba(241, 246, 255, 0.72)", surface: "rgba(246, 249, 255, 0.64)" },
+    cpuDark: { sidebar: "rgba(15, 35, 54, 0.72)", surface: "rgba(16, 38, 58, 0.62)" },
+    bubbleLight: {
+      me: "rgba(59, 130, 246, 0.22)", meBorder: "rgba(96, 165, 250, 0.56)", meText: "#0f2557", meSub: "#1e3a7a",
+      peer: "rgba(255, 255, 255, 0.46)", peerBorder: "rgba(255, 255, 255, 0.80)", peerText: "#0b1220", peerSub: "#273449",
+    },
+    bubbleDark: {
+      me: "rgba(56, 189, 248, 0.24)", meBorder: "rgba(125, 211, 252, 0.54)", meText: "#ffffff", meSub: "rgba(235, 247, 255, 0.90)",
+      peer: "rgba(14, 34, 54, 0.44)", peerBorder: "rgba(255, 255, 255, 0.30)", peerText: "#ffffff", peerSub: "rgba(232, 243, 255, 0.86)",
+    },
+  },
+  {
+    id: "aurora",
+    name: "极光青紫",
+    tone: "dark",
+    css: "radial-gradient(circle at 12% 18%, #38bdf8 0%, transparent 46%), radial-gradient(circle at 86% 24%, #818cf8 0%, transparent 45%), radial-gradient(circle at 55% 88%, #34d399 0%, transparent 50%), linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%)",
+    cpuDark: { sidebar: "rgba(17, 28, 54, 0.68)", surface: "rgba(20, 32, 60, 0.58)" },
+    bubbleDark: {
+      me: "rgba(45, 212, 191, 0.22)", meBorder: "rgba(94, 234, 212, 0.52)", meText: "#ffffff", meSub: "rgba(224, 255, 250, 0.90)",
+      peer: "rgba(18, 24, 56, 0.44)", peerBorder: "rgba(165, 180, 252, 0.34)", peerText: "#ffffff", peerSub: "rgba(228, 236, 255, 0.88)",
+    },
+  },
+  {
+    id: "mist",
+    name: "晨雾蓝韵",
+    tone: "light",
+    css: "radial-gradient(circle at 20% 25%, #93c5fd 0%, transparent 52%), radial-gradient(circle at 80% 75%, #c4b5fd 0%, transparent 50%), linear-gradient(135deg, #eff6ff 0%, #e0e7ff 100%)",
+    cpuLight: { sidebar: "rgba(244, 248, 255, 0.74)", surface: "rgba(248, 251, 255, 0.66)" },
+    bubbleLight: {
+      me: "rgba(99, 102, 241, 0.18)", meBorder: "rgba(129, 140, 248, 0.52)", meText: "#1e1b4b", meSub: "#312e81",
+      peer: "rgba(255, 255, 255, 0.46)", peerBorder: "rgba(255, 255, 255, 0.82)", peerText: "#0f172a", peerSub: "#334155",
+    },
+  },
+  {
+    id: "sunset",
+    name: "暖日余晖",
+    tone: "light",
+    css: "radial-gradient(circle at 22% 20%, #fda4af 0%, transparent 48%), radial-gradient(circle at 82% 25%, #fcd34d 0%, transparent 46%), radial-gradient(circle at 55% 88%, #c084fc 0%, transparent 50%), linear-gradient(135deg, #fff1f2 0%, #fef3c7 100%)",
+    cpuLight: { sidebar: "rgba(255, 248, 245, 0.72)", surface: "rgba(255, 250, 248, 0.64)" },
+    bubbleLight: {
+      me: "rgba(244, 114, 182, 0.20)", meBorder: "rgba(244, 114, 182, 0.52)", meText: "#4c1d2e", meSub: "#702440",
+      peer: "rgba(255, 251, 247, 0.50)", peerBorder: "rgba(255, 255, 255, 0.84)", peerText: "#291815", peerSub: "#573933",
+    },
+  },
+  {
+    id: "ocean",
+    name: "深海星夜",
+    tone: "dark",
+    css: "radial-gradient(circle at 25% 20%, #0284c7 0%, transparent 46%), radial-gradient(circle at 80% 80%, #4f46e5 0%, transparent 48%), linear-gradient(135deg, #090d16 0%, #0f172a 100%)",
+    cpuDark: { sidebar: "rgba(13, 25, 44, 0.70)", surface: "rgba(15, 30, 52, 0.60)" },
+    bubbleDark: {
+      me: "rgba(59, 130, 246, 0.28)", meBorder: "rgba(147, 197, 253, 0.52)", meText: "#ffffff", meSub: "rgba(232, 244, 255, 0.90)",
+      peer: "rgba(12, 24, 44, 0.48)", peerBorder: "rgba(255, 255, 255, 0.28)", peerText: "#ffffff", peerSub: "rgba(226, 238, 255, 0.86)",
+    },
+  },
+];
+
+const state = {
+  view: "transfer",
+  selectedPeerId: api.peers[0]?.device_id || null,
+  themeMode: localStorage.getItem("landrop-theme-mode") || "auto",
+  conflict: localStorage.getItem("landrop-conflict-policy") || "rename",
+  bgPreset: localStorage.getItem("landrop-bg-preset") || "default",
+  bgCustomData: localStorage.getItem("landrop-bg-custom") || "",
+  renderMode: localStorage.getItem("landrop-render-mode") || "auto", // auto | gpu | cpu
+  glassAlpha: Number(localStorage.getItem("landrop-glass-alpha") ?? 22),
+  glassBlur: Number(localStorage.getItem("landrop-glass-blur") ?? 18),
+  bgScrim: Number(localStorage.getItem("landrop-bg-scrim") ?? 6),
+  finder: {
+    source: "peer", // peer | local
+    rootId: api.sharedRoots[0].id,
+    path: [],
+    layout: localStorage.getItem("landrop-finder-layout") || "grid",
+    query: "",
+  },
+  lastDiag: null,
+};
+
+function loadSavedSharedRoots() {
+  try {
+    const raw = localStorage.getItem("landrop-custom-shared-roots");
+    if (!raw) return;
+    const extra = JSON.parse(raw);
+    if (Array.isArray(extra)) {
+      for (const item of extra) {
+        if (item?.id && !api.sharedRoots.some(r => r.id === item.id)) {
+          api.sharedRoots.push(item);
+        }
+      }
+    }
+  } catch {}
+}
+
+function saveCustomSharedRoots() {
+  const custom = api.sharedRoots.filter(r => r.removable);
+  try { localStorage.setItem("landrop-custom-shared-roots", JSON.stringify(custom)); } catch {}
+}
+
+const $ = (id) => document.getElementById(id);
+
+function toast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove("show"), 2400);
+}
+
+function fmtSize(bytes) {
+  const units = ["B", "KB", "MB", "GB"];
+  let v = Number(bytes) || 0;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function osIcon(os) {
+  return osIconSvg(os, 18);
+}
+
+function hydrateStaticIcons() {
+  document.querySelectorAll("[data-ico]").forEach(el => {
+    const fn = ICONS[el.dataset.ico];
+    if (fn) el.innerHTML = fn(el.dataset.ico === "grid" || el.dataset.ico === "list" ? 14 : 16);
+  });
+}
+
+function applyTheme(mode) {
+  state.themeMode = mode;
+  localStorage.setItem("landrop-theme-mode", mode);
+  const preset = WALLPAPER_PRESETS.find(p => p.id === state.bgPreset);
+  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  let resolved = mode === "auto" ? (prefersDark ? "dark" : "light") : mode;
+  if (mode === "auto" && preset && preset.tone && preset.tone !== "auto") {
+    resolved = preset.tone;
+  }
+  document.documentElement.dataset.theme = resolved;
+  document.querySelectorAll("[data-theme-set]").forEach(btn => {
+    btn.classList.toggle("btn-primary", btn.dataset.themeSet === mode);
+    btn.classList.toggle("btn-secondary", btn.dataset.themeSet !== mode);
+  });
+}
+
+function switchView(name) {
+  state.view = name;
+  document.querySelectorAll(".nav-item").forEach(el => {
+    el.classList.toggle("active", el.dataset.view === name);
+  });
+  document.querySelectorAll(".view").forEach(el => {
+    el.classList.toggle("active", el.id === `view-${name}`);
+  });
+  if (name === "diagnostics") refreshDiagnostics();
+}
+
+function selectedPeer() {
+  return api.peers.find(p => p.device_id === state.selectedPeerId) || api.peers[0];
+}
+
+function renderPeers() {
+  const list = $("deviceList");
+  list.innerHTML = api.peers.map(p => {
+    const selected = p.device_id === state.selectedPeerId ? "selected" : "";
+    const dotCls = !p.online ? "offline" : (p.mode === "wan" ? "wan" : "");
+    const tag = p.trusted
+      ? `<span class="trust-tag pill-ok">已信任</span>`
+      : `<span class="trust-tag pill-warn">待核对</span>`;
+    return `
+      <button class="device-card ${selected}" data-peer-id="${p.device_id}">
+        <div class="device-avatar">
+          ${osIcon(p.os)}
+          <span class="status-dot ${dotCls}"></span>
+        </div>
+        <div class="device-meta">
+          <div class="device-name">${p.device_name}</div>
+          <div class="device-sub">
+            <span>${p.ip}</span>
+            ${tag}
+          </div>
+        </div>
+      </button>
+    `;
+  }).join("");
+
+  list.querySelectorAll(".device-card").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.selectedPeerId = btn.dataset.peerId;
+      switchView("transfer");
+      renderPeers();
+      renderHeader();
+      renderTimeline();
+      renderShared();
+    });
+  });
+}
+
+function renderHeader() {
+  const peer = selectedPeer();
+  if (!peer) return;
+  $("headerAvatar").innerHTML = osIcon(peer.os);
+  $("headerTitle").textContent = peer.device_name;
+  const linkMode = peer.mode === "wan" ? "跨公网 P2P 加密" : "局域网直连 · TLS 1.3";
+  const trustText = peer.trusted ? "已信任" : "未配对（需核对指纹）";
+  $("headerSub").textContent = `${peer.ip} · ${linkMode} · ${trustText}`;
+  $("btnVerifyPeer").textContent = peer.trusted ? "核对指纹" : "立即配对";
+}
+
+function renderTimeline() {
+  const peer = selectedPeer();
+  const box = $("timeline");
+  const items = api.messages.filter(m => !peer || m.peer_id === peer.device_id);
+  const activeCount = api.messages.filter(m => m.status === "uploading" || m.status === "paused").length;
+  $("navActiveCount").textContent = String(activeCount);
+
+  if (!items.length) {
+    box.innerHTML = `
+      <div class="empty-state-card">
+        <div style="margin-bottom:10px;color:var(--accent)">${ICONS.transfer(28)}</div>
+        <div style="font-weight:700;color:var(--text-primary);margin-bottom:5px;font-size:15px">开始向 ${peer.device_name} 发送</div>
+        <div style="font-size:12.5px;line-height:1.5">拖拽文件或输入文字即可加密直传，大文件自动开启 2 MB 分块断点续传。</div>
+      </div>`;
+    return;
+  }
+
+  box.innerHTML = items.map(m => {
+    const isMe = m.direction === "sent";
+    const rowCls = isMe ? "me" : "peer";
+    if (m.type === "text") {
+      return `
+        <div class="msg-row ${rowCls}">
+          <div class="bubble">${m.text.replaceAll("<", "&lt;")}</div>
+          <div class="msg-meta">${m.time}</div>
+        </div>
+      `;
+    }
+    const pct = m.size ? Math.min(100, Math.round((m.receivedBytes / m.size) * 100)) : 100;
+    const fillCls = m.status === "done" ? "done" : m.status === "paused" ? "paused" : m.status === "error" ? "error" : "";
+    const statusLine = m.status === "done"
+      ? `${fmtSize(m.size)} · 已校验 SHA-256`
+      : m.status === "paused"
+      ? `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)} · 已暂停（可从断点秒续）`
+      : m.status === "error"
+      ? `传输失败：${m.error || "网络中断"}`
+      : `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)} · ${m.speedMbps} MB/s · 剩余 ${m.etaSec}s`;
+
+    const actionBtns = m.status === "uploading"
+      ? `<button class="btn btn-secondary btn-sm" data-act="pause" data-id="${m.id}">暂停</button>
+         <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${m.id}">取消</button>`
+      : m.status === "paused"
+      ? `<button class="btn btn-primary btn-sm" data-act="resume" data-id="${m.id}">继续续传</button>
+         <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${m.id}">取消</button>`
+      : m.status === "done"
+      ? `<button class="btn btn-ghost btn-sm" data-act="reveal" data-id="${m.id}">定位文件</button>`
+      : `<button class="btn btn-primary btn-sm" data-act="resume" data-id="${m.id}">断点重试</button>`;
+
+    return `
+      <div class="msg-row ${rowCls}">
+        <div class="file-card">
+          <div class="file-card-top">
+            <div class="file-icon">${ICONS.file(20)}</div>
+            <div class="file-info">
+              <div class="file-name">${m.filename}</div>
+              <div class="file-sub">${statusLine}</div>
+            </div>
+            <span class="pill-badge ${m.status === "done" ? "pill-ok" : m.status === "paused" ? "pill-warn" : "pill-neutral"}">${pct}%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
+          </div>
+          <div class="file-card-actions">
+            <span>SHA-256: ${m.sha256 || "计算中"}</span>
+            <div style="display:flex;gap:6px">${actionBtns}</div>
+          </div>
+        </div>
+        <div class="msg-meta">${m.time}</div>
+      </div>
+    `;
+  }).join("");
+
+  box.querySelectorAll("[data-act]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const item = api.messages.find(x => x.id === btn.dataset.id);
+      if (!item) return;
+      const act = btn.dataset.act;
+      if (act === "pause") {
+        item.status = "paused";
+        api.addLog(`transfer: paused ${item.filename} at ${Math.round(item.receivedBytes / item.size * 100)}%`);
+        toast("已暂停，稍后可从断点继续");
+      } else if (act === "resume") {
+        if (api.scenario === "disk_full") {
+          item.status = "error";
+          item.error = "接收端磁盘空间不足 (HTTP 507)";
+          toast("接收端磁盘空间不足，请前往诊断中心");
+        } else {
+          item.status = "uploading";
+          toast("已从断点继续传输（跳过已完成分块）");
+        }
+      } else if (act === "cancel") {
+        api.messages = api.messages.filter(x => x.id !== item.id);
+        api.addLog(`transfer: canceled ${item.filename} and cleaned remote partial`);
+        toast("已取消并清理远端临时文件");
+      } else if (act === "reveal") {
+        toast("已在系统文件管理器中定位该文件");
+      }
+      renderTimeline();
+    });
+  });
+
+  box.scrollTop = box.scrollHeight;
+}
+
+function detectGpuAccelerated() {
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+    if (!gl) return { ok: false, reason: "WebGL 不可用" };
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : "";
+    if (/swiftshader|llvmpipe|software|basic render/i.test(renderer)) {
+      return { ok: false, reason: `检测到软件渲染器 (${renderer})` };
+    }
+    return { ok: true, reason: renderer || "硬件加速可用" };
+  } catch {
+    return { ok: false, reason: "无法初始化图形上下文" };
+  }
+}
+
+const gpuProbe = detectGpuAccelerated();
+
+function applyRenderMode(mode) {
+  state.renderMode = mode;
+  localStorage.setItem("landrop-render-mode", mode);
+  const resolved = mode === "auto" ? (gpuProbe.ok ? "gpu" : "cpu") : mode;
+  document.documentElement.dataset.render = resolved;
+  api.renderInfo = { mode, resolved, detail: gpuProbe.reason };
+
+  document.querySelectorAll("[data-render-set]").forEach(btn => {
+    btn.classList.toggle("btn-primary", btn.dataset.renderSet === mode);
+    btn.classList.toggle("btn-secondary", btn.dataset.renderSet !== mode);
+  });
+  const hint = $("renderModeHint");
+  if (hint) {
+    hint.textContent = resolved === "cpu"
+      ? `当前运行：纯 CPU 软解模式（已关闭 GPU 实时模糊，零驱动依赖，${gpuProbe.reason}）`
+      : `当前运行：液态玻璃硬件渲染（${gpuProbe.reason}）`;
+  }
+  applyBackground();
+}
+
+// One-shot offscreen 2D Canvas blur for CPU software mode (computes ONCE on wallpaper change -> 0% idle CPU)
+function bakeCpuBlurredImage(srcDataUrl, blurPx, cb) {
+  const img = new Image();
+  img.onload = () => {
+    const scale = 0.25;
+    const w = Math.max(64, Math.round(img.width * scale));
+    const h = Math.max(64, Math.round(img.height * scale));
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d");
+    if (!ctx) return cb(srcDataUrl);
+    ctx.filter = `blur(${Math.max(2, Math.round(blurPx * 0.45))}px)`;
+    ctx.drawImage(img, 0, 0, w, h);
+    try { cb(c.toDataURL("image/jpeg", 0.82)); } catch { cb(srcDataUrl); }
+  };
+  img.onerror = () => cb(srcDataUrl);
+  img.src = srcDataUrl;
+}
+
+function applyBackground() {
+  const layer = $("bgLayer");
+  const root = document.documentElement;
+  root.style.setProperty("--glass-alpha", (state.glassAlpha / 100).toFixed(2));
+  root.style.setProperty("--glass-blur", `${state.glassBlur}px`);
+  root.style.setProperty("--bg-scrim-alpha", (state.bgScrim / 100).toFixed(2));
+  $("rangeAlpha").value = String(state.glassAlpha);
+  $("alphaVal").textContent = `${state.glassAlpha}%`;
+  $("rangeBlur").value = String(state.glassBlur);
+  $("blurVal").textContent = `${state.glassBlur}px`;
+  $("rangeScrim").value = String(state.bgScrim);
+  $("scrimVal").textContent = `${state.bgScrim}%`;
+
+  const preset = WALLPAPER_PRESETS.find(p => p.id === state.bgPreset) || WALLPAPER_PRESETS[0];
+  applyTheme(state.themeMode);
+  const isDark = root.dataset.theme === "dark";
+  const cpuTone = (isDark ? preset.cpuDark : preset.cpuLight)
+    || (isDark
+      ? { sidebar: "rgba(15, 32, 50, 0.70)", surface: "rgba(16, 36, 56, 0.60)" }
+      : { sidebar: "rgba(244, 248, 255, 0.74)", surface: "rgba(248, 251, 255, 0.66)" });
+  root.style.setProperty("--cpu-sidebar", cpuTone.sidebar);
+  root.style.setProperty("--cpu-surface", cpuTone.surface);
+
+  const bTone = (isDark ? preset.bubbleDark : preset.bubbleLight)
+    || (isDark ? WALLPAPER_PRESETS[0].bubbleDark : WALLPAPER_PRESETS[0].bubbleLight);
+  root.style.setProperty("--bubble-me", bTone.me);
+  root.style.setProperty("--bubble-me-border", bTone.meBorder);
+  root.style.setProperty("--bubble-me-text", bTone.meText);
+  root.style.setProperty("--bubble-me-sub", bTone.meSub);
+  root.style.setProperty("--bubble-peer", bTone.peer);
+  root.style.setProperty("--bubble-peer-border", bTone.peerBorder);
+  root.style.setProperty("--bubble-peer-text", bTone.peerText);
+  root.style.setProperty("--bubble-peer-sub", bTone.peerSub);
+
+  const isCpu = root.dataset.render === "cpu";
+  if (state.bgPreset === "custom" && state.bgCustomData) {
+    if (isCpu) {
+      bakeCpuBlurredImage(state.bgCustomData, state.glassBlur, (baked) => {
+        layer.style.backgroundImage = `url(${baked})`;
+      });
+    } else {
+      layer.style.backgroundImage = `url(${state.bgCustomData})`;
+    }
+  } else {
+    layer.style.backgroundImage = preset && preset.css ? preset.css : "";
+  }
+  renderWallpaperSwatches();
+}
+
+function renderWallpaperSwatches() {
+  const grid = $("wallpaperGrid");
+  if (!grid) return;
+  const swatches = WALLPAPER_PRESETS.map(p => {
+    const bg = p.css || "linear-gradient(135deg, #dbeafe 0%, #ede9fe 50%, #cffafe 100%)";
+    const active = state.bgPreset === p.id ? "active" : "";
+    return `<button class="wp-swatch ${active}" data-wp="${p.id}" style="background:${bg}"><span class="wp-label">${p.name}</span></button>`;
+  });
+  if (state.bgCustomData) {
+    const active = state.bgPreset === "custom" ? "active" : "";
+    swatches.push(`<button class="wp-swatch ${active}" data-wp="custom" style="background:url(${state.bgCustomData}) center/cover"><span class="wp-label">自定义图片</span></button>`);
+  }
+  grid.innerHTML = swatches.join("");
+  grid.querySelectorAll("[data-wp]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.bgPreset = btn.dataset.wp;
+      localStorage.setItem("landrop-bg-preset", state.bgPreset);
+      applyBackground();
+      toast("背景已更新");
+    });
+  });
+}
+
+function itemIcon(item, size = 28) {
+  return fileIconSvg(item.kind, size);
+}
+
+function kindLabel(item) {
+  const map = { folder: "文件夹", image: "图片", video: "视频", archive: "压缩/数据", design: "设计稿", doc: "文档" };
+  return map[item.kind] || "文件";
+}
+
+function currentFinderItems() {
+  let rootTree = api.peerSharedTree;
+  if (state.finder.source === "local") {
+    const root = api.sharedRoots.find(r => r.id === state.finder.rootId) || api.sharedRoots[0];
+    rootTree = root ? root.tree : [];
+  }
+  let list = rootTree;
+  for (const seg of state.finder.path) {
+    const next = list.find(i => i.kind === "folder" && i.name === seg);
+    if (!next) break;
+    list = next.children || [];
+  }
+  const q = state.finder.query.trim().toLowerCase();
+  if (q) list = list.filter(i => i.name.toLowerCase().includes(q));
+  return list;
+}
+
+function renderShared() {
+  const peer = selectedPeer();
+  const isLocal = state.finder.source === "local";
+
+  document.querySelectorAll("#finderSourceSeg button").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.source === state.finder.source);
+  });
+  document.querySelectorAll("#finderViewSeg button").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.layout === state.finder.layout);
+  });
+
+  // Left Finder sidebar
+  const rootsBox = $("finderRootsList");
+  if (isLocal) {
+    rootsBox.innerHTML = api.sharedRoots.map(r => `
+      <div style="display:flex;align-items:center;gap:2px">
+        <button class="finder-root-item ${r.id === state.finder.rootId ? "active" : ""}" data-root-id="${r.id}">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center;gap:6px">${ICONS.shared(14)} ${r.name}</span>
+        </button>
+        ${r.removable ? `<button class="icon-btn" data-del-root="${r.id}" title="移除该共享路径" style="width:24px;height:24px;font-size:11px">✕</button>` : ""}
+      </div>
+    `).join("");
+    rootsBox.querySelectorAll("[data-root-id]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.finder.rootId = btn.dataset.rootId;
+        state.finder.path = [];
+        renderShared();
+      });
+    });
+    rootsBox.querySelectorAll("[data-del-root]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        api.sharedRoots = api.sharedRoots.filter(r => r.id !== btn.dataset.delRoot);
+        if (state.finder.rootId === btn.dataset.delRoot) state.finder.rootId = api.sharedRoots[0].id;
+        state.finder.path = [];
+        saveCustomSharedRoots();
+        renderShared();
+        toast("已移除自定义共享目录");
+      });
+    });
+  } else {
+    rootsBox.innerHTML = `
+      <button class="finder-root-item active">
+        <span style="display:inline-flex;align-items:center;gap:6px">${osIcon(peer?.os)} ${peer?.device_name || "对方设备"}</span>
+      </button>
+      <div style="padding:8px 6px;font-size:11.5px;color:var(--text-tertiary);line-height:1.45">
+        正在以只读访达模式浏览对方共享箱，点击文件可加密拉取到本地。
+      </div>
+    `;
+  }
+
+  // Breadcrumbs
+  const activeRoot = api.sharedRoots.find(r => r.id === state.finder.rootId) || api.sharedRoots[0];
+  const rootLabel = isLocal ? activeRoot.name : `${peer?.device_name || "对方"} 共享箱`;
+  const crumbs = [`<button class="crumb-btn ${state.finder.path.length === 0 ? "current" : ""}" data-crumb="-1">${rootLabel}</button>`];
+  state.finder.path.forEach((seg, idx) => {
+    const isLast = idx === state.finder.path.length - 1;
+    crumbs.push(`<span style="color:var(--text-tertiary)">›</span>`);
+    crumbs.push(`<button class="crumb-btn ${isLast ? "current" : ""}" data-crumb="${idx}">${seg}</button>`);
+  });
+  $("finderBreadcrumbs").innerHTML = crumbs.join("");
+  $("finderBreadcrumbs").querySelectorAll("[data-crumb]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.crumb);
+      state.finder.path = idx < 0 ? [] : state.finder.path.slice(0, idx + 1);
+      renderShared();
+    });
+  });
+
+  $("finderCurrentRealPath").textContent = isLocal
+    ? `${activeRoot.path}${state.finder.path.length ? "/" + state.finder.path.join("/") : ""}`
+    : `tls://${peer?.ip || ""}/shared${state.finder.path.length ? "/" + state.finder.path.join("/") : ""}`;
+
+  // Content area (Grid or List)
+  const items = currentFinderItems();
+  const content = $("finderContent");
+  $("finderStatusLeft").textContent = `${items.length} 个项目`;
+
+  if (!items.length) {
+    content.innerHTML = `<div style="padding:48px 12px;text-align:center;color:var(--text-tertiary)">此文件夹为空或无匹配文件</div>`;
+    return;
+  }
+
+  if (state.finder.layout === "grid") {
+    content.innerHTML = `<div class="finder-grid">${items.map((item, idx) => `
+      <button class="finder-tile" data-fidx="${idx}">
+        <div class="finder-tile-icon">${itemIcon(item)}</div>
+        <div class="finder-tile-name">${item.name}</div>
+        <div class="finder-tile-meta">${item.kind === "folder" ? `${(item.children || []).length} 项` : fmtSize(item.size)}</div>
+      </button>
+    `).join("")}</div>`;
+  } else {
+    content.innerHTML = `
+      <table class="finder-table">
+        <thead>
+          <tr><th>名称</th><th style="width:110px">大小</th><th style="width:110px">类型</th><th style="width:120px">修改时间</th><th style="width:90px">操作</th></tr>
+        </thead>
+        <tbody>
+          ${items.map((item, idx) => `
+            <tr data-fidx="${idx}" style="cursor:pointer">
+              <td><span style="margin-right:8px;vertical-align:middle">${itemIcon(item, 16)}</span><strong>${item.name}</strong></td>
+              <td>${item.kind === "folder" ? "--" : fmtSize(item.size)}</td>
+              <td>${kindLabel(item)}</td>
+              <td>${item.modified || "--"}</td>
+              <td>${item.kind === "folder" ? `<span style="color:var(--accent)">打开 ›</span>` : `<span style="color:var(--accent)">${isLocal ? "定位" : "拉取"}</span>`}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  content.querySelectorAll("[data-fidx]").forEach(el => {
+    const item = items[Number(el.dataset.fidx)];
+    el.addEventListener("click", () => {
+      if (item.kind === "folder") {
+        state.finder.path.push(item.name);
+        renderShared();
+      } else if (isLocal) {
+        toast(`已在访达中定位：${item.name}`);
+      } else {
+        toast(`开始加密拉取：${item.name}（自动校验 SHA-256）`);
+      }
+    });
+  });
+}
+
+function renderSettings() {
+  $("ownFingerprint").textContent = api.me.fingerprint;
+  $("setDeviceName").value = api.me.device_name;
+  $("setDownloadDir").value = api.me.download_dir;
+  $("selfName").textContent = api.me.device_name;
+  $("selfIp").textContent = `${api.me.ip} · TLS 1.3`;
+
+  const trusted = api.peers.filter(p => p.trusted);
+  $("trustedList").innerHTML = trusted.length
+    ? trusted.map(p => `
+        <div class="self-card" style="padding:10px 12px">
+          <div>
+            <div class="device-name">${osIcon(p.os)} ${p.device_name}</div>
+            <div class="self-ip">${p.fingerprint.slice(0, 29)}…</div>
+          </div>
+          <button class="btn btn-danger btn-sm" data-revoke="${p.device_id}">撤销信任</button>
+        </div>
+      `).join("")
+    : `<div class="diag-detail">暂无已信任设备</div>`;
+
+  $("trustedList").querySelectorAll("[data-revoke]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const peer = api.peers.find(p => p.device_id === btn.dataset.revoke);
+      if (peer) peer.trusted = false;
+      toast("已撤销该设备信任");
+      renderPeers();
+      renderHeader();
+      renderSettings();
+    });
+  });
+}
+
+async function refreshDiagnostics() {
+  const diag = await api.getDiagnostics();
+  state.lastDiag = diag;
+  renderDiagnostics(diag, {
+    diagGrid: $("diagGrid"),
+    diagLogs: $("diagLogs"),
+    navDiagBadge: $("navDiagBadge"),
+    healthDot: $("healthDot"),
+    healthText: $("healthText"),
+    appBanner: $("appBanner"),
+    bannerTitle: $("bannerTitle"),
+    bannerMsg: $("bannerMsg"),
+  });
+}
+
+function openPairModal() {
+  const peer = selectedPeer();
+  if (!peer) return;
+  $("modalRemoteFp").textContent = peer.fingerprint;
+  $("modalOwnFp").textContent = api.me.fingerprint;
+  $("pairModal").classList.add("show");
+}
+
+function bindEvents() {
+  document.querySelectorAll(".nav-item").forEach(btn => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+  $("btnHealthChip").addEventListener("click", () => switchView("diagnostics"));
+  $("btnBannerDiag").addEventListener("click", () => switchView("diagnostics"));
+  $("btnBannerRetry").addEventListener("click", async () => {
+    if (api.scenario === "backend_offline") {
+      $("demoScenario").value = "normal";
+      api.setScenario("normal");
+    }
+    await refreshDiagnostics();
+    toast("已重新连接后端服务");
+  });
+
+  $("btnThemeToggle").addEventListener("click", () => {
+    const next = state.themeMode === "auto" ? "light" : state.themeMode === "light" ? "dark" : "auto";
+    applyTheme(next);
+    toast(`主题已切换：${next === "auto" ? "跟随系统" : next === "light" ? "浅色" : "深色"}`);
+  });
+  document.querySelectorAll("[data-render-set]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      applyRenderMode(btn.dataset.renderSet);
+      refreshDiagnostics();
+      toast(`渲染模式已切换：${btn.textContent}`);
+    });
+  });
+  document.querySelectorAll("[data-theme-set]").forEach(btn => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.themeSet));
+  });
+
+  $("demoScenario").addEventListener("change", async (e) => {
+    api.setScenario(e.target.value);
+    await refreshDiagnostics();
+  });
+
+  $("btnRunDiag").addEventListener("click", async () => {
+    api.addLog("diagnostics: manual full self-check triggered");
+    await refreshDiagnostics();
+    toast("诊断体检已完成");
+  });
+
+  $("btnCopyDiagReport").addEventListener("click", async () => {
+    if (!state.lastDiag) await refreshDiagnostics();
+    const report = buildSanitizedReport(state.lastDiag);
+    try {
+      await navigator.clipboard.writeText(report);
+      toast("已复制脱敏诊断报告，可直接发给开发者定位");
+    } catch {
+      toast("已生成诊断报告（请从日志框复制）");
+    }
+  });
+
+  $("conflictSelect").value = state.conflict;
+  $("conflictSelect").addEventListener("change", (e) => {
+    state.conflict = e.target.value;
+    localStorage.setItem("landrop-conflict-policy", state.conflict);
+    toast(`同名文件策略：${e.target.options[e.target.selectedIndex].text}`);
+  });
+
+  const sendText = () => {
+    const ta = $("msgInput");
+    const text = ta.value.trim();
+    if (!text) return;
+    if (api.scenario === "backend_offline") {
+      toast("后端服务未连接，请先点击顶部「一键诊断」");
+      return;
+    }
+    const peer = selectedPeer();
+    api.messages.push({
+      id: "m" + Date.now(),
+      peer_id: peer.device_id,
+      direction: "sent",
+      type: "text",
+      text,
+      time: new Date().toTimeString().slice(0, 5),
+    });
+    ta.value = "";
+    renderTimeline();
+  };
+
+  $("btnSendMsg").addEventListener("click", sendText);
+  $("msgInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendText();
+    }
+  });
+
+  $("btnPickFile").addEventListener("click", () => $("fileInput").click());
+  $("fileInput").addEventListener("change", (e) => {
+    const peer = selectedPeer();
+    for (const f of e.target.files || []) {
+      api.messages.push({
+        id: "f" + Math.random().toString(36).slice(2),
+        peer_id: peer.device_id,
+        direction: "sent",
+        type: "file",
+        filename: f.name,
+        size: f.size || 2048,
+        receivedBytes: Math.round((f.size || 2048) * 0.35),
+        status: api.scenario === "disk_full" ? "error" : "uploading",
+        error: api.scenario === "disk_full" ? "接收端磁盘空间不足 (HTTP 507)" : "",
+        speedMbps: 48.2,
+        etaSec: 4,
+        sha256: "e3b0c44298fc1c14",
+        time: new Date().toTimeString().slice(0, 5),
+      });
+    }
+    e.target.value = "";
+    renderTimeline();
+  });
+
+  const dz = $("dropZone");
+  dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    const peer = selectedPeer();
+    for (const f of e.dataTransfer?.files || []) {
+      api.messages.push({
+        id: "f" + Math.random().toString(36).slice(2),
+        peer_id: peer.device_id,
+        direction: "sent",
+        type: "file",
+        filename: f.name,
+        size: f.size || 4096,
+        receivedBytes: 0,
+        status: "uploading",
+        speedMbps: 52.0,
+        etaSec: 6,
+        sha256: "计算中",
+        time: new Date().toTimeString().slice(0, 5),
+      });
+    }
+    renderTimeline();
+  });
+
+  $("btnVerifyPeer").addEventListener("click", openPairModal);
+  $("btnOpenPairSelf").addEventListener("click", openPairModal);
+  $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("show"));
+  $("btnCancelPair").addEventListener("click", () => $("pairModal").classList.remove("show"));
+  $("btnConfirmTrust").addEventListener("click", () => {
+    const peer = selectedPeer();
+    if (peer) peer.trusted = true;
+    $("pairModal").classList.remove("show");
+    renderPeers();
+    renderHeader();
+    renderSettings();
+    toast("已保存设备公钥指纹，后续自动加密互通");
+  });
+
+  $("btnRefreshPeers").addEventListener("click", () => toast("已重新扫描局域网与热点网关"));
+  $("btnOpenDownloads").addEventListener("click", () => toast("已打开接收目录"));
+  $("btnCopyWanCode").addEventListener("click", () => toast("已复制本机跨网连接码"));
+  $("btnConnectWan").addEventListener("click", () => {
+    const code = $("wanTargetCode").value.trim();
+    if (!code) return toast("请输入对方的跨网连接码");
+    toast(`正在通过 P2P 打洞连接 ${code}…`);
+  });
+  $("btnTestRelay").addEventListener("click", () => toast("中继节点连通正常（延迟 38ms）"));
+  $("btnSaveSettings").addEventListener("click", () => {
+    const v = $("setDeviceName").value.trim();
+    if (v) api.me.device_name = v;
+    renderSettings();
+    toast("设置已保存");
+  });
+
+  // Finder Shared Box events
+  $("btnFinderBack").addEventListener("click", () => {
+    if (state.finder.path.length > 0) {
+      state.finder.path.pop();
+      renderShared();
+    }
+  });
+  document.querySelectorAll("#finderSourceSeg button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.finder.source = btn.dataset.source;
+      state.finder.path = [];
+      renderShared();
+    });
+  });
+  document.querySelectorAll("#finderViewSeg button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.finder.layout = btn.dataset.layout;
+      localStorage.setItem("landrop-finder-layout", state.finder.layout);
+      renderShared();
+    });
+  });
+  $("finderSearch").addEventListener("input", (e) => {
+    state.finder.query = e.target.value;
+    renderShared();
+  });
+  $("btnCustomSharedPath").addEventListener("click", () => {
+    $("inputSharedAlias").value = "";
+    $("inputSharedPath").value = "";
+    $("sharedPathModal").classList.add("show");
+  });
+  $("btnCloseSharedPath").addEventListener("click", () => $("sharedPathModal").classList.remove("show"));
+  $("btnCancelSharedPath").addEventListener("click", () => $("sharedPathModal").classList.remove("show"));
+  $("btnConfirmSharedPath").addEventListener("click", () => {
+    const alias = $("inputSharedAlias").value.trim();
+    const rawPath = $("inputSharedPath").value.trim();
+    if (!rawPath) return toast("请输入要共享的目录路径");
+    const newRoot = {
+      id: "custom-" + Date.now(),
+      name: alias || rawPath.split(/[\\/]/).filter(Boolean).pop() || "自定义目录",
+      path: rawPath,
+      removable: true,
+      tree: [
+        { name: "示例文件.txt", kind: "doc", size: 4096, modified: "刚刚" },
+      ],
+    };
+    api.sharedRoots.push(newRoot);
+    saveCustomSharedRoots();
+    state.finder.source = "local";
+    state.finder.rootId = newRoot.id;
+    state.finder.path = [];
+    $("sharedPathModal").classList.remove("show");
+    renderShared();
+    toast(`已添加共享路径：${newRoot.name}`);
+  });
+
+  // Wallpaper & Glass controls
+  $("btnUploadBg").addEventListener("click", () => $("bgFileInput").click());
+  $("bgFileInput").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.bgCustomData = String(reader.result || "");
+      state.bgPreset = "custom";
+      try {
+        localStorage.setItem("landrop-bg-custom", state.bgCustomData);
+        localStorage.setItem("landrop-bg-preset", "custom");
+      } catch {
+        toast("图片较大，仅本次会话生效（建议 2MB 以内）");
+      }
+      applyBackground();
+      toast("已应用自定义背景图片");
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  });
+  $("rangeAlpha").addEventListener("input", (e) => {
+    state.glassAlpha = Number(e.target.value);
+    localStorage.setItem("landrop-glass-alpha", String(state.glassAlpha));
+    applyBackground();
+  });
+  $("rangeBlur").addEventListener("input", (e) => {
+    state.glassBlur = Number(e.target.value);
+    localStorage.setItem("landrop-glass-blur", String(state.glassBlur));
+    applyBackground();
+  });
+  $("rangeScrim").addEventListener("input", (e) => {
+    state.bgScrim = Number(e.target.value);
+    localStorage.setItem("landrop-bg-scrim", String(state.bgScrim));
+    applyBackground();
+  });
+  $("btnResetBg").addEventListener("click", () => {
+    state.bgPreset = "default";
+    state.bgCustomData = "";
+    state.glassAlpha = 22;
+    state.glassBlur = 18;
+    state.bgScrim = 6;
+    localStorage.removeItem("landrop-bg-custom");
+    localStorage.setItem("landrop-bg-preset", "default");
+    localStorage.setItem("landrop-glass-alpha", "22");
+    localStorage.setItem("landrop-glass-blur", "18");
+    localStorage.setItem("landrop-bg-scrim", "6");
+    applyRenderMode("auto");
+    toast("已恢复默认液态玻璃参数");
+  });
+}
+
+// Smooth mock progress ticker so the prototype feels alive
+setInterval(() => {
+  let changed = false;
+  for (const m of api.messages) {
+    if (m.type === "file" && m.status === "uploading" && api.scenario !== "backend_offline") {
+      m.receivedBytes = Math.min(m.size, m.receivedBytes + Math.max(1, Math.round(m.size * 0.04)));
+      if (m.receivedBytes >= m.size) {
+        m.status = "done";
+        m.etaSec = 0;
+      } else {
+        m.etaSec = Math.max(1, Math.round((m.size - m.receivedBytes) / (42 * 1024 * 1024)));
+      }
+      changed = true;
+    }
+  }
+  if (changed && state.view === "transfer") renderTimeline();
+}, 1400);
+
+loadSavedSharedRoots();
+hydrateStaticIcons();
+applyTheme(state.themeMode);
+applyRenderMode(state.renderMode);
+bindEvents();
+renderPeers();
+renderHeader();
+renderTimeline();
+renderShared();
+renderSettings();
+refreshDiagnostics();
+window.__landropReady = true;

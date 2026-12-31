@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LanDrop · 跨设备安全快传</title>
+  <link rel="stylesheet" href="styles/tokens.css">
+  <link rel="stylesheet" href="styles/app.css">
+</head>
+<body>
+  <div class="bg-layer" id="bgLayer"></div>
+  <div class="bg-scrim" id="bgScrim"></div>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-bar">
+        <div class="brand-left">
+          <div class="brand-logo">L</div>
+          <div>
+            <div class="brand-title">LanDrop</div>
+            <div class="brand-sub" id="brandVersion">v3.0 UI 原型</div>
+          </div>
+        </div>
+        <button class="icon-btn" id="btnThemeToggle" title="切换浅色 / 深色 / 跟随系统" data-ico="theme"></button>
+      </div>
+
+      <nav class="nav-group">
+        <button class="nav-item active" data-view="transfer">
+          <span class="nav-item-left"><span data-ico="transfer"></span><span>传输会话</span></span>
+          <span class="pill-badge pill-neutral" id="navActiveCount">1</span>
+        </button>
+        <button class="nav-item" data-view="wan">
+          <span class="nav-item-left"><span data-ico="wan"></span><span>跨公网互传</span></span>
+          <span class="pill-badge pill-wan">P2P</span>
+        </button>
+        <button class="nav-item" data-view="shared">
+          <span class="nav-item-left"><span data-ico="shared"></span><span>共享箱</span></span>
+        </button>
+        <button class="nav-item" data-view="diagnostics">
+          <span class="nav-item-left"><span data-ico="diagnostics"></span><span>诊断中心</span></span>
+          <span class="pill-badge pill-ok" id="navDiagBadge">正常</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-item-left"><span data-ico="settings"></span><span>设置</span></span>
+        </button>
+      </nav>
+
+      <div class="section-header">
+        <span>附近与已连设备</span>
+        <button class="icon-btn" id="btnRefreshPeers" title="重新扫描局域网与热点" style="width:24px;height:24px" data-ico="refresh"></button>
+      </div>
+
+      <div class="device-list" id="deviceList"></div>
+
+      <div class="sidebar-footer">
+        <div class="self-card">
+          <div class="self-info">
+            <div class="self-name" id="selfName">Methyl's MacBook Pro</div>
+            <div class="self-ip" id="selfIp">192.168.137.12 · TLS 1.3</div>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btnOpenPairSelf" title="查看本机公钥指纹">指纹</button>
+        </div>
+
+        <button class="health-chip" id="btnHealthChip" data-view-jump="diagnostics">
+          <span style="display:flex;align-items:center;gap:7px">
+            <span class="health-dot" id="healthDot" style="background:var(--ok)"></span>
+            <span id="healthText">后端服务运行正常</span>
+          </span>
+          <span style="font-size:11px;color:var(--text-tertiary)">诊断 ›</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Pane -->
+    <main class="main-pane">
+      <!-- Global In-App Error Banner -->
+      <div class="app-banner" id="appBanner">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          <strong id="bannerTitle">后端连接异常</strong>
+          <span id="bannerMsg" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+        </div>
+        <div class="banner-actions">
+          <button class="btn btn-secondary btn-sm" id="btnBannerRetry">重试连接</button>
+          <button class="btn btn-primary btn-sm" id="btnBannerDiag">一键诊断</button>
+        </div>
+      </div>
+
+      <!-- Top Header -->
+      <header class="main-header">
+        <div class="header-peer">
+          <div class="device-avatar" id="headerAvatar">💻</div>
+          <div style="min-width:0">
+            <div class="header-title" id="headerTitle">Windows 台式机</div>
+            <div class="header-sub" id="headerSub">192.168.137.1 · 局域网直连 · TLS 1.3 已信任</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <div class="demo-bar" id="demoBar" title="前端原型阶段用于预览所有正常/异常状态">
+            <span>原型场景</span>
+            <select id="demoScenario">
+              <option value="normal">正常在线</option>
+              <option value="backend_offline">模拟：后端离线</option>
+              <option value="perm_fallback">模拟：目录权限受限</option>
+              <option value="disk_full">模拟：磁盘空间不足</option>
+            </select>
+          </div>
+          <a class="btn btn-secondary btn-sm" href="mobile.html" target="_blank" style="text-decoration:none">手机端预览</a>
+          <button class="btn btn-secondary btn-sm" id="btnVerifyPeer">核对指纹</button>
+          <button class="btn btn-secondary btn-sm" id="btnOpenDownloads">接收目录</button>
+        </div>
+      </header>
+
+      <!-- View 1: Transfer Timeline -->
+      <section class="view active" id="view-transfer">
+        <div class="timeline" id="timeline"></div>
+        <div class="composer-wrap">
+          <div class="composer" id="dropZone">
+            <div class="composer-toolbar">
+              <div class="toolbar-left">
+                <button class="btn btn-secondary btn-sm" id="btnPickFile">＋ 选择文件</button>
+                <button class="btn btn-ghost btn-sm" id="btnPickFolder">发送文件夹</button>
+                <input type="file" id="fileInput" multiple hidden>
+              </div>
+              <div class="toolbar-left">
+                <span style="font-size:12px;color:var(--text-tertiary)">同名文件：</span>
+                <select class="select-compact" id="conflictSelect">
+                  <option value="rename">自动重命名</option>
+                  <option value="skip">跳过已有</option>
+                  <option value="overwrite">覆盖同名</option>
+                </select>
+              </div>
+            </div>
+            <div class="composer-input-row">
+              <textarea id="msgInput" rows="1" placeholder="输入文字或拖拽文件到此处发送（Enter 发送，Shift+Enter 换行）"></textarea>
+              <button class="btn btn-primary" id="btnSendMsg">发送</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Cross-Internet (WAN) Transfer -->
+      <section class="view" id="view-wan">
+        <div class="page-scroll">
+          <div class="panel-card">
+            <h3 class="panel-title">
+              <span>跨公网免配置互传</span>
+              <span class="pill-badge pill-wan">P2P 打洞 + 密文中继</span>
+            </h3>
+            <p class="panel-desc">不在同一个局域网时，可通过一次性口令建立端到端加密通道（优先 P2P 直连，打洞失败自动走密文中继，中继节点无法解密内容）。</p>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+              <div class="diag-item">
+                <div class="diag-item-head">
+                  <span>本机跨网连接码</span>
+                  <button class="btn btn-ghost btn-sm" id="btnCopyWanCode">复制</button>
+                </div>
+                <div class="fp-box" id="wanMyCode" style="font-size:16px;font-weight:700;text-align:center;letter-spacing:0.12em">LD-7492-K8M3</div>
+                <div class="diag-detail">有效期 10 分钟 · 仅已信任设备可免核对直连，新设备需确认指纹。</div>
+              </div>
+              <div class="diag-item">
+                <div class="diag-item-head"><span>连接远端设备</span></div>
+                <div class="input-row">
+                  <input class="text-input" id="wanTargetCode" placeholder="输入对方连接码（如 LD-XXXX-XXXX）">
+                  <button class="btn btn-primary" id="btnConnectWan">连接</button>
+                </div>
+                <div class="diag-detail">支持跨 Wi-Fi、4G/5G 手机热点与不同城市的电脑互传。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3 class="panel-title">
+              <span>信令与中继节点</span>
+              <span class="pill-badge pill-ok" id="wanNodeStatus">公共节点已就绪 · 38ms</span>
+            </h3>
+            <p class="panel-desc">默认使用内置公共加密中继，也可随时替换为你自己的轻量中继节点地址。</p>
+            <div class="input-row">
+              <input class="text-input" id="wanRelayUrl" value="wss://relay.landrop.local (默认公共节点 / 可替换)">
+              <button class="btn btn-secondary" id="btnTestRelay">测速连通</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Finder-style Shared Box -->
+      <section class="view" id="view-shared">
+        <div class="finder-shell">
+          <div class="finder-toolbar">
+            <div style="display:flex;align-items:center;gap:8px">
+              <button class="icon-btn" id="btnFinderBack" title="返回上一级" data-ico="back"></button>
+              <div class="segmented" id="finderSourceSeg">
+                <button class="active" data-source="peer">对方共享箱</button>
+                <button data-source="local">本机共享箱</button>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <input class="text-input" id="finderSearch" placeholder="搜索文件名…" style="width:170px;padding:5px 10px;font-size:12.5px">
+              <div class="segmented" id="finderViewSeg">
+                <button class="active" data-layout="grid" title="图标视图"><span data-ico="grid"></span> 图标</button>
+                <button data-layout="list" title="列表视图"><span data-ico="list"></span> 列表</button>
+              </div>
+              <button class="btn btn-secondary btn-sm" id="btnCustomSharedPath"><span data-ico="plus"></span> 自定义路径</button>
+            </div>
+          </div>
+
+          <div class="finder-pathbar">
+            <div class="breadcrumbs" id="finderBreadcrumbs"></div>
+            <span style="font-size:11.5px;color:var(--text-tertiary)" id="finderCurrentRealPath"></span>
+          </div>
+
+          <div class="finder-body">
+            <div class="finder-sidebar">
+              <div class="section-header" style="padding:2px 4px">共享目录</div>
+              <div id="finderRootsList" style="display:flex;flex-direction:column;gap:3px"></div>
+            </div>
+            <div class="finder-content" id="finderContent"></div>
+          </div>
+
+          <div class="finder-statusbar">
+            <span id="finderStatusLeft">0 个项目</span>
+            <span>双击文件夹进入 · 点击文件一键拉取或定位</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: Built-in Diagnostics Center -->
+      <section class="view" id="view-diagnostics">
+        <div class="page-scroll">
+          <div class="panel-card">
+            <h3 class="panel-title">
+              <span>应用内诊断中心</span>
+              <div style="display:flex;gap:8px">
+                <button class="btn btn-secondary btn-sm" id="btnRunDiag">重新体检</button>
+                <button class="btn btn-primary btn-sm" id="btnCopyDiagReport">复制脱敏诊断报告</button>
+              </div>
+            </h3>
+            <p class="panel-desc">无论后端是否异常，图形界面与诊断中心均可独立运行，帮助快速定位端口、权限、证书、网络及公网节点问题。</p>
+            <div class="diag-grid" id="diagGrid"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3 class="panel-title">
+              <span>脱敏运行日志</span>
+              <span class="pill-badge pill-neutral">不含个人路径、IP 与隐私数据</span>
+            </h3>
+            <div class="log-box" id="diagLogs"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 5: Settings -->
+      <section class="view" id="view-settings">
+        <div class="page-scroll">
+          <div class="panel-card">
+            <h3 class="panel-title"><span>常规与传输设置</span></h3>
+            <p class="panel-desc">所有更改实时同步至本地后端配置。</p>
+            <div style="display:flex;flex-direction:column;gap:12px">
+              <div>
+                <div style="font-size:12.5px;font-weight:600;margin-bottom:5px">本机显示名称</div>
+                <div class="input-row">
+                  <input class="text-input" id="setDeviceName" value="Methyl's MacBook Pro">
+                  <button class="btn btn-primary" id="btnSaveSettings">保存</button>
+                </div>
+              </div>
+              <div>
+                <div style="font-size:12.5px;font-weight:600;margin-bottom:5px">默认接收目录</div>
+                <input class="text-input" id="setDownloadDir" value="~/Downloads/LanDrop" readonly>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3 class="panel-title">
+              <span>外观与背景自定义</span>
+              <button class="btn btn-ghost btn-sm" id="btnResetBg">恢复默认</button>
+            </h3>
+            <p class="panel-desc">自定义窗口背景壁纸与毛玻璃通透度，自动适配浅色与深色模式。</p>
+            <div style="display:flex;flex-direction:column;gap:14px">
+              <div>
+                <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">图形渲染模式（防止老旧显卡/驱动不支持）</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap" id="renderModeButtons">
+                  <button class="btn btn-secondary btn-sm" data-render-set="auto">自动检测</button>
+                  <button class="btn btn-secondary btn-sm" data-render-set="gpu">液态玻璃（硬件加速）</button>
+                  <button class="btn btn-secondary btn-sm" data-render-set="cpu">纯 CPU 软解（兼容模式）</button>
+                </div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-top:5px" id="renderModeHint"></div>
+              </div>
+              <div>
+                <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">主题模式</div>
+                <div style="display:flex;gap:8px" id="themeButtons">
+                  <button class="btn btn-secondary btn-sm" data-theme-set="auto">跟随系统</button>
+                  <button class="btn btn-secondary btn-sm" data-theme-set="light">浅色</button>
+                  <button class="btn btn-secondary btn-sm" data-theme-set="dark">深色</button>
+                </div>
+              </div>
+              <div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                  <span style="font-size:12.5px;font-weight:600">背景壁纸预设 / 本地图片</span>
+                  <button class="btn btn-secondary btn-sm" id="btnUploadBg">上传本地图片…</button>
+                  <input type="file" id="bgFileInput" accept="image/*" hidden>
+                </div>
+                <div class="wallpaper-grid" id="wallpaperGrid"></div>
+              </div>
+              <div class="slider-row">
+                <span style="width:95px">液态玻璃浓度</span>
+                <input type="range" id="rangeAlpha" min="6" max="55" value="18">
+                <span id="alphaVal" style="width:42px;text-align:right;font-family:var(--font-mono)">18%</span>
+              </div>
+              <div class="slider-row">
+                <span style="width:95px">毛玻璃模糊</span>
+                <input type="range" id="rangeBlur" min="4" max="28" value="12">
+                <span id="blurVal" style="width:42px;text-align:right;font-family:var(--font-mono)">12px</span>
+              </div>
+              <div class="slider-row">
+                <span style="width:95px">背景柔和蒙版</span>
+                <input type="range" id="rangeScrim" min="0" max="60" value="6">
+                <span id="scrimVal" style="width:42px;text-align:right;font-family:var(--font-mono)">6%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3 class="panel-title"><span>设备身份与信任管理</span></h3>
+            <p class="panel-desc">每台设备拥有独立公私钥，网络上永不传输明文密码。</p>
+            <div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px">本机 SHA-256 公钥指纹</div>
+            <div class="fp-box" id="ownFingerprint"></div>
+            <div style="font-size:12.5px;font-weight:600;margin:14px 0 8px">已信任设备</div>
+            <div id="trustedList" style="display:flex;flex-direction:column;gap:8px"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Fingerprint Pair Modal -->
+  <div class="modal-backdrop" id="pairModal">
+    <div class="modal-card">
+      <div class="panel-title" style="margin:0">
+        <span>核对设备公钥指纹</span>
+        <button class="icon-btn" id="btnClosePair">✕</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-secondary)" id="pairDesc">请确认两端显示的指纹完全一致，确认后该设备将长期免密加密互通。</div>
+      <div>
+        <div style="font-size:12px;color:var(--text-tertiary);margin-bottom:4px">对方设备指纹</div>
+        <div class="fp-box" id="modalRemoteFp"></div>
+      </div>
+      <div>
+        <div style="font-size:12px;color:var(--text-tertiary);margin-bottom:4px">本机设备指纹</div>
+        <div class="fp-box" id="modalOwnFp"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button class="btn btn-secondary" id="btnCancelPair">关闭</button>
+        <button class="btn btn-primary" id="btnConfirmTrust">确认指纹一致并信任</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Shared Path Modal -->
+  <div class="modal-backdrop" id="sharedPathModal">
+    <div class="modal-card">
+      <div class="panel-title" style="margin:0">
+        <span>自定义本机共享箱路径</span>
+        <button class="icon-btn" id="btnCloseSharedPath">✕</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-secondary)">
+        添加一个本机目录到共享箱，已信任设备即可按访达层级浏览并按需拉取（后续接 Tauri 壳后支持一键系统文件夹选择器）。
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <input class="text-input" id="inputSharedAlias" placeholder="显示名称（如：项目文档）">
+        <input class="text-input" id="inputSharedPath" placeholder="目录绝对路径（如：~/Documents/Projects 或 D:\Projects）">
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button class="btn btn-secondary" id="btnCancelSharedPath">取消</button>
+        <button class="btn btn-primary" id="btnConfirmSharedPath">添加共享目录</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

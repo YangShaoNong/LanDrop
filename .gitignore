@@ -1,0 +1,44 @@
+# macOS / Windows OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python & virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv-win/
+.pytest_cache/
+
+# Build & distribution outputs (publish binaries via GitHub Releases instead)
+build/
+dist/
+*.spec
+*.dmg
+*.exe
+*.apk
+*.zip
+*.sha256
+
+# Android / Gradle local caches & SDK paths
+android/.gradle/
+android/.idea/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.iml
+
+# Secrets, keys, local runtime identities & logs
+.env
+.env.*
+*.jks
+*.keystore
+*.pem
+*.key
+*.dpapi
+*.der
+startup.log
+.landrop/
+.landrop-partial/

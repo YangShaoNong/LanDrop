@@ -1,0 +1,654 @@
+"""Automated end-to-end tests for LanDrop (simulating Mac <-> Windows peers)."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import ssl
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app import config as config_module  # noqa: E402
+from app.config import AppConfig  # noqa: E402
+from app.discovery import PeerDiscovery  # noqa: E402
+from app.identity import Identity  # noqa: E402
+from app import transport  # noqa: E402
+from app.server import LanDropHTTPServer, LanDropRequestHandler, TransferState  # noqa: E402
+
+
+def start_instance(name: str, tmp: Path):
+    dl = tmp / f"{name}_dl"
+    sh = tmp / f"{name}_shared"
+    dl.mkdir(parents=True, exist_ok=True)
+    sh.mkdir(parents=True, exist_ok=True)
+
+    cfg = AppConfig(
+        device_id="id-" + name.split()[0],
+        device_name=name,
+        download_dir=str(dl),
+        shared_dir=str(sh),
+    )
+    disc = PeerDiscovery(cfg)
+    state = TransferState(cfg, disc, identity=Identity.ephemeral())
+    srv = LanDropHTTPServer(("127.0.0.1", 0), LanDropRequestHandler, state)
+    cfg.http_port = srv.server_port
+    t = threading.Thread(target=srv.serve_forever, args=(0.03,), daemon=True)
+    t.start()
+    # Network discovery has its own isolated tests. Do not broadcast test devices.
+    return cfg, disc, state, srv
+
+
+def http_json(url: str, method: str = "GET", body: dict | None = None, headers: dict | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if body is not None else {}
+    hdrs['X-LanDrop-Local'] = '1'
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=5.0) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+class TestLanDropEndToEnd(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Never let tests write to the user's real ~/.landrop/config.json.
+        cls._orig_config_dir = config_module.CONFIG_DIR
+        cls._orig_config_file = config_module.CONFIG_FILE
+
+    def setUp(self):
+        persistent = patch.object(Identity, '__init__', side_effect=AssertionError('persistent identity in test'))
+        persistent.start()
+        self.addCleanup(persistent.stop)
+        tmp = tempfile.TemporaryDirectory(prefix='landrop_test_')
+        self.addCleanup(tmp.cleanup)
+        self.tmpdir = Path(tmp.name)
+        config_module.CONFIG_DIR = self.tmpdir / "config"
+        config_module.CONFIG_FILE = config_module.CONFIG_DIR / "config.json"
+        self.mac_cfg, self.mac_disc, self.mac_state, self.mac_srv = start_instance(
+            "MacBook (Mac)", self.tmpdir
+        )
+        self.win_cfg, self.win_disc, self.win_state, self.win_srv = start_instance(
+            "Workstation (Windows)", self.tmpdir
+        )
+        self.mac_url = f"http://127.0.0.1:{self.mac_cfg.http_port}"
+        self.win_url = f"http://127.0.0.1:{self.win_cfg.http_port}"
+
+    def tearDown(self):
+        self.mac_disc.stop()
+        self.win_disc.stop()
+        self.mac_srv.shutdown()
+        self.win_srv.shutdown()
+        self.mac_srv.server_close()
+        self.win_srv.server_close()
+
+    @classmethod
+    def tearDownClass(cls):
+        config_module.CONFIG_DIR = cls._orig_config_dir
+        config_module.CONFIG_FILE = cls._orig_config_file
+
+    def test_01_ui_and_info(self):
+        with urllib.request.urlopen(f"{self.mac_url}/", timeout=3.0) as resp:
+            html = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("LanDrop", html)
+        status, info = http_json(f"{self.win_url}/api/info")
+        self.assertEqual(status, 200)
+        self.assertEqual(info["device_name"], "Workstation (Windows)")
+
+    def test_02_manual_peer_add(self):
+        status, data = http_json(
+            f"{self.mac_url}/api/peers/manual",
+            method="POST",
+            body={"address": urllib.parse.urlsplit(self.win_url).netloc},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["peer"]["device_name"], "Workstation (Windows)")
+
+    def test_03_streaming_upload_and_conflict_rename(self):
+        payload = b"hello mac-to-windows transfer!" * 50000  # ~1.5 MB
+        expected_sha = hashlib.sha256(payload).hexdigest()[:16]
+
+        for _ in range(2):
+            req = urllib.request.Request(
+                f"{self.win_url}/api/upload",
+                data=payload,
+                method="POST",
+                headers={
+                    "X-LanDrop-Local": "1",
+                    "Content-Length": str(len(payload)),
+                    "X-Filename": urllib.parse.quote("demo_视频.bin"),
+                    "X-Relative-Path": urllib.parse.quote("demo_视频.bin"),
+                    "X-Sender": urllib.parse.quote("MacBook (Mac)"),
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                self.assertEqual(resp.status, 200)
+                res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["entry"]["sha256"], expected_sha)
+
+        dl_dir = Path(self.win_cfg.download_dir)
+        self.assertTrue((dl_dir / "demo_视频.bin").exists())
+        self.assertTrue((dl_dir / "demo_视频 (1).bin").exists())
+        self.assertEqual((dl_dir / "demo_视频.bin").read_bytes(), payload)
+
+    def test_04_folder_relative_path_and_traversal_safe(self):
+        data = b"nested file content"
+        req = urllib.request.Request(
+            f"{self.mac_url}/api/upload",
+            data=data,
+            method="POST",
+            headers={
+                "X-LanDrop-Local": "1",
+                "Content-Length": str(len(data)),
+                "X-Filename": "hello.txt",
+                "X-Relative-Path": "projectA/src/hello.txt",
+                "X-Sender": "Windows",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(
+            (Path(self.mac_cfg.download_dir) / "projectA" / "src" / "hello.txt").read_bytes(),
+            data,
+        )
+
+        # Path traversal attempt must stay inside download_dir
+        req2 = urllib.request.Request(
+            f"{self.mac_url}/api/upload",
+            data=b"safe",
+            method="POST",
+            headers={
+                "X-LanDrop-Local": "1",
+                "Content-Length": "4",
+                "X-Filename": "evil.txt",
+                "X-Relative-Path": "../../etc/evil.txt",
+            },
+        )
+        with urllib.request.urlopen(req2, timeout=5.0) as resp:
+            self.assertEqual(resp.status, 200)
+            res = json.loads(resp.read().decode("utf-8"))
+            saved = Path(res["entry"]["saved_to"]).resolve()
+            self.assertTrue(str(saved).startswith(str(Path(self.mac_cfg.download_dir).resolve())))
+
+    def test_05_clipboard_message(self):
+        status, res = http_json(
+            f"{self.mac_url}/api/clipboard",
+            method="POST",
+            body={"text": "ssh user@192.168.1.10", "sender": "Workstation (Windows)"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(res["ok"])
+        _, hist = http_json(f"{self.mac_url}/api/history")
+        self.assertEqual(hist["messages"][0]["text"], "ssh user@192.168.1.10")
+
+    def _trust(self, local_url, discovery, remote_url, remote_state):
+        peer = discovery.add_manual_peer(urllib.parse.urlsplit(remote_url).netloc)
+        self.assertIsNotNone(peer)
+        body = {key: peer[key] for key in ('device_id', 'url', 'fingerprint')}
+        self.assertEqual(body['fingerprint'], remote_state.trust.identity.fingerprint)
+        http_json(local_url + '/api/inspect', 'POST', body)
+        self.assertEqual(http_json(local_url + '/api/local-config')[1]['trusted'], [])
+        http_json(local_url + '/api/trust', 'POST', body)
+        trusted = http_json(local_url + '/api/local-config')[1]['trusted']
+        self.assertEqual([row['fingerprint'] for row in trusted], [body['fingerprint']])
+        return {'X-LD-Target': body['device_id'], 'X-LD-Expected': body['fingerprint'],
+                'X-LD-Url': body['url']}
+
+    def _pair(self):
+        headers = self._trust(self.mac_url, self.mac_disc, self.win_url, self.win_state)
+        self._trust(self.win_url, self.win_disc, self.mac_url, self.mac_state)
+        return headers
+
+    def _tls(self, path, method='GET', headers=None, body=None):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection('127.0.0.1', self.win_cfg.http_port, context=context, timeout=5)
+        try:
+            conn.connect()
+            self.assertEqual(conn.sock.version(), 'TLSv1.3')
+            leaf = conn.sock.getpeercert(binary_form=True)
+            self.assertEqual(hashlib.sha256(leaf).hexdigest(), self.win_state.trust.identity.fingerprint)
+            conn.request(method, path, headers=headers or {}, body=body)
+            with conn.getresponse() as response:
+                raw = response.read()
+                return response.status, json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    def _proof(self, path, method='GET', identity=None):
+        identity = identity or self.mac_state.trust.identity
+        nonce = self._tls('/api/challenge')[1]['nonce']
+        challenge = transport.proof(self.win_state.trust.identity.fingerprint,
+                                    self.mac_cfg.device_id, nonce, method, path)
+        return {'X-LD-Id': self.mac_cfg.device_id, 'X-LD-Nonce': nonce,
+                'X-LD-Cert': identity.certificate, 'X-LD-Signature': identity.sign(challenge)}
+
+    def test_06_shared_box_list_and_pull(self):
+        headers = self._pair()
+        shared_file = Path(self.win_cfg.shared_dir) / 'assets' / 'logo.txt'
+        shared_file.parent.mkdir(parents=True, exist_ok=True)
+        shared_file.write_text('shared asset 123', encoding='utf-8')
+        status, res = http_json(self.mac_url + '/api/relay/shared', headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(res['files'][0]['rel_path'], 'assets/logo.txt')
+        status, pull = http_json(self.mac_url + '/api/relay/pull-shared', 'POST',
+                                 {'rel_path': 'assets/logo.txt'}, headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(pull['ok'])
+        pulled = Path(pull['entry']['saved_to'])
+        self.assertEqual(pulled.read_text(encoding='utf-8'), 'shared asset 123')
+
+    def test_07_mutual_pairing_and_revocation(self):
+        headers = self._trust(self.mac_url, self.mac_disc, self.win_url, self.win_state)
+        check = self.mac_url + '/api/relay/auth-check'
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            http_json(check, headers=headers)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        self._trust(self.win_url, self.win_disc, self.mac_url, self.mac_state)
+        self.assertTrue(http_json(check, headers=headers)[1]['ok'])
+        http_json(self.mac_url + '/api/relay/clipboard', 'POST', {'text': 'paired'}, headers)
+        self.assertEqual(http_json(self.win_url + '/api/history')[1]['messages'][0]['text'], 'paired')
+        http_json(self.win_url + '/api/revoke', 'POST', {'device_id': self.mac_cfg.device_id})
+        self.assertEqual(http_json(self.win_url + '/api/local-config')[1]['trusted'], [])
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            http_json(check, headers=headers)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        self.assertEqual(self._tls('/api/auth-check', headers=self._proof('/api/auth-check'))[0], 401)
+
+    def test_reverse_hotspot_hint_and_new_ip(self):
+        from ipaddress import IPv4Interface
+        nic = config_module.LanInterface(IPv4Interface('192.168.137.1/24'))
+        disc = self.win_disc
+        disc._interfaces = (nic,)
+        key = self.mac_cfg.device_id
+        with patch.object(disc, 'hint_client', wraps=disc.hint_client) as hint:
+            transport.inspect_endpoint('127.0.0.1', self.win_cfg.http_port, advertise=key)
+            hint.assert_called_once_with('127.0.0.1', key)
+        self.assertTrue(disc._jobs.empty())   # no reflection outside the subnet
+        for _ in range(20):
+            disc.hint_client('192.168.137.130', key)
+        self.assertEqual(disc._jobs.qsize(), 1)
+        self.assertIsNone(disc.get_peer(key))
+        info = dict(device_id=key, device_name='Mac', secure=True, http_port=8765,
+                    fingerprint=self.mac_state.trust.identity.fingerprint)
+        with patch('app.discovery.lan_interfaces', return_value=(nic,)), \
+             patch('app.discovery.inspect_endpoint', return_value=info) as check, \
+             patch.object(disc._jobs, 'task_done', side_effect=disc._stop_event.set):
+            disc._probe_loop()
+            check.assert_called_once_with('192.168.137.130', 8765, timeout=4.0, advertise=None)
+        self.assertEqual(disc.get_peer(key)['ip'], '192.168.137.130')
+        self.assertEqual(self.win_state.trust.get(key), {})
+        disc._record_peer(info, '192.168.137.132', 'beacon')
+        disc._record_peer(info, '192.168.137.130', 'udp')
+        self.assertEqual(disc.get_peer(key)['ip'], '192.168.137.132')
+        stale = {'device_id': key, 'url':'http://192.168.137.130:8765'}
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            http_json(self.win_url+'/api/inspect', 'POST', stale)
+        self.assertEqual(err.exception.code, 403)
+        err.exception.close()
+
+    def test_shared_visibility_and_regular_download(self):
+        folder = Path(self.win_cfg.shared_dir)
+        (folder/'ok.txt').write_bytes(b'hello')
+        (folder/'.hidden').write_bytes(b'private')
+        try:
+            (folder/'alias').symlink_to(folder/'ok.txt')
+        except OSError:
+            pass  # Windows can require developer mode for links.
+        listed = http_json(self.win_url+'/api/shared')[1]['files']
+        self.assertEqual([x['name'] for x in listed], ['ok.txt'])
+        url = self.win_url+'/api/shared/download?path='
+        with urllib.request.urlopen(url+'ok.txt') as resp:
+            self.assertEqual(resp.read(), b'hello')
+            self.assertEqual(resp.headers['Cache-Control'], 'no-store')
+        for name in ('.hidden', 'alias'):
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(url+name)
+            with denied.exception as response:
+                self.assertEqual(response.code, 404)
+
+    def test_history_budget_and_json_types(self):
+        with patch('app.server.MAX_MESSAGE_MEMORY', 150):
+            for i in range(4):
+                self.win_state.add_message(str(i)*90, 'Mac')
+            self.assertEqual([m['text'] for m in self.win_state.snapshot()['messages']], ['3'*90])
+        for data in ([], {'text': 123}):
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                http_json(self.win_url+'/api/clipboard', 'POST', data)
+            with denied.exception as response:
+                self.assertEqual(response.code, 400)
+
+    def test_worker_release(self):
+        server = self.win_srv
+        request = unittest.mock.Mock()
+        with patch('http.server.ThreadingHTTPServer.process_request', side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                server.process_request(request, ('192.168.137.2', 8765))
+        with self.assertRaises(ValueError):
+            server._pools[False].release()
+
+    def test_reload_trust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            owner = self.mac_state.trust.identity
+            record = transport.inspect_endpoint('127.0.0.1', self.win_cfg.http_port)
+            key = record['device_id']
+            transport.Trust(owner, directory).update(key, record)
+            loaded = transport.Trust(owner, directory)
+            self.assertEqual(loaded.get(key)['fingerprint'], record['fingerprint'])
+            with self.assertRaises(ValueError):
+                transport.Trust(Identity.ephemeral(), directory)
+            loaded.update(key)
+            self.assertFalse(transport.Trust(owner, directory).get(key))
+
+    def test_08_tls_is_never_local(self):
+        status, info = self._tls('/api/info')
+        self.assertEqual(status, 200)
+        self.assertTrue(info['secure'])
+        self.assertNotIn('trusted', info)
+        self.assertNotIn('local_pin', info)
+        local = http_json(self.win_url + '/api/local-config')[1]
+        self.assertEqual(local['fingerprint'], info['fingerprint'])
+        spoof = {'X-LanDrop-Local': '1', 'X-Pin': '246810'}
+        for path in ('/api/local-config', '/api/history', '/api/peers'):
+            self.assertEqual(self._tls(path, headers=spoof)[0], 403)
+        for path in ('/api/settings', '/api/trust', '/api/revoke', '/api/relay/clipboard'):
+            self.assertEqual(self._tls(path, 'POST', spoof, b'{}')[0], 403)
+        self.assertEqual(self._tls('/api/auth-check?pin=246810', headers=spoof)[0], 401)
+        self.assertEqual(self._tls('/api/clipboard', 'POST', spoof, b'{"text":"no"}')[0], 401)
+
+    def test_proof_replay_wrong_certificate_and_digest_required(self):
+        self._pair()
+        path = '/api/auth-check'
+        valid = self._proof(path)
+        self.assertEqual(self._tls(path, headers=valid)[0], 200)
+        self.assertEqual(self._tls(path, headers=valid)[0], 401)
+        wrong = self._proof(path, identity=Identity.ephemeral())
+        self.assertEqual(self._tls(path, headers=wrong)[0], 401)
+        self.assertEqual(self._tls(path, headers=self._proof('/api/shared'))[0], 401)
+        headers = self._proof('/api/upload', 'POST')
+        headers['X-Relative-Path'] = 'missing-digest.txt'
+        # Even an empty file requires an authenticated digest.
+        self.assertEqual(self._tls('/api/upload', 'POST', headers, b'')[0], 400)
+        self.assertEqual(self._tls('/api/upload', 'POST', self._proof('/api/upload', 'POST'), b'no digest')[0], 400)
+        self.assertFalse(list(Path(self.win_cfg.download_dir).iterdir()))
+
+    def test_relay_upload_and_wrong_tls_leaf(self):
+        headers = self._pair()
+        data = b'paired upload' * 100000
+        sha = hashlib.sha256(data).hexdigest()
+        headers.update({'X-LanDrop-Local': '1', 'X-Relative-Path': 'project/.env',
+                        'X-Content-SHA256': sha})
+        request = urllib.request.Request(self.mac_url + '/api/relay/upload', data=data, headers=headers)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(json.load(response)['sha256'], sha)
+        self.assertEqual((Path(self.win_cfg.download_dir) / 'project/.env').read_bytes(), data)
+        # A stale route now responds with a different leaf under the trusted ID.
+        peer = self.mac_disc.get_peer(self.win_cfg.device_id)
+        peer['port'] = self.mac_cfg.http_port
+        with self.assertRaises(transport.PairError):
+            with transport.request(self.mac_state, peer, headers['X-LD-Expected'], 'GET', '/api/auth-check'):
+                self.fail('wrong server certificate accepted')
+
+    def test_09_parallel_hidden_files(self):
+        def send(i):
+            data = bytes([i]) * 65536
+            sha = hashlib.sha256(data).hexdigest()
+            req = urllib.request.Request(self.win_url+'/api/upload', data=data, headers={
+                'X-LanDrop-Local': '1', 'X-Relative-Path': 'project/.github/.env', 'X-Content-SHA256': sha})
+            with urllib.request.urlopen(req, timeout=5) as res:
+                receipt = json.load(res)
+            self.assertEqual(receipt['sha256'], sha)
+            dest = Path(receipt['entry']['saved_to'])
+            self.assertEqual(dest.read_bytes(),data)
+            return dest
+        with ThreadPoolExecutor(6) as pool:
+            files = set(pool.map(send, range(18)))
+        self.assertEqual(len(files), 18)
+        self.assertIn(Path(self.win_cfg.download_dir).resolve()/'project/.github/.env',files)
+
+    def test_10_digest_rejection_and_short_read(self):
+        from app.storage import receive
+        from io import BytesIO
+        root = Path(self.win_cfg.download_dir)
+        req = urllib.request.Request(self.win_url+'/api/upload',data=b'change',headers={'X-LanDrop-Local':'1','X-Content-SHA256':'0'*64})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req,timeout=5)
+        self.assertEqual(ctx.exception.code,400)
+        ctx.exception.close()
+        with self.assertRaises(ValueError):
+            receive(BytesIO(b'part'),root,Path('sample'),100)
+        self.assertFalse(list(root.iterdir()))
+        self.assertFalse(self.win_state.history)
+
+    def test_11_config_recovery(self):
+        block = self.tmpdir/'file'
+        block.touch()
+        self.win_cfg.device_name='original'
+        self.win_cfg.download_dir=str(block/'offline')
+        self.win_cfg.save()
+        config_module.CONFIG_FILE.write_text('{',encoding='utf8')
+        cfg=AppConfig.load()
+        self.assertEqual(cfg.to_dict(),self.win_cfg.to_dict())
+        with patch.object(self.win_cfg,'save',side_effect=OSError('disk')):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                http_json(self.win_url+'/api/settings','POST',{'device_name':'changed'})
+            ctx.exception.close()
+        self.assertEqual(self.win_cfg.device_name,'original')
+
+    def test_12_refresh_and_local_control(self):
+        with patch.object(self.win_disc,'refresh') as refresh:
+            http_json(self.win_url+'/api/discover','POST',{})
+            refresh.assert_called_once()
+        with urllib.request.urlopen(self.win_url + '/') as page:
+            self.assertEqual(page.headers.get('Referrer-Policy'), 'same-origin')
+        for path in ('/api/upload', '/api/clipboard'):
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                urllib.request.urlopen(self.win_url + path, data=b'{}', timeout=5)
+            self.assertEqual(missing.exception.code, 403)
+            missing.exception.close()
+        for hdrs in ({'X-LanDrop-Local':'0'}, {'Origin':'https://example.org'}, {'Origin':'null'}):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                http_json(self.win_url+'/api/settings','POST',{'device_name':'changed'},hdrs)
+            self.assertEqual(ctx.exception.code,403)
+            ctx.exception.close()
+
+    def test_13_reveal_windows(self):
+        folder = Path(self.win_cfg.download_dir).resolve() / '中文, project'
+        folder.mkdir()
+        file = folder/'test (1).txt'
+        file.touch()
+        def reveal(rel):
+            return http_json(self.win_url+'/api/open-folder','POST',{'rel_path':rel})[1]
+        rel = folder.name+'/'+file.name
+        with patch('app.config.platform.system',return_value='Windows'), patch('app.config._reveal_windows_file',return_value=True) as show, patch('subprocess.Popen') as child:
+            self.assertTrue(reveal(rel)['ok'])
+            show.assert_called_once_with(file)
+            show.return_value=False
+            data=reveal(rel)
+            self.assertFalse(data['ok'])
+            self.assertEqual(data['folder'],str(folder))
+            self.assertFalse(reveal(rel+'-missing')['ok'])
+            self.assertFalse((folder/(file.name+'-missing')).exists())
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                reveal('../outside')
+            self.assertEqual(err.exception.code,400)
+            err.exception.close()
+            self.assertEqual(show.call_count,2)
+            child.assert_not_called()
+
+    def test_14_resumable_chunked_resume_and_retry(self):
+        # Pair Mac <-> Win and verify /api/info advertises 2.3.0 resumable_upload
+        _, info = http_json(f"{self.win_url}/api/info")
+        self.assertEqual(info["version"], "2.3.0")
+        self.assertTrue(info["resumable_upload"])
+        self.assertEqual(info["chunk_size"], 2 * 1024 * 1024)
+
+        relay_hdr = self._pair()
+
+        chunk_size = 64 * 1024
+        payload = (b"LanDrop-2.3-Resumable-Block-" * 5000)[:chunk_size * 2 + 12345]
+        full_sha = hashlib.sha256(payload).hexdigest()
+
+        # 1. Init session
+        status, init1 = http_json(
+            f"{self.mac_url}/api/relay/upload-init", "POST",
+            {"rel_path": "videos/clip.bin", "filename": "clip.bin", "size": len(payload),
+             "sha256": full_sha, "chunk_size": chunk_size, "conflict": "rename"},
+            relay_hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(init1["total_chunks"], 3)
+        self.assertEqual(init1["received_chunks"], [])
+        uid = init1["upload_id"]
+
+        # 2. Send chunk 0
+        c0 = payload[:chunk_size]
+        req0 = urllib.request.Request(
+            f"{self.mac_url}/api/relay/upload-chunk", data=c0, method="POST",
+            headers={"X-LanDrop-Local": "1", **relay_hdr,
+                     "X-Upload-Id": uid, "X-Chunk-Index": "0",
+                     "X-Chunk-SHA256": hashlib.sha256(c0).hexdigest()},
+        )
+        with urllib.request.urlopen(req0, timeout=5) as resp:
+            r0 = json.loads(resp.read())
+        self.assertEqual(r0["received_count"], 1)
+
+        # 3. Send chunk 1 with corrupted SHA-256 -> must reject with 400
+        c1 = payload[chunk_size:chunk_size * 2]
+        req_bad = urllib.request.Request(
+            f"{self.mac_url}/api/relay/upload-chunk", data=c1, method="POST",
+            headers={"X-LanDrop-Local": "1", **relay_hdr,
+                     "X-Upload-Id": uid, "X-Chunk-Index": "1",
+                     "X-Chunk-SHA256": "0" * 64},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
+            urllib.request.urlopen(req_bad, timeout=5)
+        self.assertEqual(bad_ctx.exception.code, 400)
+        bad_ctx.exception.close()
+
+        # 4. Simulate pause/disconnect -> re-init must resume with chunk 0 already received
+        status, init2 = http_json(
+            f"{self.mac_url}/api/relay/upload-init", "POST",
+            {"rel_path": "videos/clip.bin", "filename": "clip.bin", "size": len(payload),
+             "sha256": full_sha, "chunk_size": chunk_size, "conflict": "rename"},
+            relay_hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(init2["upload_id"], uid)
+        self.assertEqual(init2["received_chunks"], [0])
+        self.assertEqual(init2["received_bytes"], len(c0))
+
+        # 5. Upload remaining chunks 1 & 2
+        for idx, block in ((1, c1), (2, payload[chunk_size * 2:])):
+            req = urllib.request.Request(
+                f"{self.mac_url}/api/relay/upload-chunk", data=block, method="POST",
+                headers={"X-LanDrop-Local": "1", **relay_hdr,
+                         "X-Upload-Id": uid, "X-Chunk-Index": str(idx),
+                         "X-Chunk-SHA256": hashlib.sha256(block).hexdigest()},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+        # 6. Complete and verify disk output
+        status, done = http_json(
+            f"{self.mac_url}/api/relay/upload-complete", "POST", {"upload_id": uid}, relay_hdr
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(done["sha256"], full_sha)
+        saved = Path(self.win_cfg.download_dir) / "videos" / "clip.bin"
+        self.assertEqual(saved.read_bytes(), payload)
+
+    def test_15_resumable_conflict_policies_and_cancel(self):
+        relay_hdr = self._pair()
+        target = Path(self.win_cfg.download_dir) / "doc.txt"
+        target.write_bytes(b"original-v1")
+
+        # 1. conflict=skip -> skips immediately with zero chunks
+        new_data = b"updated-v2"
+        new_sha = hashlib.sha256(new_data).hexdigest()
+        _, skipped = http_json(
+            f"{self.mac_url}/api/relay/upload-init", "POST",
+            {"rel_path": "doc.txt", "filename": "doc.txt", "size": len(new_data),
+             "sha256": new_sha, "chunk_size": 65536, "conflict": "skip"},
+            relay_hdr,
+        )
+        self.assertTrue(skipped["skipped"])
+        self.assertEqual(target.read_bytes(), b"original-v1")
+
+        # 2. conflict=overwrite -> replaces existing file
+        _, init_ow = http_json(
+            f"{self.mac_url}/api/relay/upload-init", "POST",
+            {"rel_path": "doc.txt", "filename": "doc.txt", "size": len(new_data),
+             "sha256": new_sha, "chunk_size": 65536, "conflict": "overwrite"},
+            relay_hdr,
+        )
+        uid = init_ow["upload_id"]
+        req = urllib.request.Request(
+            f"{self.mac_url}/api/relay/upload-chunk", data=new_data, method="POST",
+            headers={"X-LanDrop-Local": "1", **relay_hdr,
+                     "X-Upload-Id": uid, "X-Chunk-Index": "0", "X-Chunk-SHA256": new_sha},
+        )
+        urllib.request.urlopen(req, timeout=5).close()
+        http_json(f"{self.mac_url}/api/relay/upload-complete", "POST", {"upload_id": uid}, relay_hdr)
+        self.assertEqual(target.read_bytes(), new_data)
+
+        # 3. cancel cleans up .part and .meta.json
+        cancel_data = b"to-cancel"
+        _, init_c = http_json(
+            f"{self.mac_url}/api/relay/upload-init", "POST",
+            {"rel_path": "temp.bin", "filename": "temp.bin", "size": len(cancel_data),
+             "sha256": hashlib.sha256(cancel_data).hexdigest(), "chunk_size": 65536, "conflict": "rename"},
+            relay_hdr,
+        )
+        cid = init_c["upload_id"]
+        partial_dir = Path(self.win_cfg.download_dir) / ".landrop-partial"
+        self.assertTrue((partial_dir / f"{cid}.part").exists())
+        http_json(f"{self.mac_url}/api/relay/upload-cancel", "POST", {"upload_id": cid}, relay_hdr)
+        self.assertFalse((partial_dir / f"{cid}.part").exists())
+        self.assertFalse((partial_dir / f"{cid}.meta.json").exists())
+
+    def test_16_resumable_disk_space_and_config_dir_switch(self):
+        relay_hdr = self._pair()
+        fake_usage = type("Usage", (), {"total": 1024, "used": 1024, "free": 1024})()
+        with patch("app.storage.shutil.disk_usage", return_value=fake_usage):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                http_json(
+                    f"{self.mac_url}/api/relay/upload-init", "POST",
+                    {"rel_path": "huge.bin", "filename": "huge.bin", "size": 50 * 1024 * 1024,
+                     "sha256": "a" * 64, "chunk_size": 65536, "conflict": "rename"},
+                    relay_hdr,
+                )
+            self.assertEqual(ctx.exception.code, 507)
+            ctx.exception.close()
+
+        # Verify set_config_dir dynamically redirects TransferState trust/identity storage
+        old_dir = config_module.CONFIG_DIR
+        alt_dir = self.tmpdir / "fallback_profile" / ".landrop"
+        try:
+            config_module.set_config_dir(alt_dir)
+            self.assertEqual(config_module.CONFIG_DIR, alt_dir.resolve())
+            self.assertEqual(config_module.CONFIG_FILE, alt_dir.resolve() / "config.json")
+        finally:
+            config_module.set_config_dir(old_dir)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

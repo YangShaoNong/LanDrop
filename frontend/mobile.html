@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>LanDrop · 手机端 UI 展示</title>
+  <link rel="stylesheet" href="styles/tokens.css">
+  <link rel="stylesheet" href="styles/app.css">
+  <style>
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px 14px;
+      gap: 12px;
+      overflow: auto;
+    }
+    .stage-toolbar {
+      position: relative;
+      z-index: 3;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 7px 14px;
+      border-radius: 999px;
+      background-color: var(--bg-surface);
+      background-image: var(--glass-edge-glint);
+      backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--glass-rim);
+    }
+    .phone-frame {
+      position: relative;
+      z-index: 3;
+      width: 394px;
+      max-width: 100%;
+      height: 820px;
+      max-height: calc(100vh - 88px);
+      border-radius: 44px;
+      border: 6px solid rgba(255, 255, 255, 0.28);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.42), inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+      background: var(--bg-wallpaper);
+      background-size: cover;
+      background-position: center;
+    }
+    .phone-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px 6px;
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+    .phone-header {
+      margin: 4px 12px 8px;
+      padding: 9px 12px;
+      border-radius: 20px;
+      background-color: var(--bg-elevated);
+      background-image: var(--glass-edge-glint);
+      backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--glass-rim);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .peer-picker-btn {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+      text-align: left;
+      padding: 2px 4px;
+      border-radius: 12px;
+    }
+    .peer-picker-btn:hover { background: var(--bg-surface-hover); }
+    .phone-content {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 4px 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .m-view { display: none; flex-direction: column; gap: 10px; flex: 1; }
+    .m-view.active { display: flex; }
+    .phone-composer {
+      margin: 0 12px 8px;
+      padding: 8px 10px;
+      border-radius: 20px;
+      background-color: var(--bg-surface);
+      background-image: var(--glass-edge-glint);
+      backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--glass-rim);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .phone-composer input { flex: 1; background: transparent; border: none; outline: none; font-size: 13.5px; user-select: text; }
+    .phone-tabbar {
+      margin: 0 12px 14px;
+      padding: 6px;
+      border-radius: 24px;
+      background-color: var(--bg-sidebar);
+      background-image: var(--glass-edge-glint);
+      backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--glass-rim);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+    }
+    .m-tab {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      padding: 7px 4px;
+      border-radius: 17px;
+      font-size: 11px;
+      font-weight: 650;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+    }
+    .m-tab.active { background: var(--bg-surface-hover); color: var(--text-primary); border-color: var(--border-subtle); }
+    .m-card {
+      padding: 13px 14px;
+      border-radius: 18px;
+      background-color: var(--bubble-peer);
+      background-image: var(--glass-edge-glint);
+      backdrop-filter: blur(calc(var(--glass-blur) * 0.72)) saturate(140%);
+      -webkit-backdrop-filter: blur(calc(var(--glass-blur) * 0.72)) saturate(140%);
+      border: 1px solid var(--bubble-peer-border);
+      box-shadow: var(--glass-rim);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .phone-frame .msg-row { max-width: 88%; }
+    .phone-frame .file-card { width: 100%; }
+
+    /* Bottom Sheet for Device Switching inside Phone Frame */
+    .m-sheet-backdrop {
+      position: absolute;
+      inset: 0;
+      z-index: 20;
+      background: rgba(8, 16, 28, 0.36);
+      display: none;
+      align-items: flex-end;
+      padding: 12px;
+    }
+    .m-sheet-backdrop.show { display: flex; }
+    .m-sheet {
+      width: 100%;
+      border-radius: 26px;
+      padding: 16px;
+      background-color: var(--bg-elevated);
+      background-image: var(--glass-edge-glint);
+      backdrop-filter: blur(22px) saturate(160%);
+      -webkit-backdrop-filter: blur(22px) saturate(160%);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--glass-rim);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    :root[data-render="cpu"] .phone-header,
+    :root[data-render="cpu"] .phone-composer,
+    :root[data-render="cpu"] .phone-tabbar,
+    :root[data-render="cpu"] .m-card,
+    :root[data-render="cpu"] .m-sheet,
+    :root[data-render="cpu"] .stage-toolbar {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      background-color: var(--cpu-surface);
+    }
+  </style>
+</head>
+<body>
+  <div class="bg-layer" id="bgLayer"></div>
+  <div class="bg-scrim"></div>
+
+  <div class="stage-toolbar">
+    <span style="font-size:12.5px;font-weight:700">LanDrop 手机端交互预览</span>
+    <a class="btn btn-secondary btn-sm" href="index.html" style="text-decoration:none">返回桌面端</a>
+    <span style="font-size:11.5px;color:var(--text-secondary)">点击手机顶部设备名或底部「设备」Tab 即可切换互传设备</span>
+  </div>
+
+  <div class="phone-frame" id="phoneFrame">
+    <div class="phone-status">
+      <span>13:42</span>
+      <span style="font-size:11.5px;opacity:0.9">TLS 1.3 · 5G / Wi-Fi</span>
+    </div>
+
+    <!-- Clickable Peer Switcher Header -->
+    <div class="phone-header">
+      <button class="peer-picker-btn" id="btnOpenPeerSheet" title="点击切换互传设备">
+        <div class="device-avatar" id="mHeaderIcon" style="width:34px;height:34px"></div>
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:5px">
+            <span style="font-weight:700;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="mHeaderTitle">Windows 台式机</span>
+            <span style="font-size:11px;opacity:0.75">▾</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-secondary)" id="mHeaderSub">192.168.137.1 · 已信任 · 点击切换</div>
+        </div>
+      </button>
+      <span class="pill-badge pill-ok" id="mHeaderBadge">正常</span>
+    </div>
+
+    <div class="phone-content">
+      <!-- Tab 1: Transfer -->
+      <div class="m-view active" id="mview-transfer"></div>
+
+      <!-- Tab 2: Devices & WAN -->
+      <div class="m-view" id="mview-devices">
+        <div class="m-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13.5px">点击选择互传设备</strong>
+            <button class="btn btn-ghost btn-sm" id="mBtnRefreshPeers">扫描刷新</button>
+          </div>
+          <div id="mDeviceList" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+        <div class="m-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13.5px">跨公网连接码</strong>
+            <span class="pill-badge pill-wan">P2P + 中继</span>
+          </div>
+          <div class="fp-box" style="text-align:center;font-weight:700;font-size:15px">LD-7492-K8M3</div>
+          <div class="input-row">
+            <input class="text-input" placeholder="输入对方连接码">
+            <button class="btn btn-primary btn-sm" id="mBtnWanConnect">连接</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Finder Shared Box -->
+      <div class="m-view" id="mview-shared">
+        <div class="m-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13.5px">访达共享箱</strong>
+            <div class="segmented" id="mSharedSeg">
+              <button class="active" data-msrc="peer">对方</button>
+              <button data-msrc="local">本机</button>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary)" id="mSharedPath">Windows 台式机 › 共享箱</div>
+          <div id="mSharedItems" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Personalization & Diagnostics -->
+      <div class="m-view" id="mview-diag">
+        <div class="m-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13.5px">个性化与渲染模式</strong>
+            <button class="btn btn-ghost btn-sm" id="mBtnUploadBg">自定义图片</button>
+            <input type="file" id="mBgInput" accept="image/*" hidden>
+          </div>
+          <div class="wallpaper-grid" id="mWpGrid" style="grid-template-columns:repeat(3,1fr);gap:7px"></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px" id="mThemeButtons">
+            <button class="btn btn-primary btn-sm" data-mtheme="auto">跟随系统</button>
+            <button class="btn btn-secondary btn-sm" data-mtheme="light">浅色</button>
+            <button class="btn btn-secondary btn-sm" data-mtheme="dark">深色</button>
+            <button class="btn btn-secondary btn-sm" id="mBtnRender">GPU / CPU 软解</button>
+          </div>
+          <div class="slider-row" style="font-size:12px">
+            <span>玻璃模糊</span>
+            <input type="range" id="mRangeBlur" min="6" max="28" value="18">
+            <span id="mBlurVal" style="width:34px;text-align:right">18px</span>
+          </div>
+        </div>
+
+        <div class="m-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13.5px">应用内诊断中心</strong>
+            <span class="pill-badge pill-ok">全部正常</span>
+          </div>
+          <div class="diag-detail" id="mDiagRender">• 图形渲染：液态玻璃硬件渲染</div>
+          <div class="diag-detail">• 本地引擎：v2.3.0 运行中 · TLS 1.3 已就绪</div>
+          <div class="diag-detail">• 磁盘空间：剩余 64.2 GB · 断点目录可写</div>
+          <div class="diag-detail">• 网络通道：热点网关 192.168.137.1 连通 · 中继 38ms</div>
+          <button class="btn btn-primary btn-sm" id="mBtnCopyDiag">一键复制脱敏诊断报告</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="phone-composer" id="mComposer">
+      <button class="icon-btn" id="mBtnAddFile" title="发送文件"></button>
+      <input id="mMsgInput" placeholder="发文字或选文件（支持断点续传）">
+      <button class="btn btn-primary btn-sm" id="mBtnSend">发送</button>
+    </div>
+
+    <nav class="phone-tabbar">
+      <button class="m-tab active" data-mtab="transfer"><span id="mtabIco1"></span><span>传输</span></button>
+      <button class="m-tab" data-mtab="devices"><span id="mtabIco2"></span><span>设备</span></button>
+      <button class="m-tab" data-mtab="shared"><span id="mtabIco3"></span><span>共享箱</span></button>
+      <button class="m-tab" data-mtab="diag"><span id="mtabIco4"></span><span>个性与诊断</span></button>
+    </nav>
+
+    <!-- Bottom Sheet Device Switcher -->
+    <div class="m-sheet-backdrop" id="mPeerSheet">
+      <div class="m-sheet">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong style="font-size:14.5px">切换互传设备</strong>
+          <button class="icon-btn" id="mBtnCloseSheet">✕</button>
+        </div>
+        <div id="mSheetList" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script type="module">
+    import { ICONS, fileIconSvg, osIconSvg } from "./js/icons.js";
+
+    const $ = id => document.getElementById(id);
+    const toast = (msg) => {
+      const el = $("toast"); el.textContent = msg; el.classList.add("show");
+      clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.remove("show"), 2000);
+    };
+
+    const WPS = [
+      {
+        id: "aurora", name: "极光青紫", tone: "dark",
+        css: "radial-gradient(circle at 12% 18%, #38bdf8 0%, transparent 46%), radial-gradient(circle at 86% 24%, #818cf8 0%, transparent 45%), radial-gradient(circle at 55% 88%, #34d399 0%, transparent 50%), linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%)",
+        cpu: "rgba(17, 28, 54, 0.68)",
+        b: { me: "rgba(45, 212, 191, 0.22)", meB: "rgba(94, 234, 212, 0.52)", meT: "#fff", meS: "rgba(224,255,250,0.9)", p: "rgba(18, 24, 56, 0.44)", pB: "rgba(165, 180, 252, 0.34)", pT: "#fff", pS: "rgba(228,236,255,0.88)" },
+      },
+      {
+        id: "mist", name: "晨雾蓝韵", tone: "light",
+        css: "radial-gradient(circle at 20% 25%, #93c5fd 0%, transparent 52%), radial-gradient(circle at 80% 75%, #c4b5fd 0%, transparent 50%), linear-gradient(135deg, #eff6ff 0%, #e0e7ff 100%)",
+        cpu: "rgba(244, 248, 255, 0.74)",
+        b: { me: "rgba(99, 102, 241, 0.18)", meB: "rgba(129, 140, 248, 0.52)", meT: "#1e1b4b", meS: "#312e81", p: "rgba(255, 255, 255, 0.46)", pB: "rgba(255, 255, 255, 0.82)", pT: "#0f172a", pS: "#334155" },
+      },
+      {
+        id: "sunset", name: "暖日余晖", tone: "light",
+        css: "radial-gradient(circle at 22% 20%, #fda4af 0%, transparent 48%), radial-gradient(circle at 82% 25%, #fcd34d 0%, transparent 46%), radial-gradient(circle at 55% 88%, #c084fc 0%, transparent 50%), linear-gradient(135deg, #fff1f2 0%, #fef3c7 100%)",
+        cpu: "rgba(255, 248, 245, 0.72)",
+        b: { me: "rgba(244, 114, 182, 0.20)", meB: "rgba(244, 114, 182, 0.52)", meT: "#4c1d2e", meS: "#702440", p: "rgba(255, 251, 247, 0.50)", pB: "rgba(255, 255, 255, 0.84)", pT: "#291815", pS: "#573933" },
+      },
+      {
+        id: "ocean", name: "深海星夜", tone: "dark",
+        css: "radial-gradient(circle at 25% 20%, #0284c7 0%, transparent 46%), radial-gradient(circle at 80% 80%, #4f46e5 0%, transparent 48%), linear-gradient(135deg, #090d16 0%, #0f172a 100%)",
+        cpu: "rgba(13, 25, 44, 0.70)",
+        b: { me: "rgba(59, 130, 246, 0.28)", meB: "rgba(147, 197, 253, 0.52)", meT: "#fff", meS: "rgba(232,244,255,0.9)", p: "rgba(12, 24, 44, 0.48)", pB: "rgba(255, 255, 255, 0.28)", pT: "#fff", pS: "rgba(226,238,255,0.86)" },
+      },
+    ];
+
+    const peers = [
+      { id: "win", name: "Windows 台式机", os: "Windows", ip: "192.168.137.1", tag: "局域网 · 已信任" },
+      { id: "mac", name: "Methyl's MacBook Pro", os: "Darwin", ip: "192.168.137.12", tag: "局域网 · 已信任" },
+      { id: "wan", name: "公司 Mac mini", os: "Darwin", ip: "P2P · 38ms", tag: "跨公网 · 待核对" },
+    ];
+    let currentPeerId = "win";
+    let themeMode = localStorage.getItem("landrop-mobile-theme") || "auto"; // auto | light | dark
+    const sysDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    let userPickedWp = false;
+    let currentWp = WPS[0];
+    let customBg = "";
+
+    const chats = {
+      win: [
+        { dir: "peer", type: "text", text: "Mac 端发过来的安装包我收到了，手机拍的视频直接传我就行。", time: "13:22" },
+        { dir: "me", type: "file", kind: "video", name: "IMG_20261231_4K.mov", sub: "124.0 MB / 186.0 MB · 38.4 MB/s · 剩余 2s", pct: 67, sha: "分块断点续传", time: "13:28" },
+        { dir: "peer", type: "file", kind: "doc", name: "设计规范-v3.pdf", sub: "14.2 MB · 已校验 SHA-256", pct: 100, sha: "SHA-256: f565fdda…", time: "13:29" },
+      ],
+      mac: [
+        { dir: "peer", type: "text", text: "已通过局域网 TLS 1.3 直连，可以直接互传照片和文档。", time: "13:10" },
+      ],
+      wan: [
+        { dir: "peer", type: "text", text: "跨公网 P2P 通道已就绪（延迟 38ms），首次传输前请核对指纹。", time: "13:05" },
+      ],
+    };
+
+    function resolveTheme() {
+      if (themeMode === "auto") return sysDarkQuery.matches ? "dark" : "light";
+      return themeMode;
+    }
+
+    function applyThemeAndWp() {
+      const root = document.documentElement;
+      const resolved = resolveTheme();
+      if (!userPickedWp && !customBg) {
+        currentWp = WPS.find(w => w.tone === resolved) || WPS[0];
+      }
+      root.dataset.theme = userPickedWp ? currentWp.tone : resolved;
+      const isDark = root.dataset.theme === "dark";
+      const wpForColors = (userPickedWp ? currentWp : WPS.find(w => w.tone === (isDark ? "dark" : "light"))) || WPS[0];
+      root.style.setProperty("--cpu-surface", wpForColors.cpu);
+      const b = wpForColors.b;
+      root.style.setProperty("--bubble-me", b.me);
+      root.style.setProperty("--bubble-me-border", b.meB);
+      root.style.setProperty("--bubble-me-text", b.meT);
+      root.style.setProperty("--bubble-me-sub", b.meS);
+      root.style.setProperty("--bubble-peer", b.p);
+      root.style.setProperty("--bubble-peer-border", b.pB);
+      root.style.setProperty("--bubble-peer-text", b.pT);
+      root.style.setProperty("--bubble-peer-sub", b.pS);
+      const bg = customBg ? `url(${customBg})` : currentWp.css;
+      $("bgLayer").style.backgroundImage = bg;
+      $("phoneFrame").style.backgroundImage = bg;
+      document.querySelectorAll("[data-mtheme]").forEach(btn => {
+        btn.classList.toggle("btn-primary", btn.dataset.mtheme === themeMode);
+        btn.classList.toggle("btn-secondary", btn.dataset.mtheme !== themeMode);
+      });
+      renderWpGrid();
+    }
+
+    function renderWpGrid() {
+      $("mWpGrid").innerHTML = WPS.map(w => `
+        <button class="wp-swatch ${!customBg && currentWp.id === w.id ? "active" : ""}" data-mwp="${w.id}" style="height:46px;background:${w.css}">
+          <span class="wp-label">${w.name}</span>
+        </button>
+      `).join("");
+      $("mWpGrid").querySelectorAll("[data-mwp]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          customBg = "";
+          userPickedWp = true;
+          currentWp = WPS.find(x => x.id === btn.dataset.mwp) || WPS[0];
+          applyThemeAndWp();
+          toast(`已切换壁纸：${currentWp.name}`);
+        });
+      });
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".m-tab").forEach(t => t.classList.toggle("active", t.dataset.mtab === name));
+      document.querySelectorAll(".m-view").forEach(v => v.classList.toggle("active", v.id === `mview-${name}`));
+      $("mComposer").style.display = name === "transfer" ? "flex" : "none";
+    }
+
+    function selectPeer(id) {
+      currentPeerId = id;
+      const p = peers.find(x => x.id === id) || peers[0];
+      $("mHeaderIcon").innerHTML = osIconSvg(p.os, 18);
+      $("mHeaderTitle").textContent = p.name;
+      $("mHeaderSub").textContent = `${p.ip} · ${p.tag}`;
+      $("mSharedPath").textContent = `${p.name} › 共享箱`;
+      $("mPeerSheet").classList.remove("show");
+      renderPeers();
+      renderChat();
+      switchTab("transfer");
+      toast(`已切换互传设备：${p.name}`);
+    }
+
+    function renderPeers() {
+      const html = peers.map(p => `
+        <button class="device-card ${p.id === currentPeerId ? "selected" : ""}" data-mpeer="${p.id}" style="padding:9px 10px">
+          <div class="device-avatar" style="width:32px;height:32px">${osIconSvg(p.os, 16)}</div>
+          <div class="device-meta">
+            <div class="device-name">${p.name}</div>
+            <div class="device-sub">${p.ip} · ${p.tag}</div>
+          </div>
+          ${p.id === currentPeerId ? `<span class="pill-badge pill-ok">当前</span>` : ""}
+        </button>
+      `).join("");
+      $("mDeviceList").innerHTML = html;
+      $("mSheetList").innerHTML = html;
+      document.querySelectorAll("[data-mpeer]").forEach(btn => {
+        btn.addEventListener("click", () => selectPeer(btn.dataset.mpeer));
+      });
+    }
+
+    function renderChat() {
+      const list = chats[currentPeerId] || [];
+      $("mview-transfer").innerHTML = list.map(m => {
+        if (m.type === "text") {
+          return `<div class="msg-row ${m.dir}"><div class="bubble">${m.text.replaceAll("<", "&lt;")}</div><div class="msg-meta">${m.time}</div></div>`;
+        }
+        return `
+          <div class="msg-row ${m.dir}">
+            <div class="file-card">
+              <div class="file-card-top">
+                <div class="file-icon">${fileIconSvg(m.kind, 20)}</div>
+                <div class="file-info">
+                  <div class="file-name">${m.name}</div>
+                  <div class="file-sub">${m.sub}</div>
+                </div>
+                <span class="pill-badge pill-ok">${m.pct}%</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill ${m.pct === 100 ? "done" : ""}" style="width:${m.pct}%"></div></div>
+              <div class="file-card-actions">
+                <span>${m.sha}</span>
+                <button class="btn btn-secondary btn-sm">${m.pct === 100 ? "打开文件" : "暂停"}</button>
+              </div>
+            </div>
+            <div class="msg-meta">${m.time}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    $("mBtnAddFile").innerHTML = ICONS.plus(18);
+    $("mtabIco1").innerHTML = ICONS.transfer(17);
+    $("mtabIco2").innerHTML = ICONS.wan(17);
+    $("mtabIco3").innerHTML = ICONS.shared(17);
+    $("mtabIco4").innerHTML = ICONS.settings(17);
+
+    const sharedItems = [
+      { name: "UI素材", kind: "folder", meta: "3 项" },
+      { name: "测试大文件", kind: "folder", meta: "2 项" },
+      { name: "REPORT_diag.md", kind: "doc", meta: "18 KB" },
+      { name: "录屏演示.mp4", kind: "video", meta: "96 MB" },
+    ];
+    $("mSharedItems").innerHTML = sharedItems.map(i => `
+      <div class="self-card" style="padding:9px 11px;cursor:pointer">
+        <div style="display:flex;align-items:center;gap:9px">
+          ${fileIconSvg(i.kind, 18)}
+          <div>
+            <div style="font-weight:650;font-size:13px">${i.name}</div>
+            <div style="font-size:11.5px;color:var(--text-secondary)">${i.meta}</div>
+          </div>
+        </div>
+        <span style="font-size:12px;color:var(--accent);font-weight:700">${i.kind === "folder" ? "打开 ›" : "拉取"}</span>
+      </div>
+    `).join("");
+
+    document.querySelectorAll(".m-tab").forEach(tab => {
+      tab.addEventListener("click", () => switchTab(tab.dataset.mtab));
+    });
+    $("btnOpenPeerSheet").addEventListener("click", () => $("mPeerSheet").classList.add("show"));
+    $("mBtnCloseSheet").addEventListener("click", () => $("mPeerSheet").classList.remove("show"));
+    $("mPeerSheet").addEventListener("click", (e) => { if (e.target === $("mPeerSheet")) $("mPeerSheet").classList.remove("show"); });
+
+    document.querySelectorAll("[data-mtheme]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        themeMode = btn.dataset.mtheme;
+        userPickedWp = false;
+        localStorage.setItem("landrop-mobile-theme", themeMode);
+        applyThemeAndWp();
+        toast(`手机端主题：${btn.textContent}`);
+      });
+    });
+    sysDarkQuery.addEventListener("change", () => {
+      if (themeMode === "auto") applyThemeAndWp();
+    });
+    $("mBtnRender").addEventListener("click", () => {
+      const next = document.documentElement.dataset.render === "cpu" ? "gpu" : "cpu";
+      document.documentElement.dataset.render = next;
+      $("mDiagRender").textContent = next === "cpu" ? "• 图形渲染：纯 CPU 软解模式（零 GPU 依赖）" : "• 图形渲染：液态玻璃硬件渲染";
+      toast(next === "cpu" ? "已切换纯 CPU 软解模式" : "已切换液态玻璃硬件模式");
+    });
+    $("mRangeBlur").addEventListener("input", (e) => {
+      document.documentElement.style.setProperty("--glass-blur", `${e.target.value}px`);
+      $("mBlurVal").textContent = `${e.target.value}px`;
+    });
+    $("mBtnUploadBg").addEventListener("click", () => $("mBgInput").click());
+    $("mBgInput").addEventListener("change", (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const r = new FileReader();
+      r.onload = () => { customBg = String(r.result || ""); applyThemeAndWp(); toast("已应用自定义背景图"); };
+      r.readAsDataURL(f);
+    });
+    $("mBtnSend").addEventListener("click", () => {
+      const v = $("mMsgInput").value.trim();
+      if (!v) return;
+      (chats[currentPeerId] ||= []).push({ dir: "me", type: "text", text: v, time: "刚刚" });
+      $("mMsgInput").value = "";
+      renderChat();
+    });
+    $("mBtnRefreshPeers").addEventListener("click", () => toast("已重新扫描局域网与热点设备"));
+    $("mBtnWanConnect").addEventListener("click", () => toast("正在通过 P2P 打洞连接远端设备…"));
+    $("mBtnCopyDiag").addEventListener("click", () => toast("已复制脱敏诊断报告"));
+
+    applyThemeAndWp();
+    selectPeer("win");
+  </script>
+</body>
+</html>
