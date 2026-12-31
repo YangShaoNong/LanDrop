@@ -232,16 +232,35 @@
       100% { scale: 1 1; }
     }
 
-    .m-view.m-enter-fwd  { animation: mViewInFwd  .34s cubic-bezier(.2, .8, .2, 1) both; }
-    .m-view.m-enter-back { animation: mViewInBack .34s cubic-bezier(.2, .8, .2, 1) both; }
-    @keyframes mViewInFwd  { from { opacity: 0; transform: translate3d(22px, 6px, 0) scale(.985); } to { opacity: 1; transform: none; } }
-    @keyframes mViewInBack { from { opacity: 0; transform: translate3d(-22px, 6px, 0) scale(.985); } to { opacity: 1; transform: none; } }
-    .m-view.m-enter-fwd > *, .m-view.m-enter-back > * {
-      animation: mItemRise .42s cubic-bezier(.2, .8, .2, 1) both;
-      animation-delay: calc(min(var(--stagger, 0), 6) * 34ms);
+    /* Animate leaf cards/bubbles directly with pure transform only (never opacity/transform
+       on .m-view or .msg-row) so no Backdrop Root is created and backdrop-filter never flickers. */
+    .m-card, .phone-composer, .file-card, .bubble {
+      transform: translate3d(0, 0, 0);
+      backface-visibility: hidden;
     }
-    @keyframes mItemRise { from { opacity: 0; transform: translate3d(0, 10px, 0); } to { opacity: 1; transform: none; } }
-    .phone-composer.m-composer-in { animation: mItemRise .3s cubic-bezier(.2, .8, .2, 1) both; }
+    .m-view.m-enter-fwd > :not(.msg-row),
+    .m-view.m-enter-fwd > .msg-row > * {
+      animation: mSlideInFwd .28s cubic-bezier(.22, 1, .36, 1) both;
+      animation-delay: calc(min(var(--stagger, 0), 5) * 22ms);
+    }
+    .m-view.m-enter-back > :not(.msg-row),
+    .m-view.m-enter-back > .msg-row > * {
+      animation: mSlideInBack .28s cubic-bezier(.22, 1, .36, 1) both;
+      animation-delay: calc(min(var(--stagger, 0), 5) * 22ms);
+    }
+    @keyframes mSlideInFwd {
+      from { transform: translate3d(24px, 0, 0); }
+      to   { transform: translate3d(0, 0, 0); }
+    }
+    @keyframes mSlideInBack {
+      from { transform: translate3d(-24px, 0, 0); }
+      to   { transform: translate3d(0, 0, 0); }
+    }
+    @keyframes mComposerRise {
+      from { transform: translate3d(0, 14px, 0); }
+      to   { transform: translate3d(0, 0, 0); }
+    }
+    .phone-composer.m-composer-in { animation: mComposerRise .24s cubic-bezier(.22, 1, .36, 1) both; }
 
     /* Narrow-screen modal hardening (Android WebView) */
     .modal-backdrop { box-sizing: border-box; }
@@ -511,6 +530,8 @@
         window.__mActiveTab = name;
         document.querySelectorAll(".m-tab").forEach(t => t.classList.toggle("active", t.dataset.mtab === name));
         const forward = order.indexOf(name) >= order.indexOf(prev);
+        window.__mTabGen = (window.__mTabGen || 0) + 1;
+        const tabGen = window.__mTabGen;
         document.querySelectorAll(".m-view").forEach(v => {
           const on = v.id === `mview-${name}`;
           v.classList.toggle("active", on);
@@ -519,11 +540,11 @@
             Array.from(v.children).forEach((c, i) => c.style.setProperty("--stagger", i));
             void v.offsetWidth;
             v.classList.add(forward ? "m-enter-fwd" : "m-enter-back");
-            v.addEventListener("animationend", function done(e) {
-              if (e.target !== v) return;
-              v.classList.remove("m-enter-fwd", "m-enter-back");
-              v.removeEventListener("animationend", done);
-            });
+            setTimeout(() => {
+              if (window.__mTabGen === tabGen) {
+                v.classList.remove("m-enter-fwd", "m-enter-back");
+              }
+            }, 430);
           }
         });
         const composer = document.getElementById("mComposer");
