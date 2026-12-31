@@ -736,5 +736,123 @@ class TestLanDropEndToEnd(unittest.TestCase):
             relay_srv.shutdown()
             relay_srv.server_close()
 
+    def test_20_peer_pin_and_conversation_peer_id(self):
+        headers = self._pair()
+        mac_id = self.mac_cfg.device_id
+        win_id = self.win_cfg.device_id
+
+        # 1. Invalid pin requests must return 400
+        for bad in (
+            {"device_id": "bad id!", "pinned": False},
+            {"device_id": win_id, "pinned": "no"},
+            {"device_id": "", "pinned": True},
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                http_json(f"{self.mac_url}/api/peers/pin", "POST", bad)
+            self.assertEqual(err.exception.code, 400)
+            err.exception.close()
+
+        # 2. Unpin persists across AppConfig.load() and appears in /api/local-config
+        status, res = http_json(f"{self.mac_url}/api/peers/pin", "POST", {"device_id": win_id, "pinned": False})
+        self.assertEqual(status, 200)
+        self.assertFalse(res["pinned"])
+        self.assertIn(win_id, res["unpinned_peers"])
+        self.assertIn(win_id, http_json(f"{self.mac_url}/api/local-config")[1]["unpinned_peers"])
+        self.assertIn(win_id, AppConfig.load().unpinned_peers)
+
+        # 3. Re-pin removes from unpinned_peers
+        status, res = http_json(f"{self.mac_url}/api/peers/pin", "POST", {"device_id": win_id, "pinned": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(res["pinned"])
+        self.assertNotIn(win_id, res["unpinned_peers"])
+
+        # 4. Revoking a peer cleans up its unpinned_peers record
+        http_json(f"{self.mac_url}/api/peers/pin", "POST", {"device_id": win_id, "pinned": False})
+        http_json(f"{self.mac_url}/api/revoke", "POST", {"device_id": win_id})
+        self.assertNotIn(win_id, http_json(f"{self.mac_url}/api/local-config")[1]["unpinned_peers"])
+
+        # Re-pair for peer_id checks across clipboard, legacy upload, resumable upload, shared pull, local record
+        http_json(f"{self.win_url}/api/revoke", "POST", {"device_id": mac_id})
+        headers = self._pair()
+
+        # Received clipboard via relay carries sender peer_id
+        http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": "hello-from-mac"}, headers)
+        win_msgs = http_json(f"{self.win_url}/api/history")[1]["messages"]
+        self.assertEqual(win_msgs[0]["peer_id"], mac_id)
+
+        # Local sent clipboard carries target peer_id
+        http_json(
+            f"{self.mac_url}/api/clipboard",
+            "POST",
+            {"text": "local-sent", "sender": self.mac_cfg.device_name, "direction": "sent", "peer_id": win_id, "peer": self.win_cfg.device_name},
+        )
+        mac_msgs = http_json(f"{self.mac_url}/api/history")[1]["messages"]
+        self.assertEqual(mac_msgs[0]["peer_id"], win_id)
+
+        # Legacy upload carries sender peer_id on receiver
+        payload = b"legacy-peer-id"
+        sha = hashlib.sha256(payload).hexdigest()
+        up_hdrs = {**headers, "X-LanDrop-Local": "1", "X-Relative-Path": "legacy.txt", "X-Content-SHA256": sha}
+        req = urllib.request.Request(f"{self.mac_url}/api/relay/upload", data=payload, headers=up_hdrs)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(json.load(resp)["entry"]["peer_id"], mac_id)
+
+        # Resumable upload complete & skipped carry sender peer_id on receiver
+        r_data = b"resumable-peer-id"
+        r_sha = hashlib.sha256(r_data).hexdigest()
+        _, init_res = http_json(
+            f"{self.mac_url}/api/relay/upload-init",
+            "POST",
+            {"rel_path": "resum.bin", "size": len(r_data), "sha256": r_sha, "chunk_size": 65536, "conflict": "rename"},
+            headers,
+        )
+        chunk_hdrs = {
+            **headers,
+            "X-LanDrop-Local": "1",
+            "X-Upload-Id": init_res["upload_id"],
+            "X-Chunk-Index": "0",
+            "X-Chunk-SHA256": r_sha,
+            "Content-Type": "application/octet-stream",
+        }
+        req = urllib.request.Request(f"{self.mac_url}/api/relay/upload-chunk", data=r_data, headers=chunk_hdrs)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertTrue(json.load(resp)["ok"])
+        _, done_res = http_json(
+            f"{self.mac_url}/api/relay/upload-complete",
+            "POST",
+            {"upload_id": init_res["upload_id"]},
+            headers,
+        )
+        self.assertEqual(done_res["entry"]["peer_id"], mac_id)
+
+        _, skip_res = http_json(
+            f"{self.mac_url}/api/relay/upload-init",
+            "POST",
+            {"rel_path": "resum.bin", "size": len(r_data), "sha256": r_sha, "chunk_size": 65536, "conflict": "skip"},
+            headers,
+        )
+        self.assertTrue(skip_res["skipped"])
+        self.assertEqual(skip_res["entry"]["peer_id"], mac_id)
+
+        # Shared pull carries remote peer_id
+        sf = Path(self.win_cfg.shared_dir) / "peer-id-shared.txt"
+        sf.write_text("shared-peer-id", encoding="utf-8")
+        _, pull_res = http_json(f"{self.mac_url}/api/relay/pull-shared", "POST", {"rel_path": "peer-id-shared.txt"}, headers)
+        self.assertEqual(pull_res["entry"]["peer_id"], win_id)
+
+        # Local /api/history/record carries peer_id (and drops invalid peer_id)
+        _, rec_ok = http_json(
+            f"{self.mac_url}/api/history/record",
+            "POST",
+            {"direction": "sent", "filename": "a.bin", "size": 10, "peer": self.win_cfg.device_name, "peer_id": win_id},
+        )
+        self.assertEqual(rec_ok["entry"]["peer_id"], win_id)
+        _, rec_bad = http_json(
+            f"{self.mac_url}/api/history/record",
+            "POST",
+            {"direction": "sent", "filename": "b.bin", "size": 10, "peer": "bad", "peer_id": "bad id!"},
+        )
+        self.assertEqual(rec_bad["entry"]["peer_id"], "")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

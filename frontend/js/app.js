@@ -69,7 +69,10 @@ const WALLPAPER_PRESETS = [
 
 const state = {
   view: "transfer",
-  selectedPeerId: api.peers[0]?.device_id || null,
+  selectedPeerId: null,
+  unreadByPeer: new Map(),
+  seenHistoryIds: new Set(),
+  historySeeded: false,
   themeMode: localStorage.getItem("landrop-theme-mode") || "auto",
   conflict: localStorage.getItem("landrop-conflict-policy") || "rename",
   bgPreset: localStorage.getItem("landrop-bg-preset") || "default",
@@ -200,6 +203,7 @@ function applyTheme(mode) {
 
 const VIEW_ORDER = ["transfer", "wan", "shared", "diagnostics", "settings"];
 const viewScroll = {};
+const peerScroll = {};
 let viewAnimGen = 0;
 
 function moveNavLens(animate) {
@@ -271,24 +275,69 @@ function switchView(name) {
     }
   });
   moveNavLens(changed);
+  if (name === "transfer" && state.selectedPeerId) {
+    state.unreadByPeer.delete(state.selectedPeerId);
+    renderPeers();
+  }
   if (name === "diagnostics") refreshDiagnostics();
   if (name === "shared") refreshSharedData();
   if (name === "wan") refreshWan();
   if (name === "settings") renderSettings();
 }
 
+function syncUnreadCounts() {
+  const msgs = Array.isArray(api.messages) ? api.messages : [];
+  if (!state.historySeeded) {
+    for (const m of msgs) {
+      if (m?.id != null) state.seenHistoryIds.add(m.id);
+    }
+    state.historySeeded = true;
+    return;
+  }
+  for (const m of msgs) {
+    if (!m || m.id == null || state.seenHistoryIds.has(m.id)) continue;
+    state.seenHistoryIds.add(m.id);
+    if (m.direction === "received" && m.peer_id && (m.peer_id !== state.selectedPeerId || state.view !== "transfer")) {
+      state.unreadByPeer.set(m.peer_id, (state.unreadByPeer.get(m.peer_id) || 0) + 1);
+    }
+  }
+}
+
 function selectedPeer() {
-  if (!api.peers.length) return null;
-  const found = api.peers.find(p => p.device_id === state.selectedPeerId);
+  if (!state.selectedPeerId) return null;
+  const sidebarPeers = api.getSidebarPeers();
+  const found = sidebarPeers.find(p => p.device_id === state.selectedPeerId);
   if (found) return found;
-  const fallback = api.peers.find(p => p.online) || api.peers[0];
-  state.selectedPeerId = fallback?.device_id || null;
-  return fallback || null;
+  state.selectedPeerId = null;
+  return null;
+}
+
+function renderComposerState(peer) {
+  const dz = $("dropZone");
+  const ta = $("msgInput");
+  const btnSend = $("btnSendMsg");
+  const btnFile = $("btnPickFile");
+  const btnFolder = $("btnPickFolder");
+  if (!ta || !btnSend || !btnFile || !btnFolder) return;
+  const canSend = Boolean(peer && peer.online !== false);
+  ta.disabled = !canSend;
+  btnSend.disabled = !canSend;
+  btnFile.disabled = !canSend;
+  btnFolder.disabled = !canSend;
+  if (dz) dz.classList.toggle("is-disabled", !canSend);
+  if (!peer) {
+    ta.placeholder = "请先在左侧选择一台设备，再发送文字或文件";
+  } else if (peer.online === false) {
+    ta.placeholder = `「${peer.device_name}」当前离线，仅可浏览历史对话；上线后即可发送`;
+  } else {
+    ta.placeholder = "输入文字或拖拽文件到此处发送（Enter 发送，Shift+Enter 换行）";
+  }
 }
 
 function renderPeers() {
   const list = $("deviceList");
-  if (!api.peers.length) {
+  const peers = api.getSidebarPeers();
+  if (!peers.length) {
     list.innerHTML = `<div style="padding:14px 10px;font-size:12px;color:var(--text-tertiary);text-align:center;line-height:1.5">
       ${api.backendOffline ? "后端未连接，等待恢复…" : "正在扫描同一局域网设备…"}
     </div>`;
@@ -296,40 +345,77 @@ function renderPeers() {
   }
 
   selectedPeer();
-  list.innerHTML = api.peers.map(p => {
+  const pinnedList = peers.filter(p => p.pinned);
+  const nearbyList = peers.filter(p => !p.pinned);
+  const trustedSet = new Set(api.trusted.map(t => t.device_id));
+
+  const renderRow = (p) => {
+    const isOnline = p.online !== false;
     const selected = p.device_id === state.selectedPeerId ? "selected" : "";
-    const dotCls = !p.online ? "offline" : (p.mode === "wan" ? "wan" : "");
+    const offlineCls = isOnline ? "" : "is-offline";
+    const dotCls = !isOnline ? "offline" : (p.mode === "wan" ? "wan" : "");
     const tag = p.fingerprintChanged
       ? `<span class="trust-tag pill-danger">指纹已变</span>`
       : p.trusted
-        ? `<span class="trust-tag pill-ok">已信任</span>`
+        ? `<span class="trust-tag pill-ok">${p.pinned && !isOnline ? "常驻" : "已信任"}</span>`
         : `<span class="trust-tag pill-warn">待核对</span>`;
+    const subAddr = isOnline ? (p.ip || "") : "离线";
+    const unread = state.unreadByPeer.get(p.device_id) || 0;
+    const unreadHtml = unread > 0 ? `<span class="unread-badge">${unread > 99 ? "99+" : unread}</span>` : "";
+    const pinHtml = trustedSet.has(p.device_id)
+      ? `<button type="button" class="pin-btn ${p.pinned ? "pinned" : ""}" data-pin-peer="${esc(p.device_id)}" data-next-pinned="${p.pinned ? "0" : "1"}" title="${p.pinned ? "取消固定到侧边栏" : "固定到侧边栏"}">${ICONS.pin(13)}</button>`
+      : "";
     return `
-      <button class="device-card ${selected}" data-peer-id="${esc(p.device_id)}">
-        <div class="device-avatar">
-          ${osIcon(p.os)}
-          <span class="status-dot ${dotCls}"></span>
-        </div>
-        <div class="device-meta">
-          <div class="device-name">${esc(p.device_name)}</div>
-          <div class="device-sub">
-            <span>${esc(p.ip || "")}</span>
-            ${tag}
+      <div class="device-card ${selected} ${offlineCls}">
+        <button type="button" class="device-card-main" data-peer-id="${esc(p.device_id)}">
+          <div class="device-avatar">
+            ${osIcon(p.os)}
+            <span class="status-dot ${dotCls}"></span>
           </div>
-        </div>
-      </button>
+          <div class="device-meta">
+            <div class="device-name">${esc(p.device_name)}</div>
+            <div class="device-sub">
+              <span>${esc(subAddr)}</span>
+              ${tag}
+            </div>
+          </div>
+          ${unreadHtml}
+        </button>
+        ${pinHtml}
+      </div>
     `;
-  }).join("");
+  };
 
-  list.querySelectorAll(".device-card").forEach(btn => {
+  let html = "";
+  if (pinnedList.length) {
+    html += `<div class="device-group-label"><span>已固定</span><span>${pinnedList.length}</span></div>`;
+    html += pinnedList.map(renderRow).join("");
+  }
+  if (nearbyList.length) {
+    html += `<div class="device-group-label"><span>附近发现</span><span>${nearbyList.length}</span></div>`;
+    html += nearbyList.map(renderRow).join("");
+  }
+  list.innerHTML = html;
+
+  list.querySelectorAll(".device-card-main").forEach(btn => {
     btn.addEventListener("click", () => {
       const prevPeerId = state.selectedPeerId;
+      const newPeerId = btn.dataset.peerId;
       const wasTransfer = state.view === "transfer";
-      state.selectedPeerId = btn.dataset.peerId;
+      const scroller = $("timeline");
+      if (prevPeerId && scroller && wasTransfer) {
+        peerScroll[prevPeerId] = scroller.scrollTop;
+      }
+      state.selectedPeerId = newPeerId;
+      state.unreadByPeer.delete(newPeerId);
       switchView("transfer");
       renderPeers();
       renderHeader();
       renderTimeline();
+      if (scroller && prevPeerId !== newPeerId) {
+        const savedScroll = peerScroll[newPeerId];
+        scroller.scrollTop = savedScroll != null ? savedScroll : scroller.scrollHeight;
+      }
       if (wasTransfer && prevPeerId !== state.selectedPeerId) {
         const tv = $("view-transfer");
         if (tv) {
@@ -349,16 +435,37 @@ function renderPeers() {
       }
     });
   });
+
+  list.querySelectorAll("[data-pin-peer]").forEach(btn => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.pinPeer;
+      const nextPinned = btn.dataset.nextPinned === "1";
+      btn.disabled = true;
+      try {
+        await api.setPeerPinned(id, nextPinned);
+        renderPeers();
+        renderHeader();
+        renderTimeline();
+        renderSettings();
+        toast(nextPinned ? "已固定到侧边栏" : "已取消固定（可在「设置 → 已信任设备」重新固定）");
+      } catch (err) {
+        btn.disabled = false;
+        toast(`操作失败：${err.message}`);
+      }
+    });
+  });
 }
 
 function renderHeader() {
   const peer = selectedPeer();
+  renderComposerState(peer);
   if (!peer) {
     $("headerAvatar").innerHTML = ICONS.wan(18);
-    $("headerTitle").textContent = api.backendOffline ? "后端服务未连接" : "等待发现附近设备";
+    $("headerTitle").textContent = api.backendOffline ? "后端服务未连接" : "未选择设备";
     $("headerSub").textContent = api.backendOffline
       ? "请点击顶部「重试连接」或进入诊断中心排查"
-      : "同一局域网或热点下的设备会自动显示在左侧列表";
+      : "请在左侧选择一台设备查看对应对话并开始传输";
     $("btnVerifyPeer").textContent = "核对指纹";
     $("btnVerifyPeer").disabled = true;
     return;
@@ -366,6 +473,13 @@ function renderHeader() {
   $("btnVerifyPeer").disabled = false;
   $("headerAvatar").innerHTML = osIcon(peer.os);
   $("headerTitle").textContent = peer.device_name;
+  if (peer.online === false) {
+    $("headerSub").textContent = peer.pinned
+      ? "离线 · 已信任（常驻侧边栏）"
+      : "离线 · 已信任";
+    $("btnVerifyPeer").textContent = "查看指纹";
+    return;
+  }
   const linkMode = peer.mode === "wan" ? "跨公网 P2P 加密" : "局域网直连 · TLS 1.3";
   const trustText = peer.fingerprintChanged
     ? "指纹已变更（需先撤销旧信任）"
@@ -385,17 +499,30 @@ function renderTimeline() {
   const peer = selectedPeer();
   const box = $("timeline");
   const allItems = [...api.messages, ...api.activeTransfers];
-  const items = allItems.filter(m => !peer || !m.peer_id || m.peer_id === peer.device_id);
+  const items = peer ? allItems.filter(m => m.peer_id && m.peer_id === peer.device_id) : [];
   const activeCount = allItems.filter(m => m.status === "uploading" || m.status === "paused").length;
   $("navActiveCount").textContent = String(activeCount);
 
+  if (!peer) {
+    box.innerHTML = `
+      <div class="empty-state-card">
+        <div style="margin-bottom:10px;color:var(--accent)">${ICONS.transfer(28)}</div>
+        <div style="font-weight:700;color:var(--text-primary);margin-bottom:5px;font-size:15px">选择左侧设备查看对话</div>
+        <div style="font-size:12.5px;line-height:1.5">不同设备之间的聊天与文件传输相互独立，选择指定设备后显示对应记录。</div>
+      </div>`;
+    return;
+  }
+
   if (!items.length) {
-    const title = peer ? `开始向 ${esc(peer.device_name)} 发送` : "等待选择目标设备";
+    const title = peer.online === false ? `${esc(peer.device_name)}（当前离线）` : `开始向 ${esc(peer.device_name)} 发送`;
+    const sub = peer.online === false
+      ? "该设备当前离线，暂无历史对话；上线后即可加密直传。"
+      : "拖拽文件或输入文字即可加密直传，大文件自动开启 4 MB 分块断点续传。";
     box.innerHTML = `
       <div class="empty-state-card">
         <div style="margin-bottom:10px;color:var(--accent)">${ICONS.transfer(28)}</div>
         <div style="font-weight:700;color:var(--text-primary);margin-bottom:5px;font-size:15px">${title}</div>
-        <div style="font-size:12.5px;line-height:1.5">拖拽文件或输入文字即可加密直传，大文件自动开启 2 MB 分块断点续传。</div>
+        <div style="font-size:12.5px;line-height:1.5">${sub}</div>
       </div>`;
     return;
   }
@@ -489,6 +616,9 @@ function renderTimeline() {
           const target = selectedPeer();
           if (!target || target.device_id !== live.peer_id) {
             return toast("请先选中原目标设备再续传");
+          }
+          if (target.online === false) {
+            return toast(`「${target.device_name}」当前离线，上线后即可继续续传`);
           }
           toast("正在从断点继续传输（跳过已完成分块）…");
           api.resumeTransfer(id, target, state.conflict, () => renderTimeline()).catch(err => {
@@ -724,6 +854,9 @@ async function refreshSharedData() {
       if (!peer) {
         api.peerSharedTree = [];
         state.finder.error = "请先在左侧选择一台在线设备";
+      } else if (peer.online === false) {
+        api.peerSharedTree = [];
+        state.finder.error = `「${peer.device_name}」当前离线，上线后可浏览对方共享箱`;
       } else if (!peer.trusted) {
         api.peerSharedTree = [];
         state.finder.error = `请先核对并信任「${peer.device_name}」的设备指纹后再浏览对方共享箱`;
@@ -969,17 +1102,40 @@ function renderSettings() {
         const peerMatch = api.peers.find(x => x.device_id === p.device_id);
         const os = p.os || peerMatch?.os || "Darwin";
         const fpDisplay = formatFingerprint(p.fingerprint || p.formatted_fp || "");
+        const pinned = api.isPeerPinned(p.device_id);
         return `
-          <div class="self-card" style="padding:10px 12px">
-            <div>
+          <div class="self-card" style="padding:10px 12px;gap:8px">
+            <div style="min-width:0;flex:1">
               <div class="device-name">${osIcon(os)} ${esc(p.device_name || p.device_id)}</div>
               <div class="self-ip">${esc(fpDisplay.slice(0, 29))}…</div>
             </div>
-            <button class="btn btn-danger btn-sm" data-revoke="${esc(p.device_id)}">撤销信任</button>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button class="btn btn-secondary btn-sm" data-toggle-pin="${esc(p.device_id)}" data-next-pinned="${pinned ? "0" : "1"}">${pinned ? "取消固定" : "固定到侧边栏"}</button>
+              <button class="btn btn-danger btn-sm" data-revoke="${esc(p.device_id)}">撤销信任</button>
+            </div>
           </div>
         `;
       }).join("")
     : `<div class="diag-detail">暂无已信任设备</div>`;
+
+  $("trustedList").querySelectorAll("[data-toggle-pin]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.togglePin;
+      const nextPinned = btn.dataset.nextPinned === "1";
+      btn.disabled = true;
+      try {
+        await api.setPeerPinned(id, nextPinned);
+        toast(nextPinned ? "已固定到侧边栏" : "已取消固定");
+        renderPeers();
+        renderHeader();
+        renderTimeline();
+        renderSettings();
+      } catch (err) {
+        btn.disabled = false;
+        toast(`操作失败：${err.message}`);
+      }
+    });
+  });
 
   $("trustedList").querySelectorAll("[data-revoke]").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -988,6 +1144,7 @@ function renderSettings() {
         toast("已撤销该设备信任");
         renderPeers();
         renderHeader();
+        renderTimeline();
         renderSettings();
       } catch (err) {
         toast(`撤销失败：${err.message}`);
@@ -1060,6 +1217,21 @@ async function openPairModal(selfOnly = false) {
     return;
   }
 
+  if (peer.online === false) {
+    $("modalRemoteFp").textContent = formatFingerprint(peer.fingerprint);
+    desc.className = "pair-alert";
+    desc.textContent = "该设备当前离线，显示的是本机保存的已信任指纹。上线后可重新实时核对。";
+    confirmBtn.style.display = "none";
+    confirmBtn.disabled = true;
+    if (revokeBtn) {
+      revokeBtn.style.display = "";
+      revokeBtn.textContent = "撤销信任";
+    }
+    state.pairingSession = { peer, fingerprint: peer.fingerprint, mode: "trusted" };
+    $("pairModal").classList.add("show");
+    return;
+  }
+
   // Real backend: inspect live TLS certificate of peer
   $("modalRemoteFp").textContent = "正在读取对方 TLS 1.3 证书…";
   desc.textContent = `正在与 ${peer.device_name} 建立 TLS 握手并校验身份指纹…`;
@@ -1116,6 +1288,7 @@ async function handleFilesUpload(fileList) {
   if (!files.length) return;
   const peer = selectedPeer();
   if (!peer) return toast("请先选择要发送的目标设备");
+  if (peer.online === false) return toast(`「${peer.device_name}」当前离线，上线后即可发送`);
 
   if (api.mockMode) {
     if (api.scenario === "backend_offline") {
@@ -1254,6 +1427,7 @@ function bindEvents() {
     }
     const peer = selectedPeer();
     if (!peer) return toast("请先选择目标设备");
+    if (peer.online === false) return toast(`「${peer.device_name}」当前离线，上线后即可发送`);
     if (!api.mockMode && !peer.trusted) {
       toast("请先核对并信任对方设备指纹");
       openPairModal(false);
@@ -1594,6 +1768,7 @@ async function pollBackend() {
   try {
     await api.getHealth();
     await Promise.all([api.getPeers(), api.getHistory()]);
+    syncUnreadCounts();
     if (wasOffline) {
       await Promise.allSettled([api.getLocalConfig(), api.getSharedRoots(), api.getWanStatus()]);
       applyModeChrome();
@@ -1622,11 +1797,9 @@ async function bootstrap() {
   bindEvents();
 
   await api.init();
+  syncUnreadCounts();
   if (api.mockMode) {
     loadSavedSharedRoots();
-    if (!state.selectedPeerId && api.peers.length) {
-      state.selectedPeerId = api.peers[0].device_id;
-    }
   }
 
   applyModeChrome();

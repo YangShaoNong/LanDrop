@@ -14,7 +14,7 @@ from . import __version__, config as config_module, relay
 from .diagnostics import DiagnosticLog, collect_diagnostics
 from .identity import Identity
 from .resumable import ResumableError, ResumableStore
-from .transport import Trust, HEX
+from .transport import Trust, HEX, ID
 from .wan import WanManager
 import threading
 import time
@@ -77,11 +77,13 @@ class TransferState:
             self.history.appendleft(entry)
         return entry
 
-    def add_message(self, text: str, sender: str, direction: str = "received") -> Dict[str, Any]:
+    def add_message(self, text: str, sender: str, direction: str = "received", peer_id: str = "", peer_name: str = "") -> Dict[str, Any]:
         msg = {
             "id": self.next_id(),
             "text": text,
             "sender": sender,
+            "peer": peer_name or sender,
+            "peer_id": peer_id,
             "direction": direction,
             "timestamp": time.time(),
         }
@@ -640,6 +642,38 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(e)}, 400)
             return
 
+        if path == "/api/peers/pin":
+            try:
+                body = self._read_json()
+                device_id = str(body.get("device_id") or "").strip()
+                pinned = body.get("pinned")
+                if not ID.fullmatch(device_id) or not isinstance(pinned, bool):
+                    raise ValueError("参数无效：需要合法 device_id 和布尔值 pinned")
+                with self.state.settings_lock:
+                    cfg = self.state.config
+                    before = list(cfg.unpinned_peers)
+                    if pinned:
+                        cfg.unpinned_peers = [p for p in before if p != device_id]
+                    elif device_id not in before:
+                        if len(before) >= config_module.MAX_UNPINNED_PEERS:
+                            raise ValueError("取消固定设备记录已达上限")
+                        cfg.unpinned_peers = before + [device_id]
+                    if cfg.unpinned_peers != before:
+                        try:
+                            cfg.save()
+                        except Exception:
+                            cfg.unpinned_peers = before
+                            raise
+                self._send_json({
+                    "ok": True,
+                    "device_id": device_id,
+                    "pinned": pinned,
+                    "unpinned_peers": list(cfg.unpinned_peers),
+                })
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
         if path == "/api/peers/manual":
             try:
                 body = self._read_json()
@@ -718,6 +752,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/history/record":
             try:
                 body = self._read_json()
+                raw_peer_id = str(body.get("peer_id") or "").strip()
                 entry = {
                     "direction": str(body.get("direction") or "sent"),
                     "filename": str(body.get("filename") or "file"),
@@ -725,6 +760,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                     "size": int(body.get("size") or 0),
                     "size_text": format_size(int(body.get("size") or 0)),
                     "peer": str(body.get("peer") or ""),
+                    "peer_id": raw_peer_id if ID.fullmatch(raw_peer_id) else "",
                     "speed_mbps": round(float(body.get("speed_mbps") or 0), 2),
                     "sha256": str(body.get("sha256") or ""),
                 }
@@ -757,6 +793,38 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"ok": False, "error": str(e)}, 400)
             return
+        if path == "/api/peers/pin":
+            try:
+                body = self._read_json()
+                device_id = str(body.get("device_id") or "").strip()
+                pinned = body.get("pinned")
+                if not ID.fullmatch(device_id) or not isinstance(pinned, bool):
+                    raise ValueError("参数无效：需要合法 device_id 和布尔值 pinned")
+                with self.state.settings_lock:
+                    cfg = self.state.config
+                    before = list(cfg.unpinned_peers)
+                    if pinned:
+                        cfg.unpinned_peers = [p for p in before if p != device_id]
+                    elif device_id not in before:
+                        if len(before) >= config_module.MAX_UNPINNED_PEERS:
+                            raise ValueError("取消固定设备记录已达上限")
+                        cfg.unpinned_peers = before + [device_id]
+                    if cfg.unpinned_peers != before:
+                        try:
+                            cfg.save()
+                        except Exception:
+                            cfg.unpinned_peers = before
+                            raise
+                self._send_json({
+                    "ok": True,
+                    "device_id": device_id,
+                    "pinned": pinned,
+                    "unpinned_peers": list(cfg.unpinned_peers),
+                })
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
         if path == "/api/peers/manual":
             try:
                 body = self._read_json()
@@ -792,6 +860,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                     'size': int(size or 0),
                     'size_text': format_size(int(size or 0)),
                     'peer': sender_name,
+                    'peer_id': sender_id if self.sender else '',
                     'speed_mbps': 0.0,
                     'sha256': sha256[:16].lower(),
                     'verified': False,
@@ -845,6 +914,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                 'size': total,
                 'size_text': format_size(total),
                 'peer': sender_name,
+                'peer_id': sender_id if self.sender else '',
                 'speed_mbps': round(total / 1048576 / elapsed, 2),
                 'sha256': digest[:16],
                 'verified': True,
@@ -887,13 +957,14 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             if self.sender:
                 sender = self.sender['device_name']
             self._receive(self.rfile, urllib.parse.unquote(raw_rel), sender, int(content_length_raw),
-                          self.headers.get('X-Content-SHA256', ''))
+                          self.headers.get('X-Content-SHA256', ''),
+                          peer_id=str(self.sender['device_id']) if self.sender else '')
         except ValueError as exc:
             self._send_json({'ok': False, 'error': str(exc)}, 400)
         except OSError:
             self._send_json({'ok': False, 'error': '写入失败，请检查目录权限和磁盘空间'}, 500)
 
-    def _receive(self, stream, raw_rel, sender, length, expected):
+    def _receive(self, stream, raw_rel, sender, length, expected, peer_id=''):
         root = Path(self.state.config.download_dir).resolve()
         start = time.monotonic()
         dest, total, digest = receive(stream, root, sanitize_rel_path(raw_rel), length, expected)
@@ -901,7 +972,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         entry = self.state.add_history({
             'direction': 'received', 'filename': dest.name,
             'rel_path': dest.relative_to(root).as_posix(), 'saved_to': str(dest),
-            'size': total, 'size_text': format_size(total), 'peer': sender,
+            'size': total, 'size_text': format_size(total), 'peer': sender, 'peer_id': peer_id,
             'speed_mbps': round(total / 1048576 / elapsed, 2),
             'sha256': digest[:16], 'verified': bool(expected),
         })
@@ -918,9 +989,16 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             sender = str(body.get("sender") or self.client_address[0])
             if self.sender:
                 sender = self.sender['device_name']
-            local_record = self._local() and self.headers.get('X-LanDrop-Local') == '1'
-            direction = 'sent' if local_record and body.get('direction') == 'sent' else 'received'
-            msg = self.state.add_message(text=text, sender=sender, direction=direction)
+                peer_id = str(self.sender['device_id'])
+                peer_name = sender
+                direction = 'received'
+            else:
+                local_record = self._local() and self.headers.get('X-LanDrop-Local') == '1'
+                direction = 'sent' if local_record and body.get('direction') == 'sent' else 'received'
+                raw_pid = str(body.get('peer_id') or '').strip()
+                peer_id = raw_pid if ID.fullmatch(raw_pid) else ''
+                peer_name = str(body.get('peer') or '').strip()[:128]
+            msg = self.state.add_message(text=text, sender=sender, direction=direction, peer_id=peer_id, peer_name=peer_name)
             self._send_json({"ok": True, "message": msg})
         except Exception as e:
             self._send_json({"ok": False, "error": str(e)}, 400)

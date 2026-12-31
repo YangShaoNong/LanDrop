@@ -61,6 +61,15 @@ def pair(handler, action):
     key = data['device_id']
     if action == 'revoke':
         state.trust.update(key)
+        with state.settings_lock:
+            cfg = state.config
+            if key in cfg.unpinned_peers:
+                before = list(cfg.unpinned_peers)
+                cfg.unpinned_peers = [p for p in before if p != key]
+                try:
+                    cfg.save()
+                except Exception:
+                    cfg.unpinned_peers = before
         return {'ok': True}
     peer = resolve(state, key, data['url'])
     info = inspect_endpoint(peer['ip'], peer['port'])
@@ -95,7 +104,7 @@ def relay(h, action):
             if (resp.getheader('Transfer-Encoding') is not None or not length.isascii()
                     or not length.isdecimal() or len(length) > 19 or int(length) > 2**63-1):
                 raise ValueError('对方未提供有效的文件长度')
-            h._receive(resp, rel, state.trust.get(key)['device_name'], int(length), digest)
+            h._receive(resp, rel, state.trust.get(key)['device_name'], int(length), digest, peer_id=key)
         return None
     headers, body = {}, None
     remote_path = '/api/' + action

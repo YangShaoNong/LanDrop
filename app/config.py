@@ -20,6 +20,7 @@ from typing import List, Dict, Any
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_DISCOVERY_PORT = 8766
 MAX_MANUAL_PEERS = 256
+MAX_UNPINNED_PEERS = 512
 MAX_PEER_ADDRESS = 256
 CONFIG_DIR = Path.home() / ".landrop"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -226,6 +227,7 @@ class AppConfig:
     wan_relay_url: str = ""
     pin: str = field(default="", repr=False)  # Legacy constructor compatibility only.
     manual_peers: List[str] = field(default_factory=list)  # List of "host:port"
+    unpinned_peers: List[str] = field(default_factory=list)  # Trusted device_ids unpinned from sidebar
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     history_file: Path | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -262,6 +264,7 @@ class AppConfig:
             "shared_roots": list(self.shared_roots),
             "wan_relay_url": self.wan_relay_url,
             "manual_peers": list(self.manual_peers),
+            "unpinned_peers": list(self.unpinned_peers),
         }
 
     def to_public_dict(self) -> Dict[str, Any]:
@@ -278,6 +281,7 @@ class AppConfig:
             "os": platform.system(),
             "local_ips": get_local_ips(),
             "manual_peers": list(self.manual_peers),
+            "unpinned_peers": list(self.unpinned_peers),
         }
 
     def save(self) -> None:
@@ -306,6 +310,11 @@ class AppConfig:
         if (not isinstance(peers, list) or len(peers) > MAX_MANUAL_PEERS
                 or not all(valid_text(p, MAX_PEER_ADDRESS) for p in peers)):
             raise ValueError("无效的手动设备列表")
+        unpinned_raw = raw.get("unpinned_peers", [])
+        if (not isinstance(unpinned_raw, list) or len(unpinned_raw) > MAX_UNPINNED_PEERS
+                or not all(isinstance(p, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", p)) for p in unpinned_raw)):
+            raise ValueError("无效的取消固定设备列表")
+        unpinned_peers = list(dict.fromkeys(unpinned_raw))
         roots = raw.get("shared_roots", [])
         if not isinstance(roots, list) or len(roots) > 32:
             raise ValueError("无效的自定义共享目录列表")
@@ -329,6 +338,7 @@ class AppConfig:
                  "discovery_port", "download_dir", "shared_dir", "manual_peers") if key in raw}
         kwargs["shared_roots"] = cleaned_roots
         kwargs["wan_relay_url"] = str(relay_url or "").strip()
+        kwargs["unpinned_peers"] = unpinned_peers
         return cls(**kwargs)
 
     @classmethod

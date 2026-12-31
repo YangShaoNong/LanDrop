@@ -106,6 +106,13 @@ export function guessFileKind(name, kind) {
   return "file";
 }
 
+export function inferOsFromName(name) {
+  const s = String(name || "").toLowerCase();
+  if (s.includes("android") || s.includes("手机")) return "Android";
+  if (/\bwindows\b|\bwin(?:10|11|32|64|nt)?\b/.test(s) && !s.includes("darwin")) return "Windows";
+  return "Darwin";
+}
+
 function fmtTime(ts) {
   if (!ts) return new Date().toTimeString().slice(0, 5);
   const d = new Date(ts > 1e12 ? ts : ts * 1000);
@@ -207,6 +214,8 @@ export class LanDropAPI {
     this.logs = [];
     this.peers = [];
     this.trusted = [];
+    this.unpinnedPeers = new Set();
+    this._peerMetaCache = new Map();
     this.messages = [];
     this.activeTransfers = [];
     this.sharedRoots = [];
@@ -224,7 +233,7 @@ export class LanDropAPI {
       device_name: "本机设备",
       ip: "127.0.0.1",
       port: 8765,
-      version: "3.0.3-beta1",
+      version: "3.0.3-beta2",
       download_dir: "~/Downloads/LanDrop",
       shared_dir: "~/Downloads/LanDrop/Shared",
       fingerprint: "",
@@ -286,6 +295,18 @@ export class LanDropAPI {
     this.trusted = this.peers
       .filter(p => p.trusted)
       .map(p => ({ device_id: p.device_id, device_name: p.device_name, fingerprint: p.fingerprint, os: p.os }));
+    this.trusted.push({
+      device_id: "office-mac-04",
+      device_name: "实验室 MacBook",
+      fingerprint: "5a71 d0e4 3c92 8b10 4e6f 92a3 7c55 1d88 6b20 3f49 8a17 5e02 4d93 7b61 2c84 9f0e",
+      os: "Darwin",
+    });
+    try {
+      const savedUnpinned = JSON.parse(localStorage.getItem("landrop-unpinned-peers") || "[]");
+      if (Array.isArray(savedUnpinned)) {
+        this.unpinnedPeers = new Set(savedUnpinned.filter(x => typeof x === "string"));
+      }
+    } catch {}
     this.messages = [
       {
         id: "m1",
@@ -322,6 +343,14 @@ export class LanDropAPI {
         etaSec: 0,
         sha256: "f565fdda85470be8",
         time: "12:09",
+      },
+      {
+        id: "m4",
+        peer_id: "android-phone-02",
+        direction: "received",
+        type: "text",
+        text: "这是手机端发来的独立会话消息，不会和 Windows 对话混在一起。",
+        time: "12:12",
       },
     ];
     this.sharedRoots = [
@@ -561,6 +590,9 @@ export class LanDropAPI {
     if (cfg.http_port) this.me.port = cfg.http_port;
     if (cfg.ip) this.me.ip = cfg.ip;
     if (cfg.wan_relay_url) this.wanStatus.relay_url = cfg.wan_relay_url;
+    if (Array.isArray(cfg.unpinned_peers)) {
+      this.unpinnedPeers = new Set(cfg.unpinned_peers.filter(x => typeof x === "string"));
+    }
     if (Array.isArray(cfg.trusted)) {
       this.trusted = cfg.trusted.map(t => ({
         ...t,
@@ -610,7 +642,7 @@ export class LanDropAPI {
         ? (p.trusted && !fingerprintChanged)
         : Boolean(savedFp && !fingerprintChanged);
       const mode = p.mode || (p.source === "wan" ? "wan" : "lan");
-      return {
+      const normalized = {
         ...p,
         mode,
         online: p.online !== false,
@@ -619,8 +651,89 @@ export class LanDropAPI {
         fingerprint: p.fingerprint ? formatFingerprint(p.fingerprint) : (savedFp ? formatFingerprint(savedFp) : ""),
         url: p.url || (p.ip ? `https://${p.ip}:${p.port || 8765}` : ""),
       };
+      if (normalized.device_id) {
+        this._peerMetaCache.set(normalized.device_id, {
+          os: normalized.os,
+          device_name: normalized.device_name,
+          ip: normalized.ip,
+          port: normalized.port,
+        });
+      }
+      return normalized;
     });
     return this.peers;
+  }
+
+  isPeerPinned(deviceId) {
+    return this.trusted.some(t => t.device_id === deviceId) && !this.unpinnedPeers.has(deviceId);
+  }
+
+  async setPeerPinned(deviceId, pinned) {
+    const nextPinned = Boolean(pinned);
+    if (this.mockMode) {
+      if (nextPinned) this.unpinnedPeers.delete(deviceId);
+      else this.unpinnedPeers.add(deviceId);
+      try {
+        localStorage.setItem("landrop-unpinned-peers", JSON.stringify(Array.from(this.unpinnedPeers)));
+      } catch {}
+      return { ok: true, device_id: deviceId, pinned: nextPinned, unpinned_peers: Array.from(this.unpinnedPeers) };
+    }
+    const res = await this._json("/api/peers/pin", { device_id: deviceId, pinned: nextPinned });
+    if (Array.isArray(res.unpinned_peers)) {
+      this.unpinnedPeers = new Set(res.unpinned_peers.filter(x => typeof x === "string"));
+    } else if (nextPinned) {
+      this.unpinnedPeers.delete(deviceId);
+    } else {
+      this.unpinnedPeers.add(deviceId);
+    }
+    return res;
+  }
+
+  getSidebarPeers() {
+    const liveById = new Map();
+    for (const p of this.peers) {
+      if (p?.device_id) liveById.set(p.device_id, p);
+    }
+    const trustedIds = new Set();
+    const merged = [];
+    for (const t of this.trusted) {
+      if (!t?.device_id) continue;
+      trustedIds.add(t.device_id);
+      const pinned = !this.unpinnedPeers.has(t.device_id);
+      const live = liveById.get(t.device_id);
+      if (live) {
+        if (!pinned && live.online === false) continue;
+        merged.push({ ...live, pinned, isTrustedRecord: true });
+      } else if (pinned) {
+        const cached = this._peerMetaCache.get(t.device_id);
+        merged.push({
+          device_id: t.device_id,
+          device_name: cached?.device_name || t.device_name || t.device_id,
+          os: cached?.os || t.os || inferOsFromName(t.device_name),
+          ip: cached?.ip || "",
+          port: cached?.port || 8765,
+          url: "",
+          mode: "lan",
+          online: false,
+          trusted: true,
+          fingerprintChanged: false,
+          fingerprint: formatFingerprint(t.fingerprint),
+          pinned: true,
+          isTrustedRecord: true,
+        });
+      }
+    }
+    for (const p of this.peers) {
+      if (!p?.device_id || trustedIds.has(p.device_id)) continue;
+      merged.push({ ...p, pinned: false, isTrustedRecord: false });
+    }
+    return merged.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const aOn = a.online !== false;
+      const bOn = b.online !== false;
+      if (aOn !== bOn) return aOn ? -1 : 1;
+      return String(a.device_name || "").localeCompare(String(b.device_name || ""), "zh-CN");
+    });
   }
 
   async discover() {
@@ -640,7 +753,7 @@ export class LanDropAPI {
       id: `txt-${m.id}`,
       rawId: m.id,
       peer_id: m.peer_id || "",
-      peerName: m.sender || "",
+      peerName: m.sender || m.peer || "",
       direction: m.direction === "sent" ? "sent" : "received",
       type: "text",
       text: m.text || "",
@@ -912,9 +1025,14 @@ export class LanDropAPI {
         p.fingerprintChanged = false;
       }
       this.trusted = this.trusted.filter(t => t.device_id !== deviceId);
+      this.unpinnedPeers.delete(deviceId);
+      try {
+        localStorage.setItem("landrop-unpinned-peers", JSON.stringify(Array.from(this.unpinnedPeers)));
+      } catch {}
       return { ok: true };
     }
     const res = await this._json("/api/revoke", { device_id: deviceId });
+    this.unpinnedPeers.delete(deviceId);
     await this.getLocalConfig().catch(() => {});
     await this.getPeers().catch(() => {});
     return res;
@@ -938,6 +1056,8 @@ export class LanDropAPI {
     await this._json("/api/clipboard", {
       text,
       sender: this.me.device_name,
+      peer_id: peer.device_id,
+      peer: peer.device_name,
       direction: "sent",
     }).catch(() => {});
     await this.getHistory().catch(() => {});
@@ -1261,6 +1381,7 @@ export class LanDropAPI {
         rel_path: cleanRel,
         size: file.size,
         peer: peer.device_name,
+        peer_id: peer.device_id,
         speed_mbps: Number(speedMbps.toFixed(2)) || 0,
         sha256: digest,
       }).catch(() => {});

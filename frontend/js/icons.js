@@ -20,6 +20,7 @@ export const ICONS = {
   plus: (s = 15) => SVG(`<path d="M12 5v14M5 12h14"/>`, s),
   grid: (s = 14) => SVG(`<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>`, s),
   list: (s = 14) => SVG(`<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>`, s),
+  pin: (s = 13) => SVG(`<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1h.5V3h-9v2H8a1 1 0 0 1 1 1z"/>`, s),
 
   /* Devices */
   mac: (s = 18) => SVG(`<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/>`, s),
@@ -37,8 +38,10 @@ export const ICONS = {
 };
 
 export function osIconSvg(os, size = 18) {
-  if (os === "Windows") return ICONS.windows(size);
-  if (os === "Android") return ICONS.android(size);
+  const s = String(os || "").toLowerCase();
+  if (s.includes("darwin") || s.includes("mac")) return ICONS.mac(size);
+  if (s.includes("android")) return ICONS.android(size);
+  if (s.includes("win")) return ICONS.windows(size);
   return ICONS.mac(size);
 }
 
