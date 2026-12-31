@@ -85,13 +85,14 @@ class ResumableStore:
         except (OSError, ValueError):
             return None
 
-    def _write_meta(self, meta_path: Path, data: Dict[str, Any]) -> None:
+    def _write_meta(self, meta_path: Path, data: Dict[str, Any], *, sync: bool = False) -> None:
         tmp = meta_path.with_suffix('.tmp')
         payload = json.dumps(data, ensure_ascii=False).encode('utf-8')
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             os.write(fd, payload)
-            os.fsync(fd)
+            if sync:
+                os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, meta_path)
@@ -261,6 +262,8 @@ class ResumableStore:
             raise ResumableError('缺少分块 SHA-256 校验值', 400)
 
         root = self._root()
+        # Validate session metadata briefly under lock, then stream & hash OUTSIDE the lock
+        # so concurrent chunk uploads saturate the network in parallel.
         with self._session_lock(upload_id):
             part_path, meta_path = self._paths(root, upload_id)
             meta = self._read_meta(meta_path)
@@ -279,32 +282,39 @@ class ResumableStore:
             if length != expected_len:
                 raise ResumableError(f'分块长度不匹配（期望 {expected_len}，收到 {length}）', 400)
 
-            # Buffer single chunk in memory (<= 8 MiB) to verify SHA-256 BEFORE touching disk
-            buf = bytearray()
-            digest = hashlib.sha256()
-            remaining = length
-            while remaining > 0:
-                piece = stream.read(min(CHUNK_SIZE, remaining))
-                if not piece:
-                    raise ResumableError('分块数据读取中断', 400, 'short_read')
-                buf.extend(piece)
-                digest.update(piece)
-                remaining -= len(piece)
+        # Buffer single chunk in memory (<= 8 MiB) to verify SHA-256 BEFORE touching disk
+        buf = bytearray()
+        digest = hashlib.sha256()
+        remaining = length
+        while remaining > 0:
+            piece = stream.read(min(CHUNK_SIZE, remaining))
+            if not piece:
+                raise ResumableError('分块数据读取中断', 400, 'short_read')
+            buf.extend(piece)
+            digest.update(piece)
+            remaining -= len(piece)
 
-            if digest.hexdigest() != expected_sha256.lower():
-                raise ResumableError('分块 SHA-256 校验失败，请重试该分块', 400, 'chunk_mismatch')
+        if digest.hexdigest() != expected_sha256.lower():
+            raise ResumableError('分块 SHA-256 校验失败，请重试该分块', 400, 'chunk_mismatch')
 
-            offset = chunk_index * chunk_size
+        offset = chunk_index * chunk_size
+        with self._session_lock(upload_id):
+            part_path, meta_path = self._paths(root, upload_id)
+            meta = self._read_meta(meta_path)
+            if not meta or not part_path.is_file():
+                raise ResumableError('上传会话不存在或已过期', 404, 'not_found')
+            if meta.get('sender_id') != sender_id:
+                raise ResumableError('无权访问此上传会话', 403, 'forbidden')
+
             with open(part_path, 'r+b') as fh:
                 fh.seek(offset)
                 fh.write(buf)
-                fh.flush()
 
             received = set(meta.get('received_chunks', []))
             received.add(chunk_index)
             meta['received_chunks'] = sorted(received)
             meta['updated_at'] = time.time()
-            self._write_meta(meta_path, meta)
+            self._write_meta(meta_path, meta, sync=False)
 
             return {
                 'ok': True,

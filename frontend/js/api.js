@@ -7,7 +7,8 @@
  */
 
 const MOCK_OWN_FP = "a4f9 8c12 7d30 5e1b 92c4 6a01 e8b3 4d77 1c50 9f2e 3b81 6d44 c0a2 7e19 5b63 8f0d";
-const DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
+const CONCURRENT_CHUNKS = 3;
 const CHUNK_RETRY_DELAYS = [1000, 2000, 4000];
 
 // FIPS 180-4 SHA-256 pure-JS streaming fallback (works in non-secure contexts and large files)
@@ -961,7 +962,12 @@ export class LanDropAPI {
         if (tr.cancelled || tr.paused) return;
         if (e.lengthComputable && onProgress) onProgress(Math.min(e.loaded, blob.size));
       };
+      const cleanup = () => {
+        if (tr._xhrs) tr._xhrs.delete(xhr);
+        if (tr._xhr === xhr) tr._xhr = null;
+      };
       xhr.onload = () => {
+        cleanup();
         let data = null;
         try { data = JSON.parse(xhr.responseText); } catch {}
         if (xhr.status >= 200 && xhr.status < 300 && data?.ok) {
@@ -977,16 +983,20 @@ export class LanDropAPI {
         }
       };
       xhr.onerror = xhr.ontimeout = () => {
+        cleanup();
         const err = new Error("网络抖动，分块传输中断");
         err.status = 0;
         reject(err);
       };
       xhr.onabort = () => {
+        cleanup();
         const err = new Error(tr.paused ? "已暂停" : "已取消");
         err.aborted = true;
         err.noRetry = true;
         reject(err);
       };
+      if (!tr._xhrs) tr._xhrs = new Set();
+      tr._xhrs.add(xhr);
       tr._xhr = xhr;
       xhr.send(blob);
     });
@@ -1149,55 +1159,78 @@ export class LanDropAPI {
 
         const sessionStart = performance.now();
         const initialBytes = completedBytes;
-
+        const pendingChunks = [];
         for (let idx = 0; idx < totalChunks; idx++) {
-          if (receivedSet.has(idx)) continue;
-          if (tr.cancelled || tr.paused) return tr;
+          if (!receivedSet.has(idx)) pendingChunks.push(idx);
+        }
+        const inFlightBytes = new Map();
+        let cursor = 0;
+        let fatalErr = null;
+        const updateProgress = () => {
+          let flying = 0;
+          for (const v of inFlightBytes.values()) flying += v;
+          const cur = Math.min(file.size, completedBytes + flying);
+          const dt = Math.max((performance.now() - sessionStart) / 1000, 0.05);
+          const bps = Math.max(0, cur - initialBytes) / dt;
+          tr.receivedBytes = cur;
+          tr.speedMbps = Number((bps / 1048576).toFixed(1));
+          tr.etaSec = bps > 0 && cur < file.size ? Math.max(1, Math.round((file.size - cur) / bps)) : 0;
+          onUpdate?.();
+        };
 
-          const start = idx * chunkSize;
-          const end = Math.min(start + chunkSize, file.size);
-          const slice = file.slice(start, end);
-          const chunkSha = await computeSHA256(slice);
-          if (tr.cancelled || tr.paused) return tr;
+        const runWorker = async () => {
+          while (!fatalErr && !tr.cancelled && !tr.paused) {
+            const pos = cursor++;
+            if (pos >= pendingChunks.length) return;
+            const idx = pendingChunks[pos];
+            const start = idx * chunkSize;
+            const end = Math.min(start + chunkSize, file.size);
+            const slice = file.slice(start, end);
+            const chunkSha = await computeSHA256(slice);
+            if (fatalErr || tr.cancelled || tr.paused) return;
 
-          let chunkOk = false;
-          for (let attempt = 0; attempt <= CHUNK_RETRY_DELAYS.length; attempt++) {
-            try {
-              const resData = await this._uploadChunkXHR(
-                peer, expected, uploadId, idx, chunkSha, slice,
-                loaded => {
-                  const cur = Math.min(file.size, completedBytes + loaded);
-                  const dt = Math.max((performance.now() - sessionStart) / 1000, 0.05);
-                  const bps = Math.max(0, cur - initialBytes) / dt;
-                  tr.receivedBytes = cur;
-                  tr.speedMbps = Number((bps / 1048576).toFixed(1));
-                  tr.etaSec = bps > 0 ? Math.max(1, Math.round((file.size - cur) / bps)) : 0;
-                  onUpdate?.();
-                },
-                tr
-              );
-              tr._xhr = null;
-              completedBytes = typeof resData.received_bytes === "number"
-                ? resData.received_bytes
-                : Math.min(file.size, completedBytes + slice.size);
-              const dt = Math.max((performance.now() - sessionStart) / 1000, 0.05);
-              const bps = Math.max(0, completedBytes - initialBytes) / dt;
-              tr.receivedBytes = completedBytes;
-              tr.speedMbps = Number((bps / 1048576).toFixed(1));
-              tr.etaSec = bps > 0 && completedBytes < file.size ? Math.max(1, Math.round((file.size - completedBytes) / bps)) : 0;
-              onUpdate?.();
-              chunkOk = true;
-              break;
-            } catch (err) {
-              tr._xhr = null;
-              if (tr.cancelled || tr.paused) return tr;
-              if (err.noRetry || attempt >= CHUNK_RETRY_DELAYS.length) throw err;
-              await sleepWithCancel(CHUNK_RETRY_DELAYS[attempt], tr);
-              if (tr.cancelled || tr.paused) return tr;
+            let chunkOk = false;
+            for (let attempt = 0; attempt <= CHUNK_RETRY_DELAYS.length; attempt++) {
+              try {
+                inFlightBytes.set(idx, 0);
+                await this._uploadChunkXHR(
+                  peer, expected, uploadId, idx, chunkSha, slice,
+                  loaded => {
+                    inFlightBytes.set(idx, loaded);
+                    updateProgress();
+                  },
+                  tr
+                );
+                inFlightBytes.delete(idx);
+                completedBytes = Math.min(file.size, completedBytes + slice.size);
+                updateProgress();
+                chunkOk = true;
+                break;
+              } catch (err) {
+                inFlightBytes.delete(idx);
+                if (tr.cancelled || tr.paused) return;
+                if (err.noRetry || attempt >= CHUNK_RETRY_DELAYS.length) {
+                  fatalErr = err;
+                  if (tr._xhrs) for (const x of Array.from(tr._xhrs)) x.abort();
+                  return;
+                }
+                await sleepWithCancel(CHUNK_RETRY_DELAYS[attempt], tr);
+                if (fatalErr || tr.cancelled || tr.paused) return;
+              }
+            }
+            if (!chunkOk && !fatalErr && !tr.cancelled && !tr.paused) {
+              fatalErr = new Error("分块上传失败");
+              return;
             }
           }
-          if (!chunkOk) throw new Error("分块上传失败");
+        };
+
+        const workerCount = Math.min(CONCURRENT_CHUNKS, pendingChunks.length);
+        if (workerCount > 0) {
+          await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
         }
+        if (tr.cancelled || tr.paused) return tr;
+        if (fatalErr) throw fatalErr;
 
         if (tr.cancelled || tr.paused) return tr;
         const completeData = await this._json(
@@ -1248,6 +1281,7 @@ export class LanDropAPI {
     tr.paused = true;
     tr.status = "paused";
     if (tr._cancelRetry) tr._cancelRetry();
+    if (tr._xhrs) for (const x of Array.from(tr._xhrs)) x.abort();
     if (tr._xhr) tr._xhr.abort();
     this.addLog(`transfer: paused ${tr.filename}`);
     return true;
@@ -1266,6 +1300,7 @@ export class LanDropAPI {
     tr.cancelled = true;
     tr.paused = false;
     if (tr._cancelRetry) tr._cancelRetry();
+    if (tr._xhrs) for (const x of Array.from(tr._xhrs)) x.abort();
     if (tr._xhr) tr._xhr.abort();
     this.activeTransfers = this.activeTransfers.filter(x => x.id !== id);
     if (!this.mockMode && tr.uploadId && tr.peer) {

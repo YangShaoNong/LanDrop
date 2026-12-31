@@ -60,7 +60,8 @@ class LanDropEngine private constructor(private val app: Context) {
         const val PEER_TTL = 30_000L
         const val MAX_HISTORY = 200
         const val VERSION = "2.3.0"
-        const val DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024
+        const val DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
+        const val CONCURRENT_CHUNKS = 3
         const val MIN_CHUNK_SIZE = 64 * 1024
         const val MAX_CHUNK_SIZE = 8 * 1024 * 1024
         private const val MAX_RESUMABLE_SESSIONS = 64
@@ -173,6 +174,8 @@ class LanDropEngine private constructor(private val app: Context) {
         val pauseLock = Object()
         val uploadId = AtomicReference<String?>(null)
         val activeConn = AtomicReference<HttpsURLConnection?>(null)
+        val activeConns: MutableSet<HttpsURLConnection> =
+            java.util.Collections.newSetFromMap(ConcurrentHashMap<HttpsURLConnection, Boolean>())
     }
 
     private data class UploadSession(
@@ -282,8 +285,13 @@ class LanDropEngine private constructor(private val app: Context) {
         ctrl.paused.set(false)
         synchronized(ctrl.pauseLock) { ctrl.pauseLock.notifyAll() }
         val conn = ctrl.activeConn.getAndSet(null)
-        if (conn != null) {
-            Thread({ runCatching { conn.disconnect() } }, "landrop-cancel-http").start()
+        val snapshot = ctrl.activeConns.toList()
+        ctrl.activeConns.clear()
+        if (conn != null || snapshot.isNotEmpty()) {
+            Thread({
+                if (conn != null) runCatching { conn.disconnect() }
+                for (c in snapshot) runCatching { c.disconnect() }
+            }, "landrop-cancel-http").start()
         }
         updateItem(itemId, persist = true) {
             if (it.status == "active" || it.status == "paused") {
@@ -829,9 +837,13 @@ class LanDropEngine private constructor(private val app: Context) {
         }
     }
 
-    private fun release(conn: HttpsURLConnection) {
+    private fun release(conn: HttpsURLConnection, forceClose: Boolean = false) {
         outbound.remove(conn)
-        runCatching { conn.disconnect() }
+        // Do NOT call conn.disconnect() on normal Keep-Alive completion so Android's
+        // HttpsURLConnection pool reuses the warm TLS 1.3 socket across chunks.
+        if (forceClose) {
+            runCatching { conn.disconnect() }
+        }
     }
 
     private fun readStreamText(stream: InputStream?, limit: Int = 2_000_000): String {
@@ -1122,100 +1134,145 @@ class LanDropEngine private constructor(private val app: Context) {
                 if (idx >= 0) receivedSet.add(idx)
             }
         }
-        var receivedBytes = initResp.optLong("received_bytes", 0L).coerceIn(0L, total)
-        updateItem(itemId) { it.copy(resumable = true, bytes = receivedBytes) }
-        val speedTracker = SpeedTracker(receivedBytes)
+        val receivedBytesAtomic = java.util.concurrent.atomic.AtomicLong(
+            initResp.optLong("received_bytes", 0L).coerceIn(0L, total),
+        )
+        updateItem(itemId) { it.copy(resumable = true, bytes = receivedBytesAtomic.get()) }
+        val speedTracker = SpeedTracker(receivedBytesAtomic.get())
+        val speedLock = Any()
 
-        for (chunkIndex in 0 until totalChunks) {
-            if (chunkIndex in receivedSet) continue
-            while (true) {
-                if (ctrl.cancelled.get()) {
-                    sendCancelRemote(peer, uploadId)
-                    updateItem(itemId, persist = true) {
-                        it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
-                    }
-                    return true
-                }
-                if (generation != epoch) throw IOException("后台传输已暂停")
-                if (ctrl.paused.get()) {
-                    updateItem(itemId) { it.copy(status = "paused", speedBps = 0L, etaSec = -1L) }
-                    synchronized(ctrl.pauseLock) {
-                        while (ctrl.paused.get() && !ctrl.cancelled.get() && generation == epoch) {
-                            try { ctrl.pauseLock.wait(250) } catch (_: InterruptedException) {}
-                        }
-                    }
-                    if (ctrl.cancelled.get()) continue
-                    if (generation != epoch) throw IOException("后台传输已暂停")
-                    speedTracker.reset(receivedBytes)
-                    updateItem(itemId) { it.copy(status = "active") }
-                    continue
-                }
+        val pendingChunks = ArrayList<Int>()
+        for (idx in 0 until totalChunks) {
+            if (idx !in receivedSet) pendingChunks.add(idx)
+        }
+        val nextPos = java.util.concurrent.atomic.AtomicInteger(0)
+        val fatalErr = AtomicReference<Exception?>(null)
 
-                val offset = chunkIndex.toLong() * chunkSize.toLong()
-                val expectedLen = minOf(chunkSize.toLong(), total - offset).toInt()
-                val chunkBytes = readChunkBytes(uri, temp, offset, expectedLen)
-                val chunkSha = MessageDigest.getInstance("SHA-256").digest(chunkBytes).toHexStringLower()
-
-                var chunkDone = false
-                var lastErr: Exception? = null
-                for (attempt in 0 until 3) {
-                    if (ctrl.cancelled.get() || ctrl.paused.get() || generation != epoch) break
-                    var chunkConn: HttpsURLConnection? = null
-                    try {
-                        chunkConn = authenticated(peer, "POST", "/api/upload/chunk").apply {
-                            connectTimeout = 6000
-                            readTimeout = 60_000
-                            requestMethod = "POST"
-                            doOutput = true
-                            setRequestProperty("Content-Type", "application/octet-stream")
-                            setRequestProperty("X-Upload-Id", uploadId)
-                            setRequestProperty("X-Chunk-Index", chunkIndex.toString())
-                            setRequestProperty("X-Chunk-SHA256", chunkSha)
-                            setFixedLengthStreamingMode(chunkBytes.size)
-                        }
-                        ctrl.activeConn.set(chunkConn)
-                        chunkConn.outputStream.use { out ->
-                            out.write(chunkBytes)
-                            out.flush()
-                        }
-                        val code = chunkConn.responseCode
-                        val resp = readStreamText(if (code in 200..299) chunkConn.inputStream else chunkConn.errorStream)
-                        if (code == 401 || code == 403) {
-                            throw AuthException(errorFromResponse(resp, "请在对方设备核对指纹并信任本机"))
-                        }
-                        if (code in 200..299) {
-                            val obj = JSONObject(resp)
-                            if (!obj.optBoolean("ok", true)) {
-                                throw IOException(errorFromResponse(resp, "分块上传未被确认"))
+        val workerCount = minOf(CONCURRENT_CHUNKS, pendingChunks.size)
+        if (workerCount > 0) {
+            val workerThreads = ArrayList<Thread>(workerCount)
+            for (w in 0 until workerCount) {
+                val t = Thread({
+                    while (fatalErr.get() == null) {
+                        if (ctrl.cancelled.get() || generation != epoch) return@Thread
+                        if (ctrl.paused.get()) {
+                            updateItem(itemId) { it.copy(status = "paused", speedBps = 0L, etaSec = -1L) }
+                            synchronized(ctrl.pauseLock) {
+                                while (ctrl.paused.get() && !ctrl.cancelled.get() && generation == epoch) {
+                                    try { ctrl.pauseLock.wait(250) } catch (_: InterruptedException) {}
+                                }
                             }
-                            receivedBytes = obj.optLong("received_bytes", receivedBytes + expectedLen).coerceIn(0L, total)
-                            val (bps, eta) = speedTracker.update(receivedBytes, total)
-                            val rb = receivedBytes
-                            updateItem(itemId) { it.copy(bytes = rb, speedBps = bps, etaSec = eta) }
-                            chunkDone = true
-                            break
+                            if (ctrl.cancelled.get() || generation != epoch) return@Thread
+                            synchronized(speedLock) { speedTracker.reset(receivedBytesAtomic.get()) }
+                            updateItem(itemId) { it.copy(status = "active") }
+                            continue
                         }
-                        lastErr = IOException(errorFromResponse(resp, "分块上传失败：$code"))
-                    } catch (e: AuthException) {
-                        throw e
-                    } catch (e: Exception) {
-                        lastErr = e
-                    } finally {
-                        chunkConn?.let {
-                            ctrl.activeConn.compareAndSet(it, null)
-                            release(it)
+
+                        val pos = nextPos.getAndIncrement()
+                        if (pos >= pendingChunks.size) return@Thread
+                        val chunkIndex = pendingChunks[pos]
+
+                        while (fatalErr.get() == null) {
+                            if (ctrl.cancelled.get() || generation != epoch) return@Thread
+                            if (ctrl.paused.get()) break
+
+                            val offset = chunkIndex.toLong() * chunkSize.toLong()
+                            val expectedLen = minOf(chunkSize.toLong(), total - offset).toInt()
+                            val chunkBytes = try {
+                                readChunkBytes(uri, temp, offset, expectedLen)
+                            } catch (e: Exception) {
+                                fatalErr.compareAndSet(null, e)
+                                return@Thread
+                            }
+                            val chunkSha = MessageDigest.getInstance("SHA-256").digest(chunkBytes).toHexStringLower()
+
+                            var chunkDone = false
+                            var lastErr: Exception? = null
+                            for (attempt in 0 until 3) {
+                                if (fatalErr.get() != null || ctrl.cancelled.get() || ctrl.paused.get() || generation != epoch) break
+                                var chunkConn: HttpsURLConnection? = null
+                                var connFailed = false
+                                try {
+                                    chunkConn = authenticated(peer, "POST", "/api/upload/chunk").apply {
+                                        connectTimeout = 6000
+                                        readTimeout = 60_000
+                                        requestMethod = "POST"
+                                        doOutput = true
+                                        setRequestProperty("Content-Type", "application/octet-stream")
+                                        setRequestProperty("X-Upload-Id", uploadId)
+                                        setRequestProperty("X-Chunk-Index", chunkIndex.toString())
+                                        setRequestProperty("X-Chunk-SHA256", chunkSha)
+                                        setFixedLengthStreamingMode(chunkBytes.size)
+                                    }
+                                    ctrl.activeConns.add(chunkConn)
+                                    chunkConn.outputStream.use { out ->
+                                        out.write(chunkBytes)
+                                        out.flush()
+                                    }
+                                    val code = chunkConn.responseCode
+                                    val resp = readStreamText(if (code in 200..299) chunkConn.inputStream else chunkConn.errorStream)
+                                    if (code == 401 || code == 403) {
+                                        connFailed = true
+                                        throw AuthException(errorFromResponse(resp, "请在对方设备核对指纹并信任本机"))
+                                    }
+                                    if (code in 200..299) {
+                                        val obj = JSONObject(resp)
+                                        if (!obj.optBoolean("ok", true)) {
+                                            throw IOException(errorFromResponse(resp, "分块上传未被确认"))
+                                        }
+                                        val rb = receivedBytesAtomic.addAndGet(expectedLen.toLong()).coerceAtMost(total)
+                                        val (bps, eta) = synchronized(speedLock) { speedTracker.update(rb, total) }
+                                        updateItem(itemId) { it.copy(bytes = rb, speedBps = bps, etaSec = eta) }
+                                        chunkDone = true
+                                        break
+                                    }
+                                    connFailed = true
+                                    lastErr = IOException(errorFromResponse(resp, "分块上传失败：$code"))
+                                } catch (e: AuthException) {
+                                    connFailed = true
+                                    fatalErr.compareAndSet(null, e)
+                                    return@Thread
+                                } catch (e: Exception) {
+                                    connFailed = true
+                                    lastErr = e
+                                } finally {
+                                    chunkConn?.let {
+                                        ctrl.activeConns.remove(it)
+                                        release(it, forceClose = connFailed || ctrl.cancelled.get())
+                                    }
+                                }
+                                if (!chunkDone && attempt < 2 && fatalErr.get() == null && !ctrl.cancelled.get() && !ctrl.paused.get() && generation == epoch) {
+                                    sleepQuietly(500L shl attempt)
+                                }
+                            }
+                            if (chunkDone) break
+                            if (ctrl.cancelled.get() || generation != epoch) return@Thread
+                            if (ctrl.paused.get()) {
+                                // Re-queue paused chunk by waiting and retrying this same chunkIndex
+                                updateItem(itemId) { it.copy(status = "paused", speedBps = 0L, etaSec = -1L) }
+                                synchronized(ctrl.pauseLock) {
+                                    while (ctrl.paused.get() && !ctrl.cancelled.get() && generation == epoch) {
+                                        try { ctrl.pauseLock.wait(250) } catch (_: InterruptedException) {}
+                                    }
+                                }
+                                if (ctrl.cancelled.get() || generation != epoch) return@Thread
+                                synchronized(speedLock) { speedTracker.reset(receivedBytesAtomic.get()) }
+                                updateItem(itemId) { it.copy(status = "active") }
+                                continue
+                            }
+                            fatalErr.compareAndSet(null, lastErr ?: IOException("分块上传失败"))
+                            return@Thread
                         }
                     }
-                    if (!chunkDone && attempt < 2 && !ctrl.cancelled.get() && !ctrl.paused.get() && generation == epoch) {
-                        sleepQuietly(500L shl attempt)
-                    }
-                }
-                if (chunkDone) break
-                if (ctrl.cancelled.get() || ctrl.paused.get()) continue
-                if (generation != epoch) throw IOException("后台传输已暂停")
-                throw lastErr ?: IOException("分块上传失败")
+                }, "landrop-chunk-$w")
+                workerThreads.add(t)
+                t.start()
+            }
+            for (t in workerThreads) {
+                try { t.join() } catch (_: InterruptedException) {}
             }
         }
+        fatalErr.get()?.let { throw it }
 
         if (ctrl.cancelled.get()) {
             sendCancelRemote(peer, uploadId)

@@ -12,8 +12,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
-CHUNK_SIZE = 256 * 1024
-DEFAULT_RESUMABLE_CHUNK = 2 * 1024 * 1024
+CHUNK_SIZE = 512 * 1024
+DEFAULT_RESUMABLE_CHUNK = 4 * 1024 * 1024
 DISK_RESERVE_BYTES = 16 * 1024 * 1024
 CONFLICT_POLICIES = ('rename', 'overwrite', 'skip')
 PARTIAL_DIR_NAME = '.landrop-partial'

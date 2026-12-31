@@ -589,6 +589,42 @@
       window.addEventListener("resize", () => moveTabLens(false));
       requestAnimationFrame(() => moveTabLens(false));
 
+      /* ---- Blank-area horizontal swipe to switch tabs ---- */
+      (function initBlankAreaSwipe() {
+        const area = document.getElementById("phoneContent") || document.querySelector(".phone-content");
+        if (!area) return;
+        const order = ["transfer", "devices", "shared", "diag"];
+        const blockedSelector = "input, select, textarea, button, a, .file-card, .bubble, .m-card, .device-card, .wp-swatch, .fp-box";
+        let sx = 0, sy = 0, st = 0, tracking = false;
+        area.addEventListener("touchstart", (e) => {
+          tracking = false;
+          if (!e.touches || e.touches.length !== 1) return;
+          if (document.querySelector(".modal-backdrop.show, .m-sheet-backdrop.show")) return;
+          if (e.target && e.target.closest && e.target.closest(blockedSelector)) return;
+          sx = e.touches[0].clientX;
+          sy = e.touches[0].clientY;
+          st = Date.now();
+          tracking = true;
+        }, { passive: true });
+        area.addEventListener("touchcancel", () => { tracking = false; }, { passive: true });
+        area.addEventListener("touchend", (e) => {
+          if (!tracking || !e.changedTouches || !e.changedTouches.length) return;
+          tracking = false;
+          const dt = Date.now() - st;
+          if (dt > 650) return;
+          const dx = e.changedTouches[0].clientX - sx;
+          const dy = e.changedTouches[0].clientY - sy;
+          if (Math.abs(dx) < 54 || Math.abs(dx) < Math.abs(dy) * 1.45) return;
+          const cur = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
+          const idx = order.indexOf(cur);
+          if (idx < 0) return;
+          const next = dx < 0 ? idx + 1 : idx - 1;
+          if (next >= 0 && next < order.length) {
+            switchTab(order[next]);
+          }
+        }, { passive: true });
+      })();
+
     function selectPeer(id) {
       currentPeerId = id;
       const p = peers.find(x => x.id === id) || peers[0];

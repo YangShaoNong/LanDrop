@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -114,20 +115,76 @@ class Trust:
         return None
 
 
-@contextmanager
-def _connect(host, port, timeout, expected):
+_POOL_LOCK = threading.Lock()
+_POOL: dict[tuple[str, int, str], list[tuple[http.client.HTTPSConnection, float]]] = {}
+_POOL_TTL = 20.0
+_POOL_MAX_PER_KEY = 4
+
+
+def _open_tls(host, port, timeout, expected):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     # Trust exactly the user-verified DER certificate, not a public Web PKI name.
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx, blocksize=262144)
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx, blocksize=524288)
     conn.auto_open = False
+    conn.connect()
     try:
-        conn.connect()
-        actual = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
-        if expected is not None and actual != expected:
-            raise PairError('设备证书已变化，已停止传输，请核对指纹')
+        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    actual = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+    if expected is not None and actual != expected:
+        conn.close()
+        raise PairError('设备证书已变化，已停止传输，请核对指纹')
+    return conn, actual
+
+
+def _acquire_pooled(host, port, timeout, expected):
+    key = (host, port, expected)
+    now = time.monotonic()
+    with _POOL_LOCK:
+        bucket = _POOL.get(key)
+        while bucket:
+            conn, exp = bucket.pop()
+            if exp > now and conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                    return conn, True
+                except OSError:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+    conn, _ = _open_tls(host, port, timeout, expected)
+    return conn, False
+
+
+def _release_pooled(host, port, expected, conn):
+    if conn is None or conn.sock is None:
+        return
+    key = (host, port, expected)
+    with _POOL_LOCK:
+        bucket = _POOL.setdefault(key, [])
+        if len(bucket) < _POOL_MAX_PER_KEY:
+            bucket.append((conn, time.monotonic() + _POOL_TTL))
+            return
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+@contextmanager
+def _connect(host, port, timeout, expected):
+    conn, actual = _open_tls(host, port, timeout, expected)
+    try:
         yield conn, actual
     finally:
         conn.close()
@@ -177,20 +234,72 @@ def request(state, peer, expected, method, path, headers=None, body=None):
         if not expected or state.trust.get(peer['device_id']).get('fingerprint') != expected:
             raise PairError('请先验证并信任对方设备')
     check()
-    with _connect(*target, 6, expected) as (conn, _):
-        conn.request('GET', '/api/challenge', headers={'Connection': 'close'})
-        with conn.getresponse() as resp:
-            nonce = read_json(resp, 4096)['nonce']
+
+    # Step 1: get one-time nonce (reusing warm pooled TLS 1.3 connection when available)
+    conn, from_pool = _acquire_pooled(*target, 6, expected)
+    try:
+        try:
+            conn.request('GET', '/api/challenge', headers={'Connection': 'keep-alive'})
+            with conn.getresponse() as resp:
+                nonce = read_json(resp, 4096)['nonce']
+                keep_for_step2 = not resp.will_close
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if not from_pool:
+                raise
+            conn, _ = _open_tls(*target, 6, expected)
+            conn.request('GET', '/api/challenge', headers={'Connection': 'keep-alive'})
+            with conn.getresponse() as resp:
+                nonce = read_json(resp, 4096)['nonce']
+                keep_for_step2 = not resp.will_close
+    except BaseException:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        raise
+
     if not HEX.fullmatch(nonce):
+        try:
+            conn.close()
+        except OSError:
+            pass
         raise PairError('无效的身份挑战')
+
+    if not keep_for_step2:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        conn, _ = _open_tls(*target, 10, expected)
+
+    # Step 2: send signed request on the same warm TLS 1.3 connection
     client = state.config.device_id
     identity = state.trust.identity
-    with _connect(*target, 10, expected) as (conn, _):
+    reusable = False
+    try:
         check()
         conn.sock.settimeout(180)
         hdr = dict(headers or {})
-        hdr.update({'Connection': 'close', 'X-LD-Id': client, 'X-LD-Cert': identity.certificate,
-                    'X-LD-Nonce': nonce, 'X-LD-Signature': identity.sign(proof(expected,client,nonce,method,path))})
+        hdr.update({
+            'Connection': 'keep-alive',
+            'X-LD-Id': client,
+            'X-LD-Cert': identity.certificate,
+            'X-LD-Nonce': nonce,
+            'X-LD-Signature': identity.sign(proof(expected, client, nonce, method, path)),
+        })
         conn.request(method, path, body=body, headers=hdr)
         with conn.getresponse() as response:
             yield response
+            reusable = (response.status == 200 and not response.will_close and response.isclosed())
+    finally:
+        if reusable:
+            _release_pooled(*target, expected, conn)
+        else:
+            try:
+                conn.close()
+            except OSError:
+                pass

@@ -184,6 +184,10 @@ class LanDropHTTPServer(ThreadingHTTPServer):
         # Negotiate inside the worker so stalled handshakes cannot block accept().
         request.settimeout(8)
         try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
             if client_address[0] == '127.0.0.1' and request.recv(1, socket.MSG_PEEK) != b'\x16':
                 return super().finish_request(request, client_address)
             with self.state.trust.identity.server_context.wrap_socket(request, server_side=True) as tls:
@@ -238,7 +242,8 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             return False
         self.connection.settimeout(90)
         if isinstance(self.connection, ssl.SSLSocket):
-            self.close_connection = True
+            # Allow HTTP/1.1 Keep-Alive reuse for authenticated peer transfers;
+            # errors/rejects still force close_connection = True in _send_json.
             if self.command == 'GET' and path in ('/api/info', '/api/challenge'):
                 return True
             if path in self.peer_routes and self.command in ('GET', 'POST'):

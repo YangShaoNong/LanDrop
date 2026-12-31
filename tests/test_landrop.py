@@ -501,7 +501,8 @@ class TestLanDropEndToEnd(unittest.TestCase):
         from app import __version__
         self.assertEqual(info["version"], __version__)
         self.assertTrue(info["resumable_upload"])
-        self.assertEqual(info["chunk_size"], 2 * 1024 * 1024)
+        from app.storage import DEFAULT_RESUMABLE_CHUNK
+        self.assertEqual(info["chunk_size"], DEFAULT_RESUMABLE_CHUNK)
 
         relay_hdr = self._pair()
 

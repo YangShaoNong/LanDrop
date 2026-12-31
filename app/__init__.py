@@ -1,3 +1,3 @@
 """LanDrop - Cross-platform (macOS & Windows) LAN file transfer tool."""
 
-__version__ = "3.0.2-beta4"
+__version__ = "3.0.2-beta5"
