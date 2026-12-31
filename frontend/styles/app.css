@@ -187,9 +187,11 @@ button { cursor: pointer; border: none; background: transparent; }
 .icon-btn:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
 
 /* Primary Nav */
-.nav-group { display: flex; flex-direction: column; gap: 3px; margin-bottom: 12px; }
+.nav-group { position: relative; isolation: isolate; display: flex; flex-direction: column; gap: 3px; margin-bottom: 12px; }
 
 .nav-item {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -199,15 +201,55 @@ button { cursor: pointer; border: none; background: transparent; }
   font-weight: 600;
   font-size: 13.5px;
   border: 1px solid transparent;
-  transition: background 140ms var(--ease), border-color 140ms var(--ease);
+  transition: color .22s ease, background 140ms var(--ease), transform 160ms var(--ease);
 }
-.nav-item:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
-.nav-item.active {
-  background: var(--bg-surface-hover);
+.nav-item:hover { background: var(--bg-surface-2); color: var(--text-primary); }
+.nav-item.active,
+.nav-item.active:hover {
+  background: transparent;
   color: var(--text-primary);
-  border-color: var(--border-strong);
+  border-color: transparent;
 }
 .nav-item-left { display: flex; align-items: center; gap: 9px; }
+.nav-item-left > [data-ico] { display: inline-flex; transition: transform .36s cubic-bezier(.34, 1.56, .64, 1); }
+.nav-item.active .nav-item-left > [data-ico] { transform: scale(1.1); }
+.nav-item:active .nav-item-left > [data-ico] { transform: scale(.92); }
+
+.nav-lens {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 0;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-hover);
+  border: 1px solid var(--border-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .42), 0 4px 12px rgba(0, 0, 0, .08);
+  pointer-events: none;
+  transform: translate3d(0, var(--lens-y, 0px), 0);
+  transition:
+    transform .42s cubic-bezier(.34, 1.32, .64, 1),
+    height .42s cubic-bezier(.34, 1.32, .64, 1);
+}
+.nav-lens::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(120% 90% at 50% 0%, rgba(255, 255, 255, .36), transparent 62%);
+  opacity: .52;
+  transition: opacity .28s ease;
+}
+.nav-lens.no-anim { transition: none; }
+.nav-lens.moving { animation: navLensStretch .42s cubic-bezier(.3, .7, .4, 1); }
+.nav-lens.moving::after { opacity: 1; }
+@keyframes navLensStretch {
+  0%   { scale: 1 1; }
+  35%  { scale: .96 1.12; }
+  70%  { scale: 1.02 .97; }
+  100% { scale: 1 1; }
+}
 
 .pill-badge { font-size: 11.5px; padding: 2px 8px; border-radius: var(--radius-pill); font-weight: 650; }
 .pill-ok { background: var(--ok-soft); color: var(--ok); }
@@ -763,3 +805,94 @@ button { cursor: pointer; border: none; background: transparent; }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border-subtle); border-radius: var(--radius-pill); }
+
+/* ===== v3.0.2-beta9 Desktop Liquid Glass Animations (leaf-only: zero backdrop-filter flicker, no swipe) ===== */
+.app-shell .panel-card,
+.app-shell .finder-shell,
+.app-shell .composer,
+.app-shell .file-card,
+.app-shell .bubble,
+.app-shell .empty-state-card,
+.app-shell .msg-meta {
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+}
+.view.v-enter-fwd .page-scroll > .panel-card,
+.view.v-enter-fwd .finder-shell,
+.view.v-enter-fwd .timeline > :not(.msg-row),
+.view.v-enter-fwd .timeline > .msg-row > * {
+  animation: dSlideInFwd .28s cubic-bezier(.22, 1, .36, 1) both;
+  animation-delay: calc(min(var(--stagger, 0), 5) * 24ms);
+}
+.view.v-enter-back .page-scroll > .panel-card,
+.view.v-enter-back .finder-shell,
+.view.v-enter-back .timeline > :not(.msg-row),
+.view.v-enter-back .timeline > .msg-row > * {
+  animation: dSlideInBack .28s cubic-bezier(.22, 1, .36, 1) both;
+  animation-delay: calc(min(var(--stagger, 0), 5) * 24ms);
+}
+.view.v-enter-fwd .composer,
+.view.v-enter-back .composer {
+  animation: dComposerRise .24s cubic-bezier(.22, 1, .36, 1) both;
+}
+.view.v-peer-switch .timeline > :not(.msg-row),
+.view.v-peer-switch .timeline > .msg-row > * {
+  animation: dPeerNudge .22s cubic-bezier(.22, 1, .36, 1) both;
+  animation-delay: calc(min(var(--stagger, 0), 5) * 18ms);
+}
+@keyframes dSlideInFwd   { from { transform: translate3d(0, 18px, 0); } to { transform: translate3d(0, 0, 0); } }
+@keyframes dSlideInBack  { from { transform: translate3d(0, -18px, 0); } to { transform: translate3d(0, 0, 0); } }
+@keyframes dComposerRise { from { transform: translate3d(0, 12px, 0); } to { transform: translate3d(0, 0, 0); } }
+@keyframes dPeerNudge    { from { transform: translate3d(14px, 0, 0); } to { transform: translate3d(0, 0, 0); } }
+
+.modal-backdrop.show .modal-card {
+  animation: modalPopIn .22s cubic-bezier(.22, 1, .36, 1) both;
+}
+@keyframes modalPopIn {
+  from { transform: translate3d(0, 12px, 0) scale(.97); }
+  to   { transform: translate3d(0, 0, 0) scale(1); }
+}
+
+.app-shell .btn,
+.app-shell .icon-btn,
+.app-shell .device-card,
+.app-shell .finder-tile,
+.app-shell .wp-swatch {
+  transition: transform 150ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+.app-shell .btn:active,
+.app-shell .icon-btn:active,
+.app-shell .device-card:active,
+.app-shell .finder-tile:active,
+.app-shell .wp-swatch:active {
+  transform: scale(.97);
+}
+.app-shell .segmented button {
+  transition: background 180ms var(--ease), color 180ms var(--ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-lens,
+  .nav-item,
+  .nav-item-left > [data-ico],
+  .app-shell .btn,
+  .app-shell .icon-btn,
+  .app-shell .device-card,
+  .app-shell .finder-tile,
+  .app-shell .wp-swatch,
+  .app-shell .segmented button { transition: none; }
+  .nav-lens.moving,
+  .view.v-enter-fwd .page-scroll > .panel-card,
+  .view.v-enter-fwd .finder-shell,
+  .view.v-enter-fwd .timeline > :not(.msg-row),
+  .view.v-enter-fwd .timeline > .msg-row > *,
+  .view.v-enter-back .page-scroll > .panel-card,
+  .view.v-enter-back .finder-shell,
+  .view.v-enter-back .timeline > :not(.msg-row),
+  .view.v-enter-back .timeline > .msg-row > *,
+  .view.v-enter-fwd .composer,
+  .view.v-enter-back .composer,
+  .view.v-peer-switch .timeline > :not(.msg-row),
+  .view.v-peer-switch .timeline > .msg-row > *,
+  .modal-backdrop.show .modal-card { animation: none; }
+}

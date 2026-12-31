@@ -198,14 +198,79 @@ function applyTheme(mode) {
   });
 }
 
+const VIEW_ORDER = ["transfer", "wan", "shared", "diagnostics", "settings"];
+const viewScroll = {};
+let viewAnimGen = 0;
+
+function moveNavLens(animate) {
+  const bar = document.querySelector(".nav-group");
+  if (!bar) return;
+  let lens = bar.querySelector(".nav-lens");
+  if (!lens) {
+    lens = document.createElement("span");
+    lens.className = "nav-lens no-anim";
+    bar.insertBefore(lens, bar.firstChild);
+  }
+  const active = bar.querySelector(".nav-item.active");
+  if (!active) return;
+  if (animate && lens.classList.contains("no-anim")) {
+    lens.classList.remove("no-anim");
+    void lens.offsetWidth;
+  } else if (!animate) {
+    lens.classList.add("no-anim");
+  }
+  lens.style.height = active.offsetHeight + "px";
+  lens.style.setProperty("--lens-y", active.offsetTop + "px");
+  if (animate) {
+    lens.classList.remove("moving");
+    void lens.offsetWidth;
+    lens.classList.add("moving");
+  } else {
+    void lens.offsetWidth;
+    requestAnimationFrame(() => lens.classList.remove("no-anim"));
+  }
+}
+
 function switchView(name) {
+  const prev = state.view;
+  const changed = prev !== name;
+  if (changed) {
+    const prevEl = $(`view-${prev}`);
+    const prevScroller = prevEl?.querySelector(".timeline, .page-scroll");
+    if (prevScroller) viewScroll[prev] = prevScroller.scrollTop;
+  }
   state.view = name;
   document.querySelectorAll(".nav-item").forEach(el => {
     el.classList.toggle("active", el.dataset.view === name);
   });
+  const forward = VIEW_ORDER.indexOf(name) >= VIEW_ORDER.indexOf(prev);
+  const gen = ++viewAnimGen;
   document.querySelectorAll(".view").forEach(el => {
-    el.classList.toggle("active", el.id === `view-${name}`);
+    const on = el.id === `view-${name}`;
+    el.classList.toggle("active", on);
+    el.classList.remove("v-enter-fwd", "v-enter-back", "v-peer-switch");
+    if (on && changed) {
+      let targets;
+      if (name === "transfer") {
+        targets = el.querySelectorAll(".timeline > *");
+      } else if (el.querySelector(".page-scroll")) {
+        targets = el.querySelectorAll(".page-scroll > .panel-card");
+      } else {
+        targets = el.children;
+      }
+      Array.from(targets).forEach((c, i) => c.style.setProperty("--stagger", i));
+      void el.offsetWidth;
+      el.classList.add(forward ? "v-enter-fwd" : "v-enter-back");
+      const nextScroller = el.querySelector(".timeline, .page-scroll");
+      if (nextScroller && viewScroll[name] != null) {
+        nextScroller.scrollTop = viewScroll[name];
+      }
+      setTimeout(() => {
+        if (viewAnimGen === gen) el.classList.remove("v-enter-fwd", "v-enter-back");
+      }, 460);
+    }
   });
+  moveNavLens(changed);
   if (name === "diagnostics") refreshDiagnostics();
   if (name === "shared") refreshSharedData();
   if (name === "wan") refreshWan();
@@ -256,11 +321,26 @@ function renderPeers() {
 
   list.querySelectorAll(".device-card").forEach(btn => {
     btn.addEventListener("click", () => {
+      const prevPeerId = state.selectedPeerId;
+      const wasTransfer = state.view === "transfer";
       state.selectedPeerId = btn.dataset.peerId;
       switchView("transfer");
       renderPeers();
       renderHeader();
       renderTimeline();
+      if (wasTransfer && prevPeerId !== state.selectedPeerId) {
+        const tv = $("view-transfer");
+        if (tv) {
+          const gen = ++viewAnimGen;
+          tv.querySelectorAll(".timeline > *").forEach((c, i) => c.style.setProperty("--stagger", i));
+          tv.classList.remove("v-enter-fwd", "v-enter-back", "v-peer-switch");
+          void tv.offsetWidth;
+          tv.classList.add("v-peer-switch");
+          setTimeout(() => {
+            if (viewAnimGen === gen) tv.classList.remove("v-peer-switch");
+          }, 300);
+        }
+      }
       if (state.finder.source === "peer") {
         state.finder.path = [];
         refreshSharedData();
@@ -1034,6 +1114,7 @@ async function handleFilesUpload(fileList) {
 }
 
 function bindEvents() {
+  window.addEventListener("resize", () => moveNavLens(false));
   document.querySelectorAll(".nav-item").forEach(btn => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   });
@@ -1458,6 +1539,7 @@ async function bootstrap() {
   }
 
   applyModeChrome();
+  requestAnimationFrame(() => moveNavLens(false));
   renderPeers();
   renderHeader();
   renderTimeline();
