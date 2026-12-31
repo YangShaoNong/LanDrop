@@ -13,9 +13,16 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout --force "${GITHUB_SHA}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git log -1 --oneline
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -23,10 +30,30 @@ jobs:
       - name: Build LanDrop Windows onedir bundle
         shell: pwsh
         run: |
-          & '.\windows\打包成EXE.bat' --non-interactive
-          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $ErrorActionPreference = 'Stop'
+          python -I -m venv .venv-win
+          if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
+          $py = '.\.venv-win\Scripts\python.exe'
+          & $py -I -m pip install "pyinstaller>=6.11,<7" "pywebview>=5.3,<7" "cryptography>=43"
+          if ($LASTEXITCODE -ne 0) { throw 'pip install failed' }
+          & $py -I -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'pip check failed' }
+          & $py -I -c "import sys, webview; sys.path.insert(0,'.'); import app.server, app.discovery, app.storage, app.transport, app.relay, app.resumable, app.diagnostics, app.wan; from app.identity import Identity; Identity.ephemeral()"
+          if ($LASTEXITCODE -ne 0) { throw 'import check failed' }
+          & $py -I -m PyInstaller --noconfirm --clean --onedir --windowed `
+            --name LanDrop --paths . --icon "assets\landrop.ico" `
+            --version-file "windows\version.txt" `
+            --collect-submodules app --collect-all cryptography `
+            --hidden-import webview.platforms.edgechromium --hidden-import webview.platforms.winforms `
+            --add-data "app\web\index.html;app\web" `
+            --add-data "frontend;frontend" `
+            --add-data "assets\landrop_1024.png;assets" `
+            --add-data "assets\landrop.ico;assets" `
+            "windows\windows_gui.py"
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed' }
           if (-not (Test-Path '.\dist\LanDrop\LanDrop.exe')) { throw 'Missing dist\LanDrop\LanDrop.exe' }
           if (-not (Test-Path '.\dist\LanDrop\_internal')) { throw 'Missing dist\LanDrop\_internal' }
+          (Get-Item '.\dist\LanDrop\LanDrop.exe').VersionInfo | Format-List FileVersion, ProductVersion
           New-Item -ItemType Directory -Force -Path release_assets | Out-Null
           $zipName = "release_assets\LanDrop-Windows-$($env:GITHUB_REF_NAME)-onedir.zip"
           Compress-Archive -Path '.\dist\LanDrop' -DestinationPath $zipName -Force
