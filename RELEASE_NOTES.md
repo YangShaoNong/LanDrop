@@ -1,22 +1,33 @@
-# LanDrop v3.0.1
+# LanDrop v3.0.2
 
-本次更新重点完成了 **Android 端全新液态玻璃 UI 全面落地**，并为 **Mac / Windows / Android 三端诊断中心新增“单项警告忽略”开关**，同时补齐了 Android 正式 Release 签名配置支持。
+**LanDrop v3.0.2** 是面向 **macOS / Windows / Android** 三端的正式稳定版。本次更新在 `v3.0.1` 基础上完成了 **三端液态玻璃动效与视觉打磨、分块传输引擎提速、macOS 一体化透明标题栏、Android 双页跟手滑动切页与自定义共享箱目录**，并统一对齐了三端版本号。
 
 ---
 
-## 本次更新内容（v3.0.1）
+## 本次更新内容（v3.0.2）
 
-### 1. Android 端全新液态玻璃 UI（三端视觉彻底统一）
-- `MainActivity.kt` 升级为系统原生 WebView 托管全新液态玻璃前端，并通过 `AndroidBridge` 直连原生 `LanDropEngine`（TLS 1.3、分块断点续传、热点双向探测、系统文件与目录选择器全部保持原生能力）。
-- 新增顶部下拉设备切换抽屉 + 底部 4 栏悬浮液态玻璃 Tab（`传输 / 设备 / 共享箱 / 个性与诊断`）。
-- 支持 4 套预设壁纸 + 上传本地图片、浅色 / 深色 / 跟随系统三态主题切换、GPU 液态玻璃 / 纯 CPU 软解切换，以及玻璃模糊度实时调节。
+### 1. 三端液态玻璃动效与视觉打磨
+- **Android 端跟手双页横向联动切页**：不再局限于空白区，支持在卡片、气泡、设备行与顶栏直接左右滑动；引入软引导正相关运动曲线（滑到一半双页各显一半）、边界阻尼橡皮筋回弹、高敏单手弧线防误判纵滑与 `12px` 系统边缘返回避让。
+- **macOS / Windows 桌面端切换动效（无滑动手势）**：新增侧边栏液态玻璃滑动指示块、按方向错峰进场、切回传输页输入框轻抬、切换设备列表轻推、弹窗缩放弹入与按钮按压反馈，完整支持系统 `prefers-reduced-motion` 并记忆各页面滚动位置。
+- **零毛玻璃闪烁渲染架构**：三端动画位移仅作用在叶子卡片/气泡节点上，避免外层容器创建 Backdrop Root 导致 `backdrop-filter` 闪烁或掉帧。
+- **macOS DSH 风格一体化透明标题栏**：启用 `fullSizeContentView` 与隐藏透明系统标题栏，红黄绿窗口按钮直接融入玻璃侧边栏顶部。
+- **卡片与弹窗体验优化**：修复窄屏设备上指纹弹窗右侧溢出问题；隐藏文件卡片底部冗长的 `SHA-256` 哈希串，保留后台静默自动校验（校验异常时自动弹窗提醒），并将「已自动完成校验」下移至进度条左下角。
 
-### 2. 三端诊断中心新增「忽略警告」开关
-- Mac、Windows、Android 三端诊断中心中，每一条 `警告 (warn)` 项均支持单独点击 **「忽略此提醒 / 恢复提醒」**（本地持久化）。
-- 当用户主动不想使用某项功能（例如不配置跨公网中继节点）时，忽略该提醒后将不再触发顶部黄色横幅或异常徽章；真正的严重错误（`error`）不可忽略，确保故障不被掩盖。
+### 2. 三端分块传输引擎提速
+- **TLS 1.3 Keep-Alive 长连接复用 + `TCP_NODELAY`**：大幅减少分块传输时的重复 TCP/TLS 1.3 握手与延迟。
+- **默认分块升至 `4 MiB` + 3 路并发分块上传**：发送端支持多路并发跑满局域网带宽，暂停/取消可立即中止在途分块。
+- **接收端无锁并行读取与取消逐块 `fsync`**：锁外并行接收与校验分块，单块元数据仅做原子替换（最终合并落盘仍保留完整 `fsync` 与整文件校验）。
 
-### 3. Android Release 签名配置就绪
-- `android/app/build.gradle.kts` 升级至 `versionCode = 13 / 3.0.1`，新增标准 `release` Keystore 签名配置（支持本地 `android/keystore.properties` 或 CI 环境变量，私钥永不入库）。
+### 3. Android 端支持自定义共享箱目录
+- 「共享箱」Tab 新增 **「本机共享箱目录」** 设置卡片，基于系统 SAF 支持持久化读写授权（只读目录自动回退只读授权）与一键恢复默认。
+- 与接收目录共用权限引用检查，切换/恢复其一不会误撤销另一方授权。
+- 支持递归浏览（深度 4 层、最多 500 项，过滤 `.part` 临时文件）、导入/移除文件、返回前台自动刷新，以及 HTTPS `/api/shared/download` 带 SHA-256 流式拉取。
+
+### 4. 三端诊断与工程完善
+- 三端诊断中心均支持对 `warn` 警告项单独 **忽略 / 恢复提醒**（本地持久化），严重错误 `error` 仍强制保留。
+- 修复 `windows/windows_gui.py` 中写死校验 `'3.0.1'` 的问题，改为动态读取 `app.__version__`，避免 Windows 桌面端启动时误判后端版本。
+- Android 工程已就绪 Release Keystore 签名配置（支持 `android/keystore.properties` 或 CI 环境变量，私钥不入库）。
+- 三端统一升级为 **`3.0.2`（build `23` / `versionCode = 23`）**。
 
 ---
 
@@ -24,12 +35,12 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS | `LanDrop-macOS-3.0.1.dmg` | 原生 Swift + WKWebView（内置 v3 液态玻璃界面 + 诊断忽略开关） |
-| Android | `LanDrop-Android-3.0.1.apk` | 全新液态玻璃 UI（覆盖安装保留原有配对记录） |
-| Windows | `LanDrop-Windows-3.0.1-source-kit.zip` | 含完整源码、校验文件与 `onedir` 打包指导 |
+| macOS | `LanDrop-macOS-3.0.2.dmg` | 原生 Swift + WKWebView（一体化标题栏 + 液态玻璃动效 + 4 MiB / 3 路并发） |
+| Android | `LanDrop-Android-3.0.2.apk` | 液态玻璃 UI（双页跟手滑切页 + 自定义共享箱目录，覆盖安装保留配对记录） |
+| Windows | `LanDrop-Windows-3.0.2-source-kit.zip` | 含完整源码、动态版本校验修复与 `onedir` 打包指导 |
 
 ```text
-416e725bd875d64e813dda562e95183ea035f7f0e6a52084be8d2f9f85348735  LanDrop-macOS-3.0.1.dmg
-af619fd7e25eaba87011fe01f667ca6e323c2966cf7d232771fe3f5fd42b7622  LanDrop-Android-3.0.1.apk
-7d13ab1892cf322e1ea292c677525e5f216f2b120c53d6f1b1166e68fff4b031  LanDrop-Windows-3.0.1-source-kit.zip
+38fcc9cc7a25659672afed6cd9bcd4bb1ff28db7ccafee7abf4a37a890d0702a  LanDrop-macOS-3.0.2.dmg
+6b9d09025c60a1a9e6664ac1c85e2b4c2e607bf4db3577e82472643081f9d8f4  LanDrop-Android-3.0.2.apk
+7ffd4320b18845e2eee44e8fdebdeffc86a11517394056c6ec924c30c15f7684  LanDrop-Windows-3.0.2-source-kit.zip
 ```

@@ -1,6 +1,6 @@
 [package]
 name = "landrop"
-version = "3.0.0"
+version = "3.0.2"
 description = "LanDrop 3.0 - Cross-device secure fast transfer native shell (Tauri 2)"
 authors = ["LanDrop"]
 edition = "2021"

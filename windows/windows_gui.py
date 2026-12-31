@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 try:
-    from app import config as app_config
+    from app import __version__, config as app_config
     from app.config import AppConfig
     from app.discovery import PeerDiscovery
     from app.server import LanDropHTTPServer, LanDropRequestHandler, TransferState
@@ -112,7 +112,7 @@ def server_ready(port: int) -> bool:
             if response.status == 200:
                 info = json.loads(response.read(65536))
                 return (isinstance(info, dict) and info.get('http_port') == port
-                        and info.get('version') == '3.0.1' and bool(info.get('device_id'))
+                        and info.get('version') == __version__ and bool(info.get('device_id'))
                         and info.get('pid') == os.getpid() and bool(info.get('fingerprint')))
         except (OSError, HTTPException, ValueError):
             pass

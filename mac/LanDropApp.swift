@@ -180,7 +180,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         let healthURL = URL(string: "http://127.0.0.1:\(port)/api/info")!
         var request = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let expectedVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.0.2-beta3"
+        let expectedVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.0.2"
         let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
             guard let self = self else { return }
             if let http = response as? HTTPURLResponse, http.statusCode == 200,

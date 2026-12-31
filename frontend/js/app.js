@@ -174,7 +174,7 @@ function applyModeChrome() {
   }
   const ver = $("brandVersion");
   if (ver) {
-    ver.textContent = api.mockMode ? "v3.0 UI 原型" : `v${api.me.version || "3.0.0"}`;
+    ver.textContent = api.mockMode ? "v3.0 UI 原型" : `v${api.me.version || "3.0.2"}`;
   }
   const dlInput = $("setDownloadDir");
   if (dlInput && !api.mockMode) {

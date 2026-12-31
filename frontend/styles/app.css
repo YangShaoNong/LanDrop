@@ -806,7 +806,7 @@ button { cursor: pointer; border: none; background: transparent; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border-subtle); border-radius: var(--radius-pill); }
 
-/* ===== v3.0.2-beta9 Desktop Liquid Glass Animations (leaf-only: zero backdrop-filter flicker, no swipe) ===== */
+/* ===== v3.0.2 Desktop Liquid Glass Animations (leaf-only: zero backdrop-filter flicker, no swipe) ===== */
 .app-shell .panel-card,
 .app-shell .finder-shell,
 .app-shell .composer,

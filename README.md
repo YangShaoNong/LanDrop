@@ -1,4 +1,4 @@
-# LanDrop 3.0.1 · Mac / Windows / Android 跨设备安全快传
+# LanDrop 3.0.2 · Mac / Windows / Android 跨设备安全快传
 
 所有互传设备必须一起升级到 2.2。局域网传输只接受 TLS 1.3；桌面界面仅通过回环地址访问本机服务。设备名称、地址、证书指纹等发现信息并不保密。旧版 PIN 不再生效，不会自动授予旧设备信任。
 
@@ -10,18 +10,18 @@
 
 ## 界面与功能
 
-- **液态玻璃 UI 与个性化**：前后端分离设计，通透液态玻璃悬浮岛、扁平线性图标、浅色 / 深色 / 跟随系统主题、自定义壁纸与纯 CPU 软解兼容模式；发出的消息和文件靠右，收到的靠左。
+- **液态玻璃 UI 与三端动效**：前后端分离设计，通透液态玻璃悬浮岛、扁平线性图标、浅色 / 深色 / 跟随系统主题、自定义壁纸与纯 CPU 软解兼容模式；macOS 采用一体化透明标题栏（红绿灯融入侧边栏），桌面端配备侧边栏滑动玻璃滑块、按方向错峰进场与弹窗弹入动画（无毛玻璃闪烁）；Android 端支持双页跟手横向联动切页、全区域高敏单手手势与边缘防误触。
 - **内置应用内诊断中心**：独立于后端的实时自检与脱敏日志面板，每条警告支持单独忽略与恢复提醒，报错留在应用内即可快速定位。
-- **拖拽直传文件 & 整个文件夹**：把文件或文件夹直接拖到窗口任意位置即可触发模糊遮罩并发送，保留完整目录结构；256 KB 分块流式传输，不占内存。
-- **内联图片预览 & 实时进度卡片**：收到图片直接在对话卡片中预览缩略图；上传时显示实时百分比与 MB/s 速度；同名文件自动重命名，不覆盖旧文件。
+- **高速分块断点续传 & 静默校验**：默认 `4 MiB` 分块 + 3 路并发上传 + TLS 1.3 Keep-Alive 长连接复用，接收端无锁并行读取与取消逐块 `fsync`；文件卡片隐藏冗长哈希，改为后台静默 SHA-256 校验并在异常时弹窗提醒。
+- **拖拽直传文件 & 整个文件夹**：把文件或文件夹直接拖到窗口任意位置即可触发模糊遮罩并发送，保留完整目录结构；同名文件支持自动重命名 / 跳过 / 覆盖。
 - **文本 / 命令 / 链接快传**：底部输入框 `Enter` 发送、`Shift+Enter` 换行，收到后一键复制。
 - **自动发现 + 手动连接**：同一局域网 UDP 广播自动互见；被防火墙拦截时可点击「＋ 手动连接」输入对方 `IP:8765`。
-- **双向共享箱**：已互信设备可浏览并拉取共享目录的文件。请只把要共享的内容放入该目录。
+- **双向共享箱（支持自定义目录）**：已互信设备可浏览并拉取共享目录的文件；桌面端与 Android 端均支持自定义共享箱目录与接收目录。请只把要共享的内容放入该目录。
 
 ## 安装与打包
 
 ### macOS（已打包好 DMG）
-- 安装包位置：`dist/LanDrop-macOS.dmg`
+- 安装包位置：`dist/v3.0.2/LanDrop-macOS-3.0.2.dmg`
 - 需要本机 Python 3.10+ 和 cryptography 43+。如缺少依赖，可用 `python3 -m venv "$HOME/.landrop-venv"` 后执行 `"$HOME/.landrop-venv/bin/python3" -m pip install 'cryptography>=43'`。先退出旧版，再打开 DMG，将 **LanDrop.app** 拖入 **Applications**。
 - 首次打开若 macOS 提示“无法验证开发者”，右键应用选择「打开」或在「系统设置 → 隐私与安全性」中点击「仍要打开」即可（因为是本地 ad-hoc 签名）。
 - 重新构建 DMG：运行 `scripts/build_mac_dmg.sh`（使用原生 Swift + Cocoa + `WKWebView` 编译）。
@@ -34,17 +34,17 @@
 3. 先退出旧版，再以普通用户运行。白屏可查 `%LOCALAPPDATA%\LanDrop\startup.log`。热点已通无需修改防火墙。
 4. 也可以把仓库推送到 GitHub，直接运行自带的 **`.github/workflows/build-windows.yml`** 在云端自动构建 `LanDrop.exe`。
 
-### Android 手机端（独立原生客户端）
-- 安装包：`dist/LanDrop-Android.apk`（Android 10 及以上，调试签名）。
-- 手机端是独立 Kotlin 原生 App，不是电脑页面的 WebView：手机自己运行 TCP 8765 / UDP 8766 传输服务，同一 Wi-Fi 下可与其他 LanDrop 设备互相发现、被电脑发现，也可手动输入对方 `IP:8765`。
-- 支持原生对话时间线、多选文件和图片、文件夹内文件、文本消息、系统「分享 → LanDrop」、共享箱、设备指纹验证、通知前台服务。
-- 接收的文件默认保存到手机 `Download/LanDrop`；在「设置 → 接收文件保存位置」中点击路径可用系统文件夹选择器更换目录，也可一键「恢复默认」。主题为原生浅色 / 深色 / 跟随系统。
+### Android 手机端（WebView 液态玻璃前端 + 原生 Kotlin 引擎）
+- 安装包：`dist/v3.0.2/LanDrop-Android-3.0.2.apk`（Android 10 及以上，已配置 Release Keystore 签名支持）。
+- 手机端托管全新液态玻璃前端并直连原生 `LanDropEngine`（TCP 8765 / UDP 8766，TLS 1.3、分块断点续传、热点双向探测全部原生运行）。
+- 支持双页跟手横向联动切页、顶部下拉设备切换抽屉、多选文件和图片、文本消息、系统「分享 → LanDrop」、自定义壁纸与纯 CPU 软解模式、设备指纹验证、通知前台服务。
+- 接收的文件默认保存到手机 `Download/LanDrop`，共享箱默认使用应用内目录；在「共享箱」Tab 中均可通过系统文件夹选择器自定义目录或一键恢复默认。
 - 工程目录：`android/`。构建命令（需要 JDK 17+ 与 Android SDK 35）：
   `cd android && JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradlew :app:assembleDebug`
 
 ## 常用脚本说明
 
-- `dist/LanDrop-macOS.dmg` — 已打包好的 macOS 安装包
+- `dist/v3.0.2/` — 正式版按版本号归档的三端安装包目录（`LanDrop-macOS-3.0.2.dmg`、`LanDrop-Android-3.0.2.apk`、`LanDrop-Windows-3.0.2-source-kit.zip`）
 - `scripts/build_mac_dmg.sh` — macOS 原生 App 与 DMG 重建脚本
 - `scripts/generate_icons.py` — 生成 `assets/LanDrop.icns` 与 `assets/landrop.ico`
 - `windows/windows_gui.py` — Windows 原生桌面窗口入口（WebView2 + 降级无边框窗口）
