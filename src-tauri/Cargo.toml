@@ -1,0 +1,25 @@
+[package]
+name = "landrop"
+version = "3.0.0"
+description = "LanDrop 3.0 - Cross-device secure fast transfer native shell (Tauri 2)"
+authors = ["LanDrop"]
+edition = "2021"
+
+[lib]
+name = "landrop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

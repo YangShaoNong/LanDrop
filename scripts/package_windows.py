@@ -12,7 +12,7 @@ REQUIRED = (
     'README.md', 'Windows端DSH打包指导.md', 'landrop.py',
     'app/__init__.py', 'app/config.py', 'app/discovery.py', 'app/server.py',
     'app/identity.py', 'app/storage.py', 'app/transport.py', 'app/relay.py',
-    'app/resumable.py',
+    'app/resumable.py', 'app/diagnostics.py', 'app/wan.py',
     'app/web/index.html', 'assets/landrop_1024.png', 'assets/landrop.ico',
     'windows/windows_gui.py', 'windows/version.txt', 'windows/打包成EXE.bat', 'windows/启动_LanDrop.bat',
     'windows/启动_LanDrop_后台静默.vbs', 'windows/放行防火墙.bat',

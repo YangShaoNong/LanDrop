@@ -1,4 +1,4 @@
-import { LanDropAPI } from "./api.js";
+import { LanDropAPI, formatFingerprint } from "./api.js";
 import { buildSanitizedReport, renderDiagnostics } from "./diagnostics.js";
 import { ICONS, fileIconSvg, osIconSvg } from "./icons.js";
 
@@ -80,15 +80,29 @@ const state = {
   bgScrim: Number(localStorage.getItem("landrop-bg-scrim") ?? 6),
   finder: {
     source: "peer", // peer | local
-    rootId: api.sharedRoots[0].id,
+    rootId: api.sharedRoots[0]?.id || "default",
     path: [],
     layout: localStorage.getItem("landrop-finder-layout") || "grid",
     query: "",
+    liveItems: null,
+    liveRootPath: "",
+    loading: false,
+    error: "",
   },
+  pairingSession: null,
   lastDiag: null,
 };
 
+function esc(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
 function loadSavedSharedRoots() {
+  if (!api.mockMode) return;
   try {
     const raw = localStorage.getItem("landrop-custom-shared-roots");
     if (!raw) return;
@@ -104,6 +118,7 @@ function loadSavedSharedRoots() {
 }
 
 function saveCustomSharedRoots() {
+  if (!api.mockMode) return;
   const custom = api.sharedRoots.filter(r => r.removable);
   try { localStorage.setItem("landrop-custom-shared-roots", JSON.stringify(custom)); } catch {}
 }
@@ -112,10 +127,11 @@ const $ = (id) => document.getElementById(id);
 
 function toast(msg) {
   const el = $("toast");
+  if (!el) return;
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove("show"), 2400);
+  toast._t = setTimeout(() => el.classList.remove("show"), 2600);
 }
 
 function fmtSize(bytes) {
@@ -135,6 +151,21 @@ function hydrateStaticIcons() {
     const fn = ICONS[el.dataset.ico];
     if (fn) el.innerHTML = fn(el.dataset.ico === "grid" || el.dataset.ico === "list" ? 14 : 16);
   });
+}
+
+function applyModeChrome() {
+  const demoBar = $("demoBar");
+  if (demoBar) {
+    demoBar.style.display = api.mockMode ? "" : "none";
+  }
+  const ver = $("brandVersion");
+  if (ver) {
+    ver.textContent = api.mockMode ? "v3.0 UI 原型" : `v${api.me.version || "3.0.0"}`;
+  }
+  const dlInput = $("setDownloadDir");
+  if (dlInput && !api.mockMode) {
+    dlInput.readOnly = false;
+  }
 }
 
 function applyTheme(mode) {
@@ -162,14 +193,30 @@ function switchView(name) {
     el.classList.toggle("active", el.id === `view-${name}`);
   });
   if (name === "diagnostics") refreshDiagnostics();
+  if (name === "shared") refreshSharedData();
+  if (name === "wan") refreshWan();
+  if (name === "settings") renderSettings();
 }
 
 function selectedPeer() {
-  return api.peers.find(p => p.device_id === state.selectedPeerId) || api.peers[0];
+  if (!api.peers.length) return null;
+  const found = api.peers.find(p => p.device_id === state.selectedPeerId);
+  if (found) return found;
+  const fallback = api.peers.find(p => p.online) || api.peers[0];
+  state.selectedPeerId = fallback?.device_id || null;
+  return fallback || null;
 }
 
 function renderPeers() {
   const list = $("deviceList");
+  if (!api.peers.length) {
+    list.innerHTML = `<div style="padding:14px 10px;font-size:12px;color:var(--text-tertiary);text-align:center;line-height:1.5">
+      ${api.backendOffline ? "后端未连接，等待恢复…" : "正在扫描同一局域网设备…"}
+    </div>`;
+    return;
+  }
+
+  selectedPeer();
   list.innerHTML = api.peers.map(p => {
     const selected = p.device_id === state.selectedPeerId ? "selected" : "";
     const dotCls = !p.online ? "offline" : (p.mode === "wan" ? "wan" : "");
@@ -177,15 +224,15 @@ function renderPeers() {
       ? `<span class="trust-tag pill-ok">已信任</span>`
       : `<span class="trust-tag pill-warn">待核对</span>`;
     return `
-      <button class="device-card ${selected}" data-peer-id="${p.device_id}">
+      <button class="device-card ${selected}" data-peer-id="${esc(p.device_id)}">
         <div class="device-avatar">
           ${osIcon(p.os)}
           <span class="status-dot ${dotCls}"></span>
         </div>
         <div class="device-meta">
-          <div class="device-name">${p.device_name}</div>
+          <div class="device-name">${esc(p.device_name)}</div>
           <div class="device-sub">
-            <span>${p.ip}</span>
+            <span>${esc(p.ip || "")}</span>
             ${tag}
           </div>
         </div>
@@ -200,69 +247,90 @@ function renderPeers() {
       renderPeers();
       renderHeader();
       renderTimeline();
-      renderShared();
+      if (state.finder.source === "peer") {
+        state.finder.path = [];
+        refreshSharedData();
+      }
     });
   });
 }
 
 function renderHeader() {
   const peer = selectedPeer();
-  if (!peer) return;
+  if (!peer) {
+    $("headerAvatar").innerHTML = ICONS.wan(18);
+    $("headerTitle").textContent = api.backendOffline ? "后端服务未连接" : "等待发现附近设备";
+    $("headerSub").textContent = api.backendOffline
+      ? "请点击顶部「重试连接」或进入诊断中心排查"
+      : "同一局域网或热点下的设备会自动显示在左侧列表";
+    $("btnVerifyPeer").textContent = "核对指纹";
+    $("btnVerifyPeer").disabled = true;
+    return;
+  }
+  $("btnVerifyPeer").disabled = false;
   $("headerAvatar").innerHTML = osIcon(peer.os);
   $("headerTitle").textContent = peer.device_name;
   const linkMode = peer.mode === "wan" ? "跨公网 P2P 加密" : "局域网直连 · TLS 1.3";
   const trustText = peer.trusted ? "已信任" : "未配对（需核对指纹）";
-  $("headerSub").textContent = `${peer.ip} · ${linkMode} · ${trustText}`;
+  const addr = peer.port && peer.mode !== "wan" ? `${peer.ip}:${peer.port}` : (peer.ip || "");
+  $("headerSub").textContent = `${addr} · ${linkMode} · ${trustText}`;
   $("btnVerifyPeer").textContent = peer.trusted ? "核对指纹" : "立即配对";
 }
 
 function renderTimeline() {
   const peer = selectedPeer();
   const box = $("timeline");
-  const items = api.messages.filter(m => !peer || m.peer_id === peer.device_id);
-  const activeCount = api.messages.filter(m => m.status === "uploading" || m.status === "paused").length;
+  const allItems = [...api.messages, ...api.activeTransfers];
+  const items = allItems.filter(m => !peer || !m.peer_id || m.peer_id === peer.device_id);
+  const activeCount = allItems.filter(m => m.status === "uploading" || m.status === "paused").length;
   $("navActiveCount").textContent = String(activeCount);
 
   if (!items.length) {
+    const title = peer ? `开始向 ${esc(peer.device_name)} 发送` : "等待选择目标设备";
     box.innerHTML = `
       <div class="empty-state-card">
         <div style="margin-bottom:10px;color:var(--accent)">${ICONS.transfer(28)}</div>
-        <div style="font-weight:700;color:var(--text-primary);margin-bottom:5px;font-size:15px">开始向 ${peer.device_name} 发送</div>
+        <div style="font-weight:700;color:var(--text-primary);margin-bottom:5px;font-size:15px">${title}</div>
         <div style="font-size:12.5px;line-height:1.5">拖拽文件或输入文字即可加密直传，大文件自动开启 2 MB 分块断点续传。</div>
       </div>`;
     return;
   }
 
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+
   box.innerHTML = items.map(m => {
     const isMe = m.direction === "sent";
     const rowCls = isMe ? "me" : "peer";
+    const metaLabel = (!api.mockMode && m.peerName) ? `${esc(m.peerName)} · ${esc(m.time)}` : esc(m.time);
+
     if (m.type === "text") {
       return `
         <div class="msg-row ${rowCls}">
-          <div class="bubble">${m.text.replaceAll("<", "&lt;")}</div>
-          <div class="msg-meta">${m.time}</div>
+          <div class="bubble">${esc(m.text)}</div>
+          <div class="msg-meta">${metaLabel}</div>
         </div>
       `;
     }
     const pct = m.size ? Math.min(100, Math.round((m.receivedBytes / m.size) * 100)) : 100;
     const fillCls = m.status === "done" ? "done" : m.status === "paused" ? "paused" : m.status === "error" ? "error" : "";
     const statusLine = m.status === "done"
-      ? `${fmtSize(m.size)} · 已校验 SHA-256`
+      ? `${fmtSize(m.size)} · ${m.skipped ? "对方已有同名文件，已跳过" : "已校验 SHA-256"}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}`
       : m.status === "paused"
       ? `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)} · 已暂停（可从断点秒续）`
       : m.status === "error"
-      ? `传输失败：${m.error || "网络中断"}`
-      : `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)} · ${m.speedMbps} MB/s · 剩余 ${m.etaSec}s`;
+      ? `传输失败：${esc(m.error || "网络中断")}`
+      : `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}${m.etaSec ? ` · 剩余 ${m.etaSec}s` : ""}`;
 
     const actionBtns = m.status === "uploading"
-      ? `<button class="btn btn-secondary btn-sm" data-act="pause" data-id="${m.id}">暂停</button>
-         <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${m.id}">取消</button>`
+      ? `${!m.legacy ? `<button class="btn btn-secondary btn-sm" data-act="pause" data-id="${esc(m.id)}">暂停</button>` : ""}
+         <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${esc(m.id)}">取消</button>`
       : m.status === "paused"
-      ? `<button class="btn btn-primary btn-sm" data-act="resume" data-id="${m.id}">继续续传</button>
-         <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${m.id}">取消</button>`
+      ? `<button class="btn btn-primary btn-sm" data-act="resume" data-id="${esc(m.id)}">继续续传</button>
+         <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${esc(m.id)}">取消</button>`
       : m.status === "done"
-      ? `<button class="btn btn-ghost btn-sm" data-act="reveal" data-id="${m.id}">定位文件</button>`
-      : `<button class="btn btn-primary btn-sm" data-act="resume" data-id="${m.id}">断点重试</button>`;
+      ? (!isMe || api.mockMode ? `<button class="btn btn-ghost btn-sm" data-act="reveal" data-id="${esc(m.id)}">定位文件</button>` : "")
+      : `<button class="btn btn-primary btn-sm" data-act="resume" data-id="${esc(m.id)}">断点重试</button>
+         <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${esc(m.id)}">移除</button>`;
 
     return `
       <div class="msg-row ${rowCls}">
@@ -270,29 +338,64 @@ function renderTimeline() {
           <div class="file-card-top">
             <div class="file-icon">${ICONS.file(20)}</div>
             <div class="file-info">
-              <div class="file-name">${m.filename}</div>
+              <div class="file-name">${esc(m.filename)}</div>
               <div class="file-sub">${statusLine}</div>
             </div>
-            <span class="pill-badge ${m.status === "done" ? "pill-ok" : m.status === "paused" ? "pill-warn" : "pill-neutral"}">${pct}%</span>
+            <span class="pill-badge ${m.status === "done" ? "pill-ok" : m.status === "paused" ? "pill-warn" : m.status === "error" ? "pill-danger" : "pill-neutral"}">${pct}%</span>
           </div>
           <div class="progress-track">
             <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
           </div>
           <div class="file-card-actions">
-            <span>SHA-256: ${m.sha256 || "计算中"}</span>
+            <span>SHA-256: ${esc(m.sha256 || "计算中")}</span>
             <div style="display:flex;gap:6px">${actionBtns}</div>
           </div>
         </div>
-        <div class="msg-meta">${m.time}</div>
+        <div class="msg-meta">${metaLabel}</div>
       </div>
     `;
   }).join("");
 
   box.querySelectorAll("[data-act]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      const item = api.messages.find(x => x.id === btn.dataset.id);
-      if (!item) return;
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.id;
       const act = btn.dataset.act;
+
+      if (!api.mockMode) {
+        const live = api.activeTransfers.find(x => x.id === id);
+        const hist = api.messages.find(x => x.id === id);
+        if (act === "pause" && live) {
+          api.pauseTransfer(id);
+          toast("已暂停，稍后可从断点继续");
+          renderTimeline();
+        } else if (act === "resume" && live) {
+          const target = selectedPeer();
+          if (!target || target.device_id !== live.peer_id) {
+            return toast("请先选中原目标设备再续传");
+          }
+          toast("正在从断点继续传输（跳过已完成分块）…");
+          api.resumeTransfer(id, target, state.conflict, () => renderTimeline()).catch(err => {
+            toast(`续传失败：${err.message}`);
+            renderTimeline();
+          });
+        } else if (act === "cancel" && live) {
+          await api.cancelTransfer(id);
+          toast("已取消并清理远端临时文件");
+          renderTimeline();
+        } else if (act === "reveal" && hist) {
+          try {
+            await api.openFolder("downloads", hist.rel_path || hist.filename);
+            toast("已在系统文件管理器中定位该文件");
+          } catch (err) {
+            toast(err.message || "无法定位该文件");
+          }
+        }
+        return;
+      }
+
+      // Mock mode behavior
+      const item = api.messages.find(x => x.id === id);
+      if (!item) return;
       if (act === "pause") {
         item.status = "paused";
         api.addLog(`transfer: paused ${item.filename} at ${Math.round(item.receivedBytes / item.size * 100)}%`);
@@ -317,7 +420,7 @@ function renderTimeline() {
     });
   });
 
-  box.scrollTop = box.scrollHeight;
+  if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
 function detectGpuAccelerated() {
@@ -460,20 +563,65 @@ function kindLabel(item) {
 }
 
 function currentFinderItems() {
-  let rootTree = api.peerSharedTree;
-  if (state.finder.source === "local") {
-    const root = api.sharedRoots.find(r => r.id === state.finder.rootId) || api.sharedRoots[0];
-    rootTree = root ? root.tree : [];
-  }
-  let list = rootTree;
-  for (const seg of state.finder.path) {
-    const next = list.find(i => i.kind === "folder" && i.name === seg);
-    if (!next) break;
-    list = next.children || [];
+  let list = [];
+  if (!api.mockMode && state.finder.source === "local") {
+    list = state.finder.liveItems || [];
+  } else {
+    let rootTree = api.peerSharedTree;
+    if (state.finder.source === "local") {
+      const root = api.sharedRoots.find(r => r.id === state.finder.rootId) || api.sharedRoots[0];
+      rootTree = root ? (root.tree || []) : [];
+    }
+    list = rootTree;
+    for (const seg of state.finder.path) {
+      const next = list.find(i => i.kind === "folder" && i.name === seg);
+      if (!next) { list = []; break; }
+      list = next.children || [];
+    }
   }
   const q = state.finder.query.trim().toLowerCase();
   if (q) list = list.filter(i => i.name.toLowerCase().includes(q));
   return list;
+}
+
+async function refreshSharedData() {
+  if (api.mockMode) {
+    renderShared();
+    return;
+  }
+  state.finder.loading = true;
+  state.finder.error = "";
+  renderShared();
+
+  try {
+    if (state.finder.source === "local") {
+      if (!api.sharedRoots.length) await api.getSharedRoots();
+      if (!api.sharedRoots.some(r => r.id === state.finder.rootId)) {
+        state.finder.rootId = api.sharedRoots[0]?.id || "default";
+      }
+      const res = await api.getLocalSharedTree(state.finder.rootId, state.finder.path.join("/"));
+      state.finder.liveItems = res.items || [];
+      state.finder.liveRootPath = res.root_path || "";
+    } else {
+      const peer = selectedPeer();
+      if (!peer) {
+        api.peerSharedTree = [];
+        state.finder.error = "请先在左侧选择一台在线设备";
+      } else if (!peer.trusted) {
+        api.peerSharedTree = [];
+        state.finder.error = `请先核对并信任「${peer.device_name}」的设备指纹后再浏览对方共享箱`;
+      } else {
+        await api.getPeerShared(peer);
+      }
+    }
+  } catch (err) {
+    state.finder.error = err?.message || "读取共享箱失败";
+    if (state.finder.source === "local") state.finder.liveItems = [];
+    else api.peerSharedTree = [];
+  } finally {
+    state.finder.loading = false;
+    renderShared();
+  }
 }
 
 function renderShared() {
@@ -490,35 +638,49 @@ function renderShared() {
   // Left Finder sidebar
   const rootsBox = $("finderRootsList");
   if (isLocal) {
-    rootsBox.innerHTML = api.sharedRoots.map(r => `
-      <div style="display:flex;align-items:center;gap:2px">
-        <button class="finder-root-item ${r.id === state.finder.rootId ? "active" : ""}" data-root-id="${r.id}">
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center;gap:6px">${ICONS.shared(14)} ${r.name}</span>
-        </button>
-        ${r.removable ? `<button class="icon-btn" data-del-root="${r.id}" title="移除该共享路径" style="width:24px;height:24px;font-size:11px">✕</button>` : ""}
-      </div>
-    `).join("");
+    const roots = api.sharedRoots;
+    if (roots.length && !roots.some(r => r.id === state.finder.rootId)) {
+      state.finder.rootId = roots[0].id;
+    }
+    rootsBox.innerHTML = roots.length
+      ? roots.map(r => `
+        <div style="display:flex;align-items:center;gap:2px">
+          <button class="finder-root-item ${r.id === state.finder.rootId ? "active" : ""}" data-root-id="${esc(r.id)}">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center;gap:6px">${ICONS.shared(14)} ${esc(r.name)}</span>
+          </button>
+          ${r.removable ? `<button class="icon-btn" data-del-root="${esc(r.id)}" title="移除该共享路径" style="width:24px;height:24px;font-size:11px">✕</button>` : ""}
+        </div>
+      `).join("")
+      : `<div style="padding:8px 6px;font-size:11.5px;color:var(--text-tertiary)">暂无共享目录</div>`;
+
     rootsBox.querySelectorAll("[data-root-id]").forEach(btn => {
       btn.addEventListener("click", () => {
         state.finder.rootId = btn.dataset.rootId;
         state.finder.path = [];
-        renderShared();
+        refreshSharedData();
       });
     });
     rootsBox.querySelectorAll("[data-del-root]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        api.sharedRoots = api.sharedRoots.filter(r => r.id !== btn.dataset.delRoot);
-        if (state.finder.rootId === btn.dataset.delRoot) state.finder.rootId = api.sharedRoots[0].id;
-        state.finder.path = [];
-        saveCustomSharedRoots();
-        renderShared();
-        toast("已移除自定义共享目录");
+      btn.addEventListener("click", async () => {
+        const delId = btn.dataset.delRoot;
+        try {
+          await api.removeSharedRoot(delId);
+          if (state.finder.rootId === delId) {
+            state.finder.rootId = api.sharedRoots[0]?.id || "default";
+          }
+          state.finder.path = [];
+          saveCustomSharedRoots();
+          await refreshSharedData();
+          toast("已移除自定义共享目录");
+        } catch (err) {
+          toast(`移除失败：${err.message}`);
+        }
       });
     });
   } else {
     rootsBox.innerHTML = `
       <button class="finder-root-item active">
-        <span style="display:inline-flex;align-items:center;gap:6px">${osIcon(peer?.os)} ${peer?.device_name || "对方设备"}</span>
+        <span style="display:inline-flex;align-items:center;gap:6px">${osIcon(peer?.os)} ${esc(peer?.device_name || "对方设备")}</span>
       </button>
       <div style="padding:8px 6px;font-size:11.5px;color:var(--text-tertiary);line-height:1.45">
         正在以只读访达模式浏览对方共享箱，点击文件可加密拉取到本地。
@@ -528,29 +690,42 @@ function renderShared() {
 
   // Breadcrumbs
   const activeRoot = api.sharedRoots.find(r => r.id === state.finder.rootId) || api.sharedRoots[0];
-  const rootLabel = isLocal ? activeRoot.name : `${peer?.device_name || "对方"} 共享箱`;
-  const crumbs = [`<button class="crumb-btn ${state.finder.path.length === 0 ? "current" : ""}" data-crumb="-1">${rootLabel}</button>`];
+  const rootLabel = isLocal ? (activeRoot?.name || "本机共享箱") : `${peer?.device_name || "对方"} 共享箱`;
+  const crumbs = [`<button class="crumb-btn ${state.finder.path.length === 0 ? "current" : ""}" data-crumb="-1">${esc(rootLabel)}</button>`];
   state.finder.path.forEach((seg, idx) => {
     const isLast = idx === state.finder.path.length - 1;
     crumbs.push(`<span style="color:var(--text-tertiary)">›</span>`);
-    crumbs.push(`<button class="crumb-btn ${isLast ? "current" : ""}" data-crumb="${idx}">${seg}</button>`);
+    crumbs.push(`<button class="crumb-btn ${isLast ? "current" : ""}" data-crumb="${idx}">${esc(seg)}</button>`);
   });
   $("finderBreadcrumbs").innerHTML = crumbs.join("");
   $("finderBreadcrumbs").querySelectorAll("[data-crumb]").forEach(btn => {
     btn.addEventListener("click", () => {
       const idx = Number(btn.dataset.crumb);
       state.finder.path = idx < 0 ? [] : state.finder.path.slice(0, idx + 1);
-      renderShared();
+      if (isLocal && !api.mockMode) refreshSharedData();
+      else renderShared();
     });
   });
 
+  const basePath = isLocal ? (state.finder.liveRootPath || activeRoot?.path || api.me.shared_dir || "") : "";
   $("finderCurrentRealPath").textContent = isLocal
-    ? `${activeRoot.path}${state.finder.path.length ? "/" + state.finder.path.join("/") : ""}`
+    ? `${basePath}${state.finder.path.length ? "/" + state.finder.path.join("/") : ""}`
     : `tls://${peer?.ip || ""}/shared${state.finder.path.length ? "/" + state.finder.path.join("/") : ""}`;
 
   // Content area (Grid or List)
-  const items = currentFinderItems();
   const content = $("finderContent");
+  if (state.finder.loading) {
+    $("finderStatusLeft").textContent = "加载中…";
+    content.innerHTML = `<div style="padding:48px 12px;text-align:center;color:var(--text-tertiary)">正在读取共享目录…</div>`;
+    return;
+  }
+  if (state.finder.error) {
+    $("finderStatusLeft").textContent = "0 个项目";
+    content.innerHTML = `<div style="padding:48px 12px;text-align:center;color:var(--text-tertiary)">${esc(state.finder.error)}</div>`;
+    return;
+  }
+
+  const items = currentFinderItems();
   $("finderStatusLeft").textContent = `${items.length} 个项目`;
 
   if (!items.length) {
@@ -562,8 +737,8 @@ function renderShared() {
     content.innerHTML = `<div class="finder-grid">${items.map((item, idx) => `
       <button class="finder-tile" data-fidx="${idx}">
         <div class="finder-tile-icon">${itemIcon(item)}</div>
-        <div class="finder-tile-name">${item.name}</div>
-        <div class="finder-tile-meta">${item.kind === "folder" ? `${(item.children || []).length} 项` : fmtSize(item.size)}</div>
+        <div class="finder-tile-name">${esc(item.name)}</div>
+        <div class="finder-tile-meta">${item.kind === "folder" ? (Array.isArray(item.children) ? `${item.children.length} 项` : "文件夹") : fmtSize(item.size)}</div>
       </button>
     `).join("")}</div>`;
   } else {
@@ -575,10 +750,10 @@ function renderShared() {
         <tbody>
           ${items.map((item, idx) => `
             <tr data-fidx="${idx}" style="cursor:pointer">
-              <td><span style="margin-right:8px;vertical-align:middle">${itemIcon(item, 16)}</span><strong>${item.name}</strong></td>
+              <td><span style="margin-right:8px;vertical-align:middle">${itemIcon(item, 16)}</span><strong>${esc(item.name)}</strong></td>
               <td>${item.kind === "folder" ? "--" : fmtSize(item.size)}</td>
               <td>${kindLabel(item)}</td>
-              <td>${item.modified || "--"}</td>
+              <td>${esc(item.modified || "--")}</td>
               <td>${item.kind === "folder" ? `<span style="color:var(--accent)">打开 ›</span>` : `<span style="color:var(--accent)">${isLocal ? "定位" : "拉取"}</span>`}</td>
             </tr>
           `).join("")}
@@ -589,47 +764,113 @@ function renderShared() {
 
   content.querySelectorAll("[data-fidx]").forEach(el => {
     const item = items[Number(el.dataset.fidx)];
-    el.addEventListener("click", () => {
+    el.addEventListener("click", async () => {
       if (item.kind === "folder") {
         state.finder.path.push(item.name);
-        renderShared();
+        if (isLocal && !api.mockMode) refreshSharedData();
+        else renderShared();
       } else if (isLocal) {
-        toast(`已在访达中定位：${item.name}`);
+        if (api.mockMode) {
+          toast(`已在访达中定位：${item.name}`);
+        } else {
+          try {
+            const rel = item.rel_path || [...state.finder.path, item.name].join("/");
+            await api.openFolder("shared", rel, state.finder.rootId);
+            toast(`已在系统文件管理器中定位：${item.name}`);
+          } catch (err) {
+            toast(err.message || "无法定位该文件");
+          }
+        }
       } else {
-        toast(`开始加密拉取：${item.name}（自动校验 SHA-256）`);
+        if (api.mockMode) {
+          toast(`开始加密拉取：${item.name}（自动校验 SHA-256）`);
+        } else if (peer) {
+          const rel = item.rel_path || [...state.finder.path, item.name].join("/");
+          toast(`正在加密拉取：${item.name}…`);
+          try {
+            await api.pullPeerShared(peer, rel);
+            toast(`已拉取并校验 SHA-256：${item.name}`);
+            renderTimeline();
+          } catch (err) {
+            toast(`拉取失败：${err.message}`);
+          }
+        }
       }
     });
   });
 }
 
-function renderSettings() {
-  $("ownFingerprint").textContent = api.me.fingerprint;
-  $("setDeviceName").value = api.me.device_name;
-  $("setDownloadDir").value = api.me.download_dir;
-  $("selfName").textContent = api.me.device_name;
-  $("selfIp").textContent = `${api.me.ip} · TLS 1.3`;
+function renderWan() {
+  const w = api.wanStatus || {};
+  if ($("wanMyCode")) $("wanMyCode").textContent = w.code || "未生成";
+  if ($("wanRelayUrl") && document.activeElement !== $("wanRelayUrl")) {
+    $("wanRelayUrl").value = w.relay_url || "";
+  }
+  const badge = $("wanNodeStatus");
+  if (badge) {
+    if (w.relay_ok === false) {
+      badge.className = "pill-badge pill-danger";
+      badge.textContent = "中继节点不可达";
+    } else {
+      badge.className = "pill-badge pill-ok";
+      badge.textContent = `节点已就绪${w.latency_ms ? ` · ${w.latency_ms}ms` : ""}`;
+    }
+  }
+}
 
-  const trusted = api.peers.filter(p => p.trusted);
+async function refreshWan() {
+  if (!api.mockMode) {
+    await api.getWanStatus();
+    if (!api.wanStatus?.code) {
+      await api.refreshWanCode().catch(() => {});
+    }
+  }
+  renderWan();
+}
+
+function renderSettings() {
+  $("ownFingerprint").textContent = api.me.fingerprint || "—";
+  if (document.activeElement !== $("setDeviceName")) {
+    $("setDeviceName").value = api.me.device_name || "";
+  }
+  if (document.activeElement !== $("setDownloadDir")) {
+    $("setDownloadDir").value = api.me.download_dir || "";
+  }
+  $("selfName").textContent = api.me.device_name || "本机设备";
+  $("selfIp").textContent = `${api.me.ip || "127.0.0.1"} · TLS 1.3`;
+
+  const trusted = api.trusted.length
+    ? api.trusted
+    : api.peers.filter(p => p.trusted);
+
   $("trustedList").innerHTML = trusted.length
-    ? trusted.map(p => `
-        <div class="self-card" style="padding:10px 12px">
-          <div>
-            <div class="device-name">${osIcon(p.os)} ${p.device_name}</div>
-            <div class="self-ip">${p.fingerprint.slice(0, 29)}…</div>
+    ? trusted.map(p => {
+        const peerMatch = api.peers.find(x => x.device_id === p.device_id);
+        const os = p.os || peerMatch?.os || "Darwin";
+        const fpDisplay = formatFingerprint(p.fingerprint || p.formatted_fp || "");
+        return `
+          <div class="self-card" style="padding:10px 12px">
+            <div>
+              <div class="device-name">${osIcon(os)} ${esc(p.device_name || p.device_id)}</div>
+              <div class="self-ip">${esc(fpDisplay.slice(0, 29))}…</div>
+            </div>
+            <button class="btn btn-danger btn-sm" data-revoke="${esc(p.device_id)}">撤销信任</button>
           </div>
-          <button class="btn btn-danger btn-sm" data-revoke="${p.device_id}">撤销信任</button>
-        </div>
-      `).join("")
+        `;
+      }).join("")
     : `<div class="diag-detail">暂无已信任设备</div>`;
 
   $("trustedList").querySelectorAll("[data-revoke]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      const peer = api.peers.find(p => p.device_id === btn.dataset.revoke);
-      if (peer) peer.trusted = false;
-      toast("已撤销该设备信任");
-      renderPeers();
-      renderHeader();
-      renderSettings();
+    btn.addEventListener("click", async () => {
+      try {
+        await api.revokePeer(btn.dataset.revoke);
+        toast("已撤销该设备信任");
+        renderPeers();
+        renderHeader();
+        renderSettings();
+      } catch (err) {
+        toast(`撤销失败：${err.message}`);
+      }
     });
   });
 }
@@ -649,12 +890,110 @@ async function refreshDiagnostics() {
   });
 }
 
-function openPairModal() {
+async function openPairModal(selfOnly = false) {
   const peer = selectedPeer();
-  if (!peer) return;
-  $("modalRemoteFp").textContent = peer.fingerprint;
-  $("modalOwnFp").textContent = api.me.fingerprint;
+  $("modalOwnFp").textContent = api.me.fingerprint || "—";
+  const confirmBtn = $("btnConfirmTrust");
+  const desc = $("pairDesc");
+  state.pairingSession = null;
+
+  if (selfOnly || !peer) {
+    $("modalRemoteFp").textContent = peer ? (peer.fingerprint || "点击「立即配对」获取对方实时证书") : "尚未选择对方设备";
+    desc.textContent = "请在对方设备上核对本机公钥指纹，确认一致后即可免密加密互通。";
+    confirmBtn.style.display = "none";
+    $("pairModal").classList.add("show");
+    return;
+  }
+
+  confirmBtn.style.display = "";
+  if (api.mockMode) {
+    $("modalRemoteFp").textContent = peer.fingerprint;
+    desc.textContent = "请确认两端显示的指纹完全一致，确认后该设备将长期免密加密互通。";
+    confirmBtn.disabled = false;
+    state.pairingSession = { peer, fingerprint: peer.fingerprint };
+    $("pairModal").classList.add("show");
+    return;
+  }
+
+  // Real backend: inspect live TLS certificate of peer
+  $("modalRemoteFp").textContent = "正在读取对方 TLS 1.3 证书…";
+  desc.textContent = `正在与 ${peer.device_name} 建立 TLS 握手并校验身份指纹…`;
+  confirmBtn.disabled = true;
   $("pairModal").classList.add("show");
+
+  try {
+    const info = await api.inspectPeer(peer);
+    const formatted = formatFingerprint(info.fingerprint);
+    $("modalRemoteFp").textContent = formatted;
+    if (info.changed) {
+      desc.textContent = "警告：对方公钥指纹已发生变化！请确认设备是否重置密钥，如需重新信任请先在设置中撤销原信任。";
+      confirmBtn.disabled = true;
+    } else if (info.trusted) {
+      desc.textContent = "对方指纹与本机保存记录一致（已信任）。请确保对方也已信任本机。";
+      confirmBtn.disabled = true;
+    } else {
+      desc.textContent = "请当面或通过可信渠道逐组比对上方指纹，确认完全一致后点击信任。";
+      state.pairingSession = { peer, fingerprint: info.fingerprint };
+      confirmBtn.disabled = false;
+    }
+  } catch (err) {
+    $("modalRemoteFp").textContent = "无法读取对方指纹";
+    desc.textContent = `核对失败：${err.message}`;
+    confirmBtn.disabled = true;
+  }
+}
+
+async function handleFilesUpload(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const peer = selectedPeer();
+  if (!peer) return toast("请先选择要发送的目标设备");
+
+  if (api.mockMode) {
+    if (api.scenario === "backend_offline") {
+      return toast("后端服务未连接，请先点击顶部「一键诊断」");
+    }
+    for (const f of files) {
+      api.messages.push({
+        id: "f" + Math.random().toString(36).slice(2),
+        peer_id: peer.device_id,
+        direction: "sent",
+        type: "file",
+        filename: f.name,
+        size: f.size || 2048,
+        receivedBytes: Math.round((f.size || 2048) * 0.35),
+        status: api.scenario === "disk_full" ? "error" : "uploading",
+        error: api.scenario === "disk_full" ? "接收端磁盘空间不足 (HTTP 507)" : "",
+        speedMbps: 48.2,
+        etaSec: 4,
+        sha256: "e3b0c44298fc1c14",
+        time: new Date().toTimeString().slice(0, 5),
+      });
+    }
+    renderTimeline();
+    return;
+  }
+
+  if (api.backendOffline) {
+    return toast("后端服务未连接，请先点击顶部「重试连接」或「一键诊断」");
+  }
+  if (!peer.trusted) {
+    toast("请先核对并信任对方设备指纹");
+    openPairModal(false);
+    return;
+  }
+
+  for (const f of files) {
+    const relPath = f.webkitRelativePath || f.name;
+    try {
+      await api.uploadFile(peer, f, relPath, state.conflict, () => {
+        if (state.view === "transfer") renderTimeline();
+      });
+    } catch (err) {
+      toast(`${f.name} 发送失败：${err.message}`);
+    }
+  }
+  renderTimeline();
 }
 
 function bindEvents() {
@@ -664,12 +1003,25 @@ function bindEvents() {
   $("btnHealthChip").addEventListener("click", () => switchView("diagnostics"));
   $("btnBannerDiag").addEventListener("click", () => switchView("diagnostics"));
   $("btnBannerRetry").addEventListener("click", async () => {
-    if (api.scenario === "backend_offline") {
-      $("demoScenario").value = "normal";
-      api.setScenario("normal");
+    if (api.mockMode) {
+      if (api.scenario === "backend_offline") {
+        $("demoScenario").value = "normal";
+        api.setScenario("normal");
+      }
+      await refreshDiagnostics();
+      toast("已重新连接后端服务");
+      return;
     }
+    toast("正在尝试重新连接本地后端…");
+    const res = await api.init();
+    applyModeChrome();
+    renderPeers();
+    renderHeader();
+    renderTimeline();
+    renderSettings();
+    renderWan();
     await refreshDiagnostics();
-    toast("已重新连接后端服务");
+    toast(res.online ? "已重新连接后端服务" : "后端仍未响应，请查看诊断中心");
   });
 
   $("btnThemeToggle").addEventListener("click", () => {
@@ -717,25 +1069,30 @@ function bindEvents() {
     toast(`同名文件策略：${e.target.options[e.target.selectedIndex].text}`);
   });
 
-  const sendText = () => {
+  const sendText = async () => {
     const ta = $("msgInput");
     const text = ta.value.trim();
     if (!text) return;
-    if (api.scenario === "backend_offline") {
-      toast("后端服务未连接，请先点击顶部「一键诊断」");
-      return;
+    if (api.mockMode && api.scenario === "backend_offline") {
+      return toast("后端服务未连接，请先点击顶部「一键诊断」");
+    }
+    if (!api.mockMode && api.backendOffline) {
+      return toast("后端服务未连接，请先点击顶部「重试连接」");
     }
     const peer = selectedPeer();
-    api.messages.push({
-      id: "m" + Date.now(),
-      peer_id: peer.device_id,
-      direction: "sent",
-      type: "text",
-      text,
-      time: new Date().toTimeString().slice(0, 5),
-    });
-    ta.value = "";
-    renderTimeline();
+    if (!peer) return toast("请先选择目标设备");
+    if (!api.mockMode && !peer.trusted) {
+      toast("请先核对并信任对方设备指纹");
+      openPairModal(false);
+      return;
+    }
+    try {
+      await api.sendClipboard(peer, text);
+      ta.value = "";
+      renderTimeline();
+    } catch (err) {
+      toast(`发送失败：${err.message}`);
+    }
   };
 
   $("btnSendMsg").addEventListener("click", sendText);
@@ -748,26 +1105,19 @@ function bindEvents() {
 
   $("btnPickFile").addEventListener("click", () => $("fileInput").click());
   $("fileInput").addEventListener("change", (e) => {
-    const peer = selectedPeer();
-    for (const f of e.target.files || []) {
-      api.messages.push({
-        id: "f" + Math.random().toString(36).slice(2),
-        peer_id: peer.device_id,
-        direction: "sent",
-        type: "file",
-        filename: f.name,
-        size: f.size || 2048,
-        receivedBytes: Math.round((f.size || 2048) * 0.35),
-        status: api.scenario === "disk_full" ? "error" : "uploading",
-        error: api.scenario === "disk_full" ? "接收端磁盘空间不足 (HTTP 507)" : "",
-        speedMbps: 48.2,
-        etaSec: 4,
-        sha256: "e3b0c44298fc1c14",
-        time: new Date().toTimeString().slice(0, 5),
-      });
-    }
+    handleFilesUpload(e.target.files);
     e.target.value = "";
-    renderTimeline();
+  });
+
+  // Dynamic folder picker (without modifying index.html)
+  $("btnPickFolder").addEventListener("click", () => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.webkitdirectory = true;
+    input.setAttribute("directory", "");
+    input.onchange = () => handleFilesUpload(input.files);
+    input.click();
   });
 
   const dz = $("dropZone");
@@ -776,68 +1126,123 @@ function bindEvents() {
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("dragover");
-    const peer = selectedPeer();
-    for (const f of e.dataTransfer?.files || []) {
-      api.messages.push({
-        id: "f" + Math.random().toString(36).slice(2),
-        peer_id: peer.device_id,
-        direction: "sent",
-        type: "file",
-        filename: f.name,
-        size: f.size || 4096,
-        receivedBytes: 0,
-        status: "uploading",
-        speedMbps: 52.0,
-        etaSec: 6,
-        sha256: "计算中",
-        time: new Date().toTimeString().slice(0, 5),
-      });
-    }
-    renderTimeline();
+    handleFilesUpload(e.dataTransfer?.files);
   });
 
-  $("btnVerifyPeer").addEventListener("click", openPairModal);
-  $("btnOpenPairSelf").addEventListener("click", openPairModal);
+  $("btnVerifyPeer").addEventListener("click", () => openPairModal(false));
+  $("btnOpenPairSelf").addEventListener("click", () => openPairModal(true));
   $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("show"));
   $("btnCancelPair").addEventListener("click", () => $("pairModal").classList.remove("show"));
-  $("btnConfirmTrust").addEventListener("click", () => {
-    const peer = selectedPeer();
-    if (peer) peer.trusted = true;
-    $("pairModal").classList.remove("show");
-    renderPeers();
-    renderHeader();
-    renderSettings();
-    toast("已保存设备公钥指纹，后续自动加密互通");
+  $("btnConfirmTrust").addEventListener("click", async () => {
+    const session = state.pairingSession;
+    const peer = session?.peer || selectedPeer();
+    if (!peer) return;
+    try {
+      await api.trustPeer(peer, session?.fingerprint || peer.fingerprint);
+      $("pairModal").classList.remove("show");
+      renderPeers();
+      renderHeader();
+      renderSettings();
+      toast("已保存设备公钥指纹，后续自动加密互通");
+    } catch (err) {
+      toast(`信任失败：${err.message}`);
+    }
   });
 
-  $("btnRefreshPeers").addEventListener("click", () => toast("已重新扫描局域网与热点网关"));
-  $("btnOpenDownloads").addEventListener("click", () => toast("已打开接收目录"));
-  $("btnCopyWanCode").addEventListener("click", () => toast("已复制本机跨网连接码"));
-  $("btnConnectWan").addEventListener("click", () => {
+  $("btnRefreshPeers").addEventListener("click", async () => {
+    try {
+      await api.discover();
+      renderPeers();
+      renderHeader();
+      toast("已重新扫描局域网与热点网关");
+    } catch (err) {
+      toast(`扫描失败：${err.message}`);
+    }
+  });
+
+  $("btnOpenDownloads").addEventListener("click", async () => {
+    try {
+      await api.openFolder("downloads");
+      toast("已打开接收目录");
+    } catch (err) {
+      toast(err.message || "无法打开接收目录");
+    }
+  });
+
+  $("btnCopyWanCode").addEventListener("click", async () => {
+    const code = ($("wanMyCode").textContent || "").trim();
+    try {
+      if (code && navigator.clipboard) await navigator.clipboard.writeText(code);
+      toast("已复制本机跨网连接码");
+    } catch {
+      toast("请手动复制连接码");
+    }
+  });
+
+  $("wanMyCode").addEventListener("dblclick", async () => {
+    try {
+      await api.refreshWanCode();
+      renderWan();
+      toast("已刷新一次性跨网连接码");
+    } catch (err) {
+      toast(`刷新连接码失败：${err.message}`);
+    }
+  });
+
+  $("btnConnectWan").addEventListener("click", async () => {
     const code = $("wanTargetCode").value.trim();
     if (!code) return toast("请输入对方的跨网连接码");
     toast(`正在通过 P2P 打洞连接 ${code}…`);
+    try {
+      await api.connectWan(code);
+      $("wanTargetCode").value = "";
+      renderPeers();
+      renderHeader();
+      renderWan();
+      toast(`已建立跨公网加密会话：${code}`);
+    } catch (err) {
+      toast(`跨网连接失败：${err.message}`);
+    }
   });
-  $("btnTestRelay").addEventListener("click", () => toast("中继节点连通正常（延迟 38ms）"));
-  $("btnSaveSettings").addEventListener("click", () => {
-    const v = $("setDeviceName").value.trim();
-    if (v) api.me.device_name = v;
-    renderSettings();
-    toast("设置已保存");
+
+  $("btnTestRelay").addEventListener("click", async () => {
+    const url = $("wanRelayUrl").value.trim();
+    try {
+      const res = await api.saveWanRelay(url);
+      renderWan();
+      toast(res.relay_ok === false
+        ? "中继节点连接失败，请检查地址"
+        : `中继节点连通正常${res.latency_ms ? `（延迟 ${res.latency_ms}ms）` : ""}`);
+    } catch (err) {
+      toast(`测速失败：${err.message}`);
+    }
+  });
+
+  $("btnSaveSettings").addEventListener("click", async () => {
+    const device_name = $("setDeviceName").value.trim();
+    const download_dir = $("setDownloadDir").value.trim();
+    try {
+      await api.saveSettings({ device_name, download_dir });
+      renderSettings();
+      toast("设置已保存");
+    } catch (err) {
+      toast(`保存失败：${err.message}`);
+    }
   });
 
   // Finder Shared Box events
   $("btnFinderBack").addEventListener("click", () => {
     if (state.finder.path.length > 0) {
       state.finder.path.pop();
-      renderShared();
+      if (state.finder.source === "local" && !api.mockMode) refreshSharedData();
+      else renderShared();
     }
   });
   document.querySelectorAll("#finderSourceSeg button").forEach(btn => {
     btn.addEventListener("click", () => {
       state.finder.source = btn.dataset.source;
       state.finder.path = [];
-      renderShared();
+      refreshSharedData();
     });
   });
   document.querySelectorAll("#finderViewSeg button").forEach(btn => {
@@ -858,27 +1263,22 @@ function bindEvents() {
   });
   $("btnCloseSharedPath").addEventListener("click", () => $("sharedPathModal").classList.remove("show"));
   $("btnCancelSharedPath").addEventListener("click", () => $("sharedPathModal").classList.remove("show"));
-  $("btnConfirmSharedPath").addEventListener("click", () => {
+  $("btnConfirmSharedPath").addEventListener("click", async () => {
     const alias = $("inputSharedAlias").value.trim();
     const rawPath = $("inputSharedPath").value.trim();
     if (!rawPath) return toast("请输入要共享的目录路径");
-    const newRoot = {
-      id: "custom-" + Date.now(),
-      name: alias || rawPath.split(/[\\/]/).filter(Boolean).pop() || "自定义目录",
-      path: rawPath,
-      removable: true,
-      tree: [
-        { name: "示例文件.txt", kind: "doc", size: 4096, modified: "刚刚" },
-      ],
-    };
-    api.sharedRoots.push(newRoot);
-    saveCustomSharedRoots();
-    state.finder.source = "local";
-    state.finder.rootId = newRoot.id;
-    state.finder.path = [];
-    $("sharedPathModal").classList.remove("show");
-    renderShared();
-    toast(`已添加共享路径：${newRoot.name}`);
+    try {
+      const newRoot = await api.addSharedRoot(alias, rawPath);
+      saveCustomSharedRoots();
+      state.finder.source = "local";
+      if (newRoot?.id) state.finder.rootId = newRoot.id;
+      state.finder.path = [];
+      $("sharedPathModal").classList.remove("show");
+      await refreshSharedData();
+      toast(`已添加共享路径：${newRoot?.name || alias || rawPath}`);
+    } catch (err) {
+      toast(`添加失败：${err.message}`);
+    }
   });
 
   // Wallpaper & Glass controls
@@ -933,8 +1333,9 @@ function bindEvents() {
   });
 }
 
-// Smooth mock progress ticker so the prototype feels alive
+// Smooth mock progress ticker (Mock mode only)
 setInterval(() => {
+  if (!api.mockMode) return;
   let changed = false;
   for (const m of api.messages) {
     if (m.type === "file" && m.status === "uploading" && api.scenario !== "backend_offline") {
@@ -951,15 +1352,63 @@ setInterval(() => {
   if (changed && state.view === "transfer") renderTimeline();
 }, 1400);
 
-loadSavedSharedRoots();
-hydrateStaticIcons();
-applyTheme(state.themeMode);
-applyRenderMode(state.renderMode);
-bindEvents();
-renderPeers();
-renderHeader();
-renderTimeline();
-renderShared();
-renderSettings();
-refreshDiagnostics();
-window.__landropReady = true;
+// Real backend polling (every 3s): peers, history, health — keeps existing peers on failure
+let pollBusy = false;
+async function pollBackend() {
+  if (api.mockMode || pollBusy) return;
+  pollBusy = true;
+  const wasOffline = api.backendOffline;
+  try {
+    await api.getHealth();
+    await Promise.all([api.getPeers(), api.getHistory()]);
+    if (wasOffline) {
+      await Promise.allSettled([api.getLocalConfig(), api.getSharedRoots(), api.getWanStatus()]);
+      applyModeChrome();
+      renderSettings();
+      renderWan();
+      await refreshDiagnostics();
+    }
+    renderPeers();
+    renderHeader();
+    if (state.view === "transfer") renderTimeline();
+  } catch (err) {
+    api.backendOffline = true;
+    api.lastError = err?.message || "后端心跳超时";
+    // Smoothly show offline banner without clearing api.peers
+    await refreshDiagnostics();
+    renderHeader();
+  } finally {
+    pollBusy = false;
+  }
+}
+
+async function bootstrap() {
+  hydrateStaticIcons();
+  applyTheme(state.themeMode);
+  applyRenderMode(state.renderMode);
+  bindEvents();
+
+  await api.init();
+  if (api.mockMode) {
+    loadSavedSharedRoots();
+    if (!state.selectedPeerId && api.peers.length) {
+      state.selectedPeerId = api.peers[0].device_id;
+    }
+  }
+
+  applyModeChrome();
+  renderPeers();
+  renderHeader();
+  renderTimeline();
+  renderShared();
+  renderWan();
+  renderSettings();
+  await refreshDiagnostics();
+
+  if (!api.mockMode) {
+    setInterval(pollBackend, 3000);
+  }
+  window.__landropReady = true;
+}
+
+bootstrap();

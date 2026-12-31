@@ -222,6 +222,8 @@ class AppConfig:
     discovery_port: int = DEFAULT_DISCOVERY_PORT
     download_dir: str = field(default_factory=lambda: str(default_download_dir()))
     shared_dir: str = field(default_factory=lambda: str(default_shared_dir()))
+    shared_roots: List[Dict[str, str]] = field(default_factory=list)
+    wan_relay_url: str = ""
     pin: str = field(default="", repr=False)  # Legacy constructor compatibility only.
     manual_peers: List[str] = field(default_factory=list)  # List of "host:port"
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
@@ -232,6 +234,23 @@ class AppConfig:
         Path(self.download_dir).mkdir(parents=True, exist_ok=True)
         Path(self.shared_dir).mkdir(parents=True, exist_ok=True)
 
+    def all_shared_roots(self) -> List[Dict[str, Any]]:
+        roots: List[Dict[str, Any]] = [{
+            "id": "default",
+            "name": "默认共享箱",
+            "path": self.shared_dir,
+            "removable": False,
+        }]
+        for item in self.shared_roots:
+            if isinstance(item, dict) and item.get("id") and item.get("path"):
+                roots.append({
+                    "id": str(item["id"]),
+                    "name": str(item.get("name") or Path(item["path"]).name or "自定义目录"),
+                    "path": str(item["path"]),
+                    "removable": True,
+                })
+        return roots
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "device_id": self.device_id,
@@ -240,6 +259,8 @@ class AppConfig:
             "discovery_port": self.discovery_port,
             "download_dir": self.download_dir,
             "shared_dir": self.shared_dir,
+            "shared_roots": list(self.shared_roots),
+            "wan_relay_url": self.wan_relay_url,
             "manual_peers": list(self.manual_peers),
         }
 
@@ -251,6 +272,8 @@ class AppConfig:
             "discovery_port": self.discovery_port,
             "download_dir": self.download_dir,
             "shared_dir": self.shared_dir,
+            "shared_roots": self.all_shared_roots(),
+            "wan_relay_url": self.wan_relay_url,
             "secure": True,
             "os": platform.system(),
             "local_ips": get_local_ips(),
@@ -283,11 +306,30 @@ class AppConfig:
         if (not isinstance(peers, list) or len(peers) > MAX_MANUAL_PEERS
                 or not all(valid_text(p, MAX_PEER_ADDRESS) for p in peers)):
             raise ValueError("无效的手动设备列表")
+        roots = raw.get("shared_roots", [])
+        if not isinstance(roots, list) or len(roots) > 32:
+            raise ValueError("无效的自定义共享目录列表")
+        cleaned_roots: List[Dict[str, str]] = []
+        for item in roots:
+            if (not isinstance(item, dict) or not valid_text(item.get("id"), 64)
+                    or not valid_text(item.get("name"), 128) or not valid_text(item.get("path"), 32767)):
+                raise ValueError("无效的共享目录项")
+            cleaned_roots.append({
+                "id": item["id"].strip(),
+                "name": item["name"].strip(),
+                "path": item["path"].strip(),
+            })
+        relay_url = raw.get("wan_relay_url", "")
+        if relay_url and not valid_text(relay_url, 512):
+            raise ValueError("无效的中继节点地址")
         for key in ("http_port", "discovery_port"):
             if key in raw and (type(raw[key]) is not int or not 1 <= raw[key] <= 65535):
                 raise ValueError(f"无效端口: {key}")
-        return cls(**{key: raw[key] for key in ("device_id", "device_name", "http_port",
-                     "discovery_port", "download_dir", "shared_dir", "manual_peers") if key in raw})
+        kwargs = {key: raw[key] for key in ("device_id", "device_name", "http_port",
+                 "discovery_port", "download_dir", "shared_dir", "manual_peers") if key in raw}
+        kwargs["shared_roots"] = cleaned_roots
+        kwargs["wan_relay_url"] = str(relay_url or "").strip()
+        return cls(**kwargs)
 
     @classmethod
     def load(cls) -> "AppConfig":

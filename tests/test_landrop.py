@@ -650,5 +650,89 @@ class TestLanDropEndToEnd(unittest.TestCase):
         finally:
             config_module.set_config_dir(old_dir)
 
+    def test_17_diagnostics_and_v3_frontend_hosting(self):
+        status, diag = http_json(f"{self.win_url}/api/diagnostics")
+        self.assertEqual(status, 200)
+        self.assertTrue(diag["ok"])
+        self.assertIn(diag["overall"], ("ok", "warn", "error"))
+        ids = {c["id"] for c in diag["checks"]}
+        self.assertTrue({"backend", "config_dir", "storage", "tls", "lan", "wan"}.issubset(ids))
+        self.assertTrue(isinstance(diag["logs"], list))
+
+        with urllib.request.urlopen(f"{self.win_url}/v3/", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn(b"LanDrop", resp.read())
+        with urllib.request.urlopen(f"{self.win_url}/v3/mobile.html", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"{self.win_url}/v3/../../landrop.py", timeout=5)
+        self.assertIn(ctx.exception.code, (400, 404))
+        ctx.exception.close()
+
+    def test_18_custom_shared_roots_and_finder_tree(self):
+        extra = self.tmpdir / "custom_project"
+        (extra / "docs").mkdir(parents=True)
+        (extra / "docs" / "spec.md").write_text("# Spec", encoding="utf-8")
+        (extra / "demo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        status, added = http_json(
+            f"{self.win_url}/api/shared-roots", "POST",
+            {"name": "项目资料", "path": str(extra)},
+        )
+        self.assertEqual(status, 200)
+        custom = [r for r in added["roots"] if r["name"] == "项目资料"]
+        self.assertEqual(len(custom), 1)
+        rid = custom[0]["id"]
+
+        _, root_tree = http_json(f"{self.win_url}/api/shared/tree?root_id={rid}")
+        names = [i["name"] for i in root_tree["items"]]
+        self.assertEqual(names, ["docs", "demo.png"])
+        self.assertEqual(root_tree["items"][0]["kind"], "folder")
+        self.assertEqual(root_tree["items"][1]["kind"], "image")
+
+        _, sub_tree = http_json(f"{self.win_url}/api/shared/tree?root_id={rid}&path=docs")
+        self.assertEqual([i["name"] for i in sub_tree["items"]], ["spec.md"])
+
+        status, removed = http_json(f"{self.win_url}/api/shared-roots", "DELETE", {"id": rid})
+        self.assertEqual(status, 200)
+        self.assertFalse(any(r["id"] == rid for r in removed["roots"]))
+
+    def test_19_wan_zero_knowledge_e2e_relay(self):
+        from relay_server.relay_server import create_relay_server
+
+        relay_srv = create_relay_server("127.0.0.1", 0)
+        relay_port = relay_srv.server_port
+        relay_thread = threading.Thread(target=relay_srv.serve_forever, daemon=True)
+        relay_thread.start()
+        relay_url = f"http://127.0.0.1:{relay_port}"
+        try:
+            # Configure both peers to point at the local zero-knowledge relay
+            _, st_mac = http_json(f"{self.mac_url}/api/wan/relay", "POST", {"relay_url": relay_url})
+            _, st_win = http_json(f"{self.win_url}/api/wan/relay", "POST", {"relay_url": relay_url})
+            self.assertTrue(st_mac["relay_ok"])
+            self.assertTrue(st_win["relay_ok"])
+
+            code = st_win["code"]
+            status, joined = http_json(f"{self.mac_url}/api/wan/connect", "POST", {"code": code})
+            self.assertEqual(status, 200)
+            self.assertTrue(joined["ok"])
+
+            # Send E2E encrypted payload from Mac -> Win through zero-knowledge relay
+            secret_msg = {"type": "text", "body": "绝密跨公网测试内容-2026"}
+            self.mac_state.wan.send_encrypted(code, secret_msg)
+
+            # Verify relay server hub holds ONLY ciphertext (never plaintext!)
+            raw_hub = json.dumps(
+                {k: list(v["msgs"]) for k, v in relay_srv.hub._rooms.items()}, ensure_ascii=False
+            )
+            self.assertNotIn("绝密跨公网测试内容", raw_hub)
+
+            # Win polls & decrypts exact original message
+            msgs = self.win_state.wan.poll_encrypted(code)
+            self.assertTrue(any(m.get("body") == "绝密跨公网测试内容-2026" for m in msgs))
+        finally:
+            relay_srv.shutdown()
+            relay_srv.server_close()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -11,9 +11,11 @@ import stat
 import sys
 import ssl
 from . import __version__, config as config_module, relay
+from .diagnostics import DiagnosticLog, collect_diagnostics
 from .identity import Identity
 from .resumable import ResumableError, ResumableStore
 from .transport import Trust, HEX
+from .wan import WanManager
 import threading
 import time
 import urllib.parse
@@ -27,6 +29,7 @@ from .discovery import PeerDiscovery
 from .storage import CHUNK_SIZE, CONFLICT_POLICIES, DEFAULT_RESUMABLE_CHUNK, receive, sanitize_rel_path
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 MAX_HISTORY = 200
 MAX_MESSAGES = 100
@@ -52,12 +55,15 @@ class TransferState:
         discovery.fingerprint = self.trust.identity.fingerprint
         self.config = config
         self.discovery = discovery
+        self.diag_log = DiagnosticLog()
         self.resumable = ResumableStore(lambda: Path(self.config.download_dir))
         self._lock = threading.Lock()
         self.history: deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY)
         self.messages: deque[Dict[str, Any]] = deque(maxlen=MAX_MESSAGES)
         self.counter = 0
         self.settings_lock = threading.Lock()
+        self.wan = WanManager(self)
+        self.diag_log.add('backend', f'TransferState initialized (v{__version__}, port={config.http_port})')
 
     def next_id(self) -> int:
         with self._lock:
@@ -297,6 +303,37 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             return
         query = urllib.parse.parse_qs(parsed.query)
 
+        if path.startswith("/v3/") or path == "/v3":
+            rel_ui = "index.html" if path in ("/v3", "/v3/") else path[len("/v3/"):]
+            if not FRONTEND_DIR.is_dir():
+                self._send_json({"error": "Frontend v3 missing"}, 404)
+                return
+            try:
+                target = (FRONTEND_DIR / rel_ui).resolve()
+                if not target.is_relative_to(FRONTEND_DIR.resolve()) or not target.is_file():
+                    self._send_json({"error": "Not found"}, 404)
+                    return
+                data = target.read_bytes()
+            except OSError:
+                self._send_json({"error": "Not found"}, 404)
+                return
+            ctype, _ = mimetypes.guess_type(target.name)
+            if target.suffix == ".js":
+                ctype = "application/javascript; charset=utf-8"
+            elif target.suffix == ".css":
+                ctype = "text/css; charset=utf-8"
+            elif target.suffix == ".html":
+                ctype = "text/html; charset=utf-8"
+            self.send_response(200)
+            self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('Referrer-Policy', 'same-origin')
+            self.send_header("Content-Type", ctype or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if path == "/" or path == "/index.html":
             index_file = WEB_DIR / "index.html"
             if not index_file.exists():
@@ -378,6 +415,69 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/auth-check":
             self._send_json({"ok": True})
+            return
+
+        if path == "/api/diagnostics":
+            self._send_json(collect_diagnostics(self.state))
+            return
+
+        if path == "/api/wan/status":
+            self._send_json(self.state.wan.status())
+            return
+
+        if path == "/api/shared-roots":
+            self._send_json({"ok": True, "roots": self.state.config.all_shared_roots()})
+            return
+
+        if path == "/api/shared/tree":
+            root_id = query.get("root_id", ["default"])[0]
+            sub = query.get("path", [""])[0].strip("/")
+            roots = {r["id"]: r for r in self.state.config.all_shared_roots()}
+            root_info = roots.get(root_id)
+            if not root_info:
+                self._send_json({"ok": False, "error": "共享目录不存在"}, 404)
+                return
+            base = Path(root_info["path"]).expanduser().resolve()
+            target = (base / sub).resolve() if sub else base
+            if not target.is_relative_to(base) or not target.is_dir():
+                self._send_json({"ok": False, "error": "目录不存在或越界"}, 400)
+                return
+            items = []
+            try:
+                for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                    if entry.name.startswith(".") or entry.is_symlink():
+                        continue
+                    try:
+                        st = entry.lstat()
+                    except OSError:
+                        continue
+                    rel_p = entry.relative_to(base).as_posix()
+                    ext = entry.suffix.lower()
+                    if entry.is_dir():
+                        kind = "folder"
+                    elif ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"):
+                        kind = "image"
+                    elif ext in (".mp4", ".mov", ".mkv", ".webm", ".avi"):
+                        kind = "video"
+                    elif ext in (".zip", ".tar", ".gz", ".7z", ".rar", ".zst", ".dmg", ".apk"):
+                        kind = "archive"
+                    elif ext in (".fig", ".sketch", ".psd", ".ai"):
+                        kind = "design"
+                    else:
+                        kind = "doc"
+                    items.append({
+                        "name": entry.name,
+                        "kind": kind,
+                        "size": 0 if entry.is_dir() else st.st_size,
+                        "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+                        "rel_path": rel_p,
+                    })
+                    if len(items) >= 500:
+                        break
+            except OSError:
+                self._send_json({"ok": False, "error": "无法读取该目录"}, 400)
+                return
+            self._send_json({"ok": True, "root_id": root_id, "root_path": str(base), "path": sub, "items": items})
             return
 
         if path == "/api/peers":
@@ -490,6 +590,51 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             self._handle_clipboard()
             return
 
+        if path == "/api/wan/code":
+            self._send_json(self.state.wan.refresh_code())
+            return
+
+        if path == "/api/wan/connect":
+            try:
+                body = self._read_json()
+                self._send_json(self.state.wan.connect_code(str(body.get("code") or "")))
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/wan/relay":
+            try:
+                body = self._read_json()
+                self._send_json(self.state.wan.set_relay_url(str(body.get("relay_url") or "")))
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/shared-roots":
+            try:
+                body = self._read_json()
+                raw_path = str(body.get("path") or "").strip()
+                if not raw_path:
+                    raise ValueError("请输入共享目录路径")
+                directory = Path(raw_path).expanduser()
+                if not directory.is_absolute():
+                    raise ValueError("请选择绝对路径")
+                if not directory.is_dir():
+                    raise ValueError("目录不存在，请检查路径")
+                resolved = str(directory.resolve())
+                alias = str(body.get("name") or directory.name or "自定义目录").strip()[:60]
+                rid = "root-" + hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:10]
+                with self.state.settings_lock:
+                    cfg = self.state.config
+                    cfg.shared_roots = [r for r in cfg.shared_roots if r.get("id") != rid]
+                    cfg.shared_roots.append({"id": rid, "name": alias, "path": resolved})
+                    cfg.save()
+                self.state.diag_log.add('shared', f'added custom shared root {rid}')
+                self._send_json({"ok": True, "roots": self.state.config.all_shared_roots()})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
         if path == "/api/peers/manual":
             try:
                 body = self._read_json()
@@ -594,6 +739,18 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/history":
             self.state.clear()
             self._send_json({"ok": True})
+            return
+        if path == "/api/shared-roots":
+            try:
+                body = self._read_json()
+                rid = str(body.get("id") or "").strip()
+                with self.state.settings_lock:
+                    cfg = self.state.config
+                    cfg.shared_roots = [r for r in cfg.shared_roots if r.get("id") != rid]
+                    cfg.save()
+                self._send_json({"ok": True, "roots": self.state.config.all_shared_roots()})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
             return
         if path == "/api/peers/manual":
             try:
