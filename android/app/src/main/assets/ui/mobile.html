@@ -64,6 +64,7 @@
     .phone-content {
       flex: 1;
       min-height: 0;
+      overflow-x: hidden;
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
       padding: 4px 12px 10px;
@@ -878,7 +879,12 @@
         }
         const active = bar.querySelector(".m-tab.active");
         if (!active) return;
-        if (!animate) lens.classList.add("no-anim");
+        if (animate && lens.classList.contains("no-anim")) {
+          lens.classList.remove("no-anim");
+          void lens.offsetWidth;
+        } else if (!animate) {
+          lens.classList.add("no-anim");
+        }
         lens.style.width = active.offsetWidth + "px";
         lens.style.setProperty("--lens-x", active.offsetLeft + "px");
         if (animate) {
@@ -893,40 +899,221 @@
       window.addEventListener("resize", () => moveTabLens(false));
       requestAnimationFrame(() => moveTabLens(false));
 
-      /* ---- Blank-area horizontal swipe to switch tabs ---- */
-      (function initBlankAreaSwipe() {
-        const area = document.getElementById("phoneContent");
-        if (!area) return;
+      /* ---- Full-area horizontal swipe to switch tabs (ViewPager-style) ---- */
+      (function initTabSwipe() {
+        const container = document.getElementById("mobileShell") || document.getElementById("phoneFrame");
+        if (!container) return;
         const order = ["transfer", "devices", "shared", "diag"];
-        const blockedSelector = "input, select, textarea, button, a, .file-card, .bubble, .m-card, .device-card, .wp-swatch, .fp-box";
-        let sx = 0, sy = 0, st = 0, tracking = false;
-        area.addEventListener("touchstart", (e) => {
-          tracking = false;
-          if (!e.touches || e.touches.length !== 1) return;
-          if (document.querySelector(".modal-backdrop.show, .m-sheet-backdrop.show")) return;
-          if (e.target && e.target.closest && e.target.closest(blockedSelector)) return;
-          sx = e.touches[0].clientX;
-          sy = e.touches[0].clientY;
-          st = Date.now();
-          tracking = true;
-        }, { passive: true });
-        area.addEventListener("touchcancel", () => { tracking = false; }, { passive: true });
-        area.addEventListener("touchend", (e) => {
-          if (!tracking || !e.changedTouches || !e.changedTouches.length) return;
-          tracking = false;
-          const dt = Date.now() - st;
-          if (dt > 650) return;
-          const dx = e.changedTouches[0].clientX - sx;
-          const dy = e.changedTouches[0].clientY - sy;
-          if (Math.abs(dx) < 54 || Math.abs(dx) < Math.abs(dy) * 1.45) return;
+        const excludedSelector = "input, select, textarea, [contenteditable='true'], .slider-row, .phone-composer, .phone-tabbar, .phone-status, .m-sheet-backdrop, .modal-backdrop";
+        let sx = 0, sy = 0, st = 0, tracking = false, axis = null;
+        let activeTarget = null, lastEvent = null, lensDragged = false, lastSwipeAt = 0;
+
+        function isReducedMotion() {
+          return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        }
+
+        function hasHorizontalScrollAncestor(el, boundary) {
+          let cur = el;
+          while (cur && cur !== boundary && cur.nodeType === 1) {
+            if (cur.scrollWidth > cur.clientWidth + 2) {
+              const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+              const ox = cs ? cs.overflowX : "";
+              if (ox === "auto" || ox === "scroll") return true;
+            }
+            cur = cur.parentElement;
+          }
+          return false;
+        }
+
+        function updateLensPreview(dx) {
+          if (isReducedMotion()) return;
+          const bar = document.querySelector(".phone-tabbar");
+          if (!bar) return;
+          const lens = bar.querySelector(".m-tab-lens");
+          if (!lens) return;
           const cur = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
           const idx = order.indexOf(cur);
           if (idx < 0) return;
-          const next = dx < 0 ? idx + 1 : idx - 1;
-          if (next >= 0 && next < order.length) {
-            switchTab(order[next]);
+          const tabs = bar.querySelectorAll(".m-tab");
+          const curTab = tabs[idx];
+          if (!curTab) return;
+          const dir = dx < 0 ? 1 : -1;
+          const absX = Math.abs(dx);
+          const targetIdx = idx + dir;
+          const baseX = curTab.offsetLeft;
+          let nextX = baseX;
+          if (targetIdx >= 0 && targetIdx < tabs.length) {
+            const targetTab = tabs[targetIdx];
+            const maxDrag = Math.max(160, (container.clientWidth || 360) * 0.55);
+            const progress = Math.min(1, absX / maxDrag) * 0.65;
+            nextX = baseX + (targetTab.offsetLeft - baseX) * progress;
+          } else {
+            nextX = baseX + Math.tanh(absX / 90) * 8 * dir;
           }
-        }, { passive: true });
+          lens.classList.add("no-anim");
+          lens.classList.remove("moving");
+          lens.style.setProperty("--lens-x", nextX + "px");
+          lensDragged = true;
+        }
+
+        function restoreLens(animate) {
+          if (!lensDragged) return;
+          lensDragged = false;
+          moveTabLens(animate);
+        }
+
+        function detachTarget() {
+          if (!activeTarget) return;
+          activeTarget.removeEventListener("touchmove", onMove);
+          activeTarget.removeEventListener("touchend", onEnd);
+          activeTarget.removeEventListener("touchcancel", onCancel);
+          activeTarget = null;
+        }
+
+        function cancelTracking() {
+          detachTarget();
+          tracking = false;
+          axis = null;
+          restoreLens(true);
+        }
+
+        function onStart(e) {
+          detachTarget();
+          tracking = false;
+          axis = null;
+          restoreLens(false);
+          if (!e.touches || e.touches.length !== 1) return;
+          if (document.querySelector(".modal-backdrop.show, .m-sheet-backdrop.show")) return;
+          const target = e.target;
+          const el = target && target.nodeType === 1 ? target : (target && target.parentElement);
+          if (el && el.closest && el.closest(excludedSelector)) return;
+          const sel = window.getSelection ? window.getSelection() : null;
+          if (sel && !sel.isCollapsed && String(sel).trim().length > 0) return;
+          if (el && hasHorizontalScrollAncestor(el, container)) return;
+          const touch = e.touches[0];
+          const rect = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
+          const vw = window.innerWidth || 0;
+          if (rect && vw > 0) {
+            if (rect.left <= 2 && touch.clientX < 16) return;
+            if (vw - rect.right <= 2 && touch.clientX > vw - 16) return;
+          }
+          sx = touch.clientX;
+          sy = touch.clientY;
+          st = Date.now();
+          tracking = true;
+          if (target && target !== container && target.addEventListener) {
+            activeTarget = target;
+            activeTarget.addEventListener("touchmove", onMove, { passive: false });
+            activeTarget.addEventListener("touchend", onEnd, { passive: true });
+            activeTarget.addEventListener("touchcancel", onCancel, { passive: true });
+          }
+        }
+
+        function onMove(e) {
+          if (e === lastEvent) return;
+          lastEvent = e;
+          if (!tracking) return;
+          if (!e.touches || e.touches.length !== 1) {
+            cancelTracking();
+            return;
+          }
+          const dx = e.touches[0].clientX - sx;
+          const dy = e.touches[0].clientY - sy;
+          const absX = Math.abs(dx);
+          const absY = Math.abs(dy);
+          if (axis === null) {
+            if (!e.cancelable) {
+              axis = "y";
+              return;
+            }
+            if (Math.max(absX, absY) < 10) return;
+            if (absX > absY * 1.2) {
+              axis = "x";
+            } else {
+              axis = "y";
+              return;
+            }
+          }
+          if (axis === "x") {
+            if (e.cancelable) e.preventDefault();
+            updateLensPreview(dx);
+          }
+        }
+
+        function onCancel(e) {
+          if (e === lastEvent) return;
+          lastEvent = e;
+          if (!tracking) return;
+          cancelTracking();
+        }
+
+        function onEnd(e) {
+          if (e === lastEvent) return;
+          lastEvent = e;
+          detachTarget();
+          if (!tracking || !e.changedTouches || !e.changedTouches.length) {
+            tracking = false;
+            axis = null;
+            restoreLens(true);
+            return;
+          }
+          const wasX = axis === "x";
+          const wasY = axis === "y";
+          tracking = false;
+          axis = null;
+          if (wasY) return;
+
+          const dx = e.changedTouches[0].clientX - sx;
+          const dy = e.changedTouches[0].clientY - sy;
+          const absX = Math.abs(dx);
+          const absY = Math.abs(dy);
+          const dt = Math.max(1, Date.now() - st);
+          const velocity = absX / dt;
+
+          if (wasX) {
+            lastSwipeAt = Date.now();
+          }
+
+          const shouldSwitch = wasX
+            ? ((absX >= 44 && dt <= 1200) || (absX >= 26 && dt <= 260 && velocity >= 0.30)) && absX > absY
+            : (absX >= 36 && absX > absY * 1.4 && dt <= 300);
+
+          if (shouldSwitch) {
+            const cur = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
+            const idx = order.indexOf(cur);
+            const next = dx < 0 ? idx + 1 : idx - 1;
+            if (idx >= 0 && next >= 0 && next < order.length) {
+              lastSwipeAt = Date.now();
+              if (lensDragged) {
+                lensDragged = false;
+                const bar = document.querySelector(".phone-tabbar");
+                const lens = bar && bar.querySelector(".m-tab-lens");
+                if (lens) {
+                  lens.classList.remove("no-anim");
+                  void lens.offsetWidth;
+                }
+              }
+              const ae = document.activeElement;
+              if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT") && ae.blur) {
+                ae.blur();
+              }
+              switchTab(order[next]);
+              return;
+            }
+          }
+          restoreLens(true);
+        }
+
+        container.addEventListener("touchstart", onStart, { passive: true });
+        container.addEventListener("touchmove", onMove, { passive: false });
+        container.addEventListener("touchend", onEnd, { passive: true });
+        container.addEventListener("touchcancel", onCancel, { passive: true });
+        container.addEventListener("click", (e) => {
+          if (Date.now() - lastSwipeAt < 320) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }, true);
       })();
 
       /* ---- Native State Rendering ---- */

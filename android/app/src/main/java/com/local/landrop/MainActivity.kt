@@ -45,7 +45,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 class MainActivity : AppCompatActivity() {
     companion object {
         private const val ASSET_ENTRY_URL = "file:///android_asset/ui/mobile.html"
-        private const val APP_VERSION = "3.0.1"
+    }
+
+    @Suppress("DEPRECATION")
+    private val appVersion: String by lazy {
+        runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.2-beta6"
     }
 
     private lateinit var engine: LanDropEngine
@@ -143,7 +149,7 @@ class MainActivity : AppCompatActivity() {
 
         supportActionBar?.hide()
         engine = LanDropEngine.get(applicationContext)
-        logDiag("LanDrop Android v$APP_VERSION 启动（API ${Build.VERSION.SDK_INT}）")
+        logDiag("LanDrop Android v$appVersion 启动（API ${Build.VERSION.SDK_INT}）")
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
@@ -403,7 +409,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         return JSONObject()
-            .put("version", APP_VERSION)
+            .put("version", appVersion)
             .put("deviceId", s.deviceId)
             .put("deviceName", s.deviceName)
             .put("ip", s.ip)
