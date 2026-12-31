@@ -185,11 +185,14 @@ function makeBaseMatrix(version) {
     set(i, 6, i % 2 === 0, true);
   }
 
-  // Alignment patterns
+  // Alignment patterns (skip only the 3 corners occupied by finder patterns)
   const centers = VERSION_SPECS[version][6];
-  for (const r0 of centers) {
-    for (const c0 of centers) {
-      if (reserved[r0][c0]) continue;
+  const last = centers.length - 1;
+  for (let i = 0; i < centers.length; i++) {
+    for (let j = 0; j < centers.length; j++) {
+      if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) continue;
+      const r0 = centers[i];
+      const c0 = centers[j];
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;

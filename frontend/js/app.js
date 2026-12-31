@@ -1137,7 +1137,7 @@ function renderWan() {
       shareUrlBox.textContent = shareUrl;
       if (qrBox.dataset.qrUri !== qrUri) {
         try {
-          qrBox.innerHTML = renderQrSvg(qrUri, 164);
+          qrBox.innerHTML = renderQrSvg(qrUri, 200);
           qrBox.dataset.qrUri = qrUri;
         } catch {
           qrBox.textContent = "二维码生成失败，请复制右侧链接";

@@ -989,20 +989,21 @@ class LanDropEngine private constructor(private val app: Context) {
         }
     }
 
-    private fun authenticated(peer: Peer, method: String, path: String): HttpsURLConnection {
+    private fun authenticatedWithMeta(peer: Peer, method: String, path: String): Pair<HttpsURLConnection, Boolean> {
         if (peer.source == "tunnel") {
             val expected = trustStore.find(peer.deviceId)?.fingerprint
             if (expected == null || expected != peer.fingerprint) throw AuthException("请先核对指纹并信任此设备")
-            val nonce = tunnel.fetchVerifiedChallenge(peer.tunnelBaseUrl, expected)
+            val (nonce, fromCache) = tunnel.takeOrFetchNonce(peer.deviceId, peer.tunnelBaseUrl, expected)
             val signature = secureLink.sign(signedRequest(expected, deviceId, nonce, method, path))
             if (!isTrusted(peer)) throw AuthException("设备信任状态已变化，请重新选择")
-            return tunnel.openTunnelConnection(peer.endpoint + path).apply {
+            val conn = tunnel.openTunnelConnection(peer.endpoint + path).apply {
                 requestMethod = method
                 setRequestProperty("X-LD-Id", deviceId)
                 setRequestProperty("X-LD-Cert", secureLink.certificate)
                 setRequestProperty("X-LD-Nonce", nonce)
                 setRequestProperty("X-LD-Signature", signature)
             }
+            return conn to fromCache
         }
         val route = wifi
         val expected = trustStore.find(peer.deviceId)?.fingerprint
@@ -1020,14 +1021,18 @@ class LanDropEngine private constructor(private val app: Context) {
         if (!nonce.matches(digestPattern)) throw AuthException("无效的设备验证请求")
         val signature = secureLink.sign(signedRequest(expected, deviceId, nonce, method, path))
         if (!isTrusted(peer) || wifi?.network != route?.network) throw AuthException("设备或网络已变化，请重新选择")
-        return connection(peer.endpoint + path, expected, route).apply {
+        val conn = connection(peer.endpoint + path, expected, route).apply {
             requestMethod = method
             setRequestProperty("X-LD-Id", deviceId)
             setRequestProperty("X-LD-Cert", secureLink.certificate)
             setRequestProperty("X-LD-Nonce", nonce)
             setRequestProperty("X-LD-Signature", signature)
         }
+        return conn to false
     }
+
+    private fun authenticated(peer: Peer, method: String, path: String): HttpsURLConnection =
+        authenticatedWithMeta(peer, method, path).first
 
     private fun errorFromResponse(body: String, fallback: String): String {
         if (body.isBlank()) return fallback
@@ -1069,24 +1074,45 @@ class LanDropEngine private constructor(private val app: Context) {
     }
 
     private fun postJson(peer: Peer, path: String, body: JSONObject): JSONObject {
+        val isTunnel = peer.source == "tunnel"
         val payload = body.toString().toByteArray(Charsets.UTF_8)
-        val conn = authenticated(peer, "POST", path)
-        conn.connectTimeout = 5000
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.readTimeout = 15000
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        conn.setFixedLengthStreamingMode(payload.size)
-        try {
-            conn.outputStream.use { it.write(payload) }
-            val code = conn.responseCode
-            val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
-            if (code == 401 || code == 403) throw AuthException(errorFromResponse(text, "请在对方设备核对指纹并信任本机"))
-            if (code !in 200..299) throw IOException(errorFromResponse(text, "服务器返回 $code"))
-            return JSONObject(text).also { if (it.opt("ok") != true) throw IOException("对方未确认接收") }
-        } finally {
-            release(conn, forceClose = true)
+        for (attempt in 0 until 2) {
+            val (conn, fromCache) = authenticatedWithMeta(peer, "POST", path)
+            conn.connectTimeout = if (isTunnel) 15_000 else 5000
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.readTimeout = if (isTunnel) 25_000 else 15_000
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.setFixedLengthStreamingMode(payload.size)
+            var failed = false
+            try {
+                conn.outputStream.use { it.write(payload) }
+                val code = conn.responseCode
+                val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+                if (code == 401 && isTunnel && fromCache && attempt == 0) {
+                    tunnel.clearCachedNonces(peer.deviceId)
+                    continue
+                }
+                if (code == 401 || code == 403) {
+                    if (isTunnel) tunnel.clearRemoteVerified(peer.deviceId)
+                    throw AuthException(errorFromResponse(text, "请在对方设备核对指纹并信任本机"))
+                }
+                if (code !in 200..299) {
+                    failed = true
+                    throw IOException(errorFromResponse(text, "服务器返回 $code"))
+                }
+                val parsed = JSONObject(text)
+                if (isTunnel) tunnel.recordResponseMeta(peer.deviceId, conn, parsed, markTrusted = true)
+                if (parsed.opt("ok") != true) throw IOException("对方未确认接收")
+                return parsed
+            } catch (e: Exception) {
+                failed = true
+                throw e
+            } finally {
+                release(conn, forceClose = if (isTunnel) failed else true)
+            }
         }
+        throw AuthException("请在对方设备核对指纹并信任本机")
     }
 
     fun probeTrust(peer: Peer, callback: (Result<Unit>) -> Unit) {
@@ -1099,24 +1125,49 @@ class LanDropEngine private constructor(private val app: Context) {
             }
             return
         }
+        val isTunnel = peer.source == "tunnel"
+        if (isTunnel && isTrusted(peer) && tunnel.isRecentlyVerifiedByHost(peer.deviceId)) {
+            callback(Result.success(Unit))
+            return
+        }
         executor.execute {
             callback(runCatching {
-                val conn = authenticated(peer, "GET", "/api/auth-check")
-                try {
-                    conn.connectTimeout = 3500
-                    conn.readTimeout = 3500
-                    val code = conn.responseCode
-                    runCatching {
-                        readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream, 4096)
+                for (attempt in 0 until 2) {
+                    val (conn, fromCache) = authenticatedWithMeta(peer, "GET", "/api/auth-check")
+                    var failed = false
+                    try {
+                        conn.connectTimeout = if (isTunnel) 15_000 else 3500
+                        conn.readTimeout = if (isTunnel) 15_000 else 3500
+                        val code = conn.responseCode
+                        runCatching {
+                            readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream, 4096)
+                        }
+                        if (code == 401 && isTunnel && fromCache && attempt == 0) {
+                            tunnel.clearCachedNonces(peer.deviceId)
+                            continue
+                        }
+                        when (code) {
+                            200 -> {
+                                if (isTunnel) tunnel.recordResponseMeta(peer.deviceId, conn, markTrusted = true)
+                                return@runCatching Unit
+                            }
+                            401, 403 -> {
+                                if (isTunnel) tunnel.clearRemoteVerified(peer.deviceId)
+                                throw AuthException("请在对方设备核对指纹并信任本机")
+                            }
+                            else -> {
+                                failed = true
+                                throw IOException("服务器返回 $code")
+                            }
+                        }
+                    } catch (e: Exception) {
+                        failed = true
+                        throw e
+                    } finally {
+                        release(conn, forceClose = if (isTunnel) failed else true)
                     }
-                    when (code) {
-                        200 -> Unit
-                        401, 403 -> throw AuthException("请在对方设备核对指纹并信任本机")
-                        else -> throw IOException("服务器返回 $code")
-                    }
-                } finally {
-                    release(conn, forceClose = true)
                 }
+                throw AuthException("请在对方设备核对指纹并信任本机")
             })
         }
     }
@@ -1161,24 +1212,43 @@ class LanDropEngine private constructor(private val app: Context) {
         ctrl: TransferControl? = null,
         readTimeoutMs: Int = 15_000,
     ): Pair<Int, String> {
+        val isTunnel = peer.source == "tunnel"
         val payload = body.toString().toByteArray(Charsets.UTF_8)
-        val conn = authenticated(peer, "POST", path)
-        ctrl?.activeConn?.set(conn)
-        conn.connectTimeout = 5000
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.readTimeout = readTimeoutMs
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        conn.setFixedLengthStreamingMode(payload.size)
-        return try {
-            conn.outputStream.use { it.write(payload) }
-            val code = conn.responseCode
-            val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
-            Pair(code, text)
-        } finally {
-            ctrl?.activeConn?.compareAndSet(conn, null)
-            release(conn, forceClose = true)
+        for (attempt in 0 until 2) {
+            val (conn, fromCache) = authenticatedWithMeta(peer, "POST", path)
+            ctrl?.activeConn?.set(conn)
+            conn.connectTimeout = if (isTunnel) 15_000 else 5000
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.readTimeout = if (isTunnel) maxOf(readTimeoutMs, 25_000) else readTimeoutMs
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.setFixedLengthStreamingMode(payload.size)
+            var failed = false
+            try {
+                conn.outputStream.use { it.write(payload) }
+                val code = conn.responseCode
+                val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+                if (code == 401 && isTunnel && fromCache && attempt == 0) {
+                    tunnel.clearCachedNonces(peer.deviceId)
+                    continue
+                }
+                if (code in 200..299 && isTunnel) {
+                    tunnel.recordResponseMeta(peer.deviceId, conn, markTrusted = true)
+                } else if (code == 401 || code == 403) {
+                    if (isTunnel) tunnel.clearRemoteVerified(peer.deviceId)
+                } else if (code >= 500) {
+                    failed = true
+                }
+                return Pair(code, text)
+            } catch (e: Exception) {
+                failed = true
+                throw e
+            } finally {
+                ctrl?.activeConn?.compareAndSet(conn, null)
+                release(conn, forceClose = if (isTunnel) failed else true)
+            }
         }
+        return Pair(401, "")
     }
 
     private fun readChunkBytes(uri: Uri, temp: File?, offset: Long, length: Int): ByteArray {
@@ -1356,8 +1426,10 @@ class LanDropEngine private constructor(private val app: Context) {
                                 var chunkConn: HttpsURLConnection? = null
                                 var connFailed = false
                                 try {
-                                    chunkConn = authenticated(peer, "POST", "/api/upload/chunk").apply {
-                                        connectTimeout = 6000
+                                    val isTunnel = peer.source == "tunnel"
+                                    val (openedChunkConn, chunkFromCache) = authenticatedWithMeta(peer, "POST", "/api/upload/chunk")
+                                    chunkConn = openedChunkConn.apply {
+                                        connectTimeout = if (isTunnel) 15_000 else 6000
                                         readTimeout = 60_000
                                         requestMethod = "POST"
                                         doOutput = true
@@ -1374,11 +1446,18 @@ class LanDropEngine private constructor(private val app: Context) {
                                     }
                                     val code = chunkConn.responseCode
                                     val resp = readStreamText(if (code in 200..299) chunkConn.inputStream else chunkConn.errorStream)
+                                    if (code == 401 && isTunnel && chunkFromCache && attempt < 2) {
+                                        tunnel.clearCachedNonces(peer.deviceId)
+                                        lastErr = IOException("验证令牌已刷新，正在重试分块")
+                                        continue
+                                    }
                                     if (code == 401 || code == 403) {
+                                        if (isTunnel) tunnel.clearRemoteVerified(peer.deviceId)
                                         connFailed = true
                                         throw AuthException(errorFromResponse(resp, "请在对方设备核对指纹并信任本机"))
                                     }
                                     if (code in 200..299) {
+                                        if (isTunnel) tunnel.recordResponseMeta(peer.deviceId, chunkConn, markTrusted = true)
                                         val obj = JSONObject(resp)
                                         if (!obj.optBoolean("ok", true)) {
                                             throw IOException(errorFromResponse(resp, "分块上传未被确认"))
@@ -1489,10 +1568,11 @@ class LanDropEngine private constructor(private val app: Context) {
     ) {
         var conn: HttpsURLConnection? = null
         try {
+            val isTunnel = peer.source == "tunnel"
             val hash = MessageDigest.getInstance("SHA-256")
             conn = authenticated(peer, "POST", "/api/upload").apply {
                 setRequestProperty("X-Content-SHA256", expected)
-                connectTimeout = 6000
+                connectTimeout = if (isTunnel) 15_000 else 6000
                 readTimeout = 60_000
                 requestMethod = "POST"
                 doOutput = true
@@ -1532,6 +1612,7 @@ class LanDropEngine private constructor(private val app: Context) {
                 throw AuthException(errorFromResponse(resp, "请在对方设备核对指纹并信任本机"))
             }
             if (code !in 200..299) throw IOException(errorFromResponse(resp, "服务器返回 $code"))
+            if (isTunnel) tunnel.recordResponseMeta(peer.deviceId, conn, markTrusted = true)
             checkDigest(expected, hash.digest().toHexStringLower())
             val receipt = JSONObject(resp)
             if (!receipt.optBoolean("ok", true)) throw IOException("对方未确认接收")
@@ -1680,39 +1761,57 @@ class LanDropEngine private constructor(private val app: Context) {
 
     // ---------------- outgoing shared-box downloads ----------------
     fun fetchRemoteShared(peer: Peer, callback: (Result<List<SharedFile>>) -> Unit) {
+        val isTunnel = peer.source == "tunnel"
         executor.execute {
             try {
-                val conn = authenticated(peer, "GET", "/api/shared")
-                conn.connectTimeout = 5000
-                conn.readTimeout = 7000
-                conn.requestMethod = "GET"
-                conn.setRequestProperty("Accept", "application/json")
-                try {
-                    val code = conn.responseCode
-                    val body = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
-                    if (code == 401 || code == 403) {
-                        throw AuthException(errorFromResponse(body, "请在对方设备核对指纹并信任本机"))
+                for (attempt in 0 until 2) {
+                    val (conn, fromCache) = authenticatedWithMeta(peer, "GET", "/api/shared")
+                    conn.connectTimeout = if (isTunnel) 15_000 else 5000
+                    conn.readTimeout = if (isTunnel) 25_000 else 7000
+                    conn.requestMethod = "GET"
+                    conn.setRequestProperty("Accept", "application/json")
+                    var failed = false
+                    try {
+                        val code = conn.responseCode
+                        val body = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
+                        if (code == 401 && isTunnel && fromCache && attempt == 0) {
+                            tunnel.clearCachedNonces(peer.deviceId)
+                            continue
+                        }
+                        if (code == 401 || code == 403) {
+                            if (isTunnel) tunnel.clearRemoteVerified(peer.deviceId)
+                            throw AuthException(errorFromResponse(body, "请在对方设备核对指纹并信任本机"))
+                        }
+                        if (code !in 200..299) {
+                            failed = true
+                            throw IOException(errorFromResponse(body, "服务器返回 $code"))
+                        }
+                        if (isTunnel) tunnel.recordResponseMeta(peer.deviceId, conn, markTrusted = true)
+                        val arr = JSONObject(body).optJSONArray("files") ?: JSONArray()
+                        val out = ArrayList<SharedFile>()
+                        for (i in 0 until minOf(arr.length(), 500)) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val rel = o.optString("rel_path", "").ifBlank { o.optString("name", "") }
+                            if (rel.isBlank() || rel.length > 4096 || rel.any { it.isISOControl() }) continue
+                            val size = o.optLong("size", -1)
+                            if (size < 0) continue
+                            out += SharedFile(
+                                name = fileStore.safeName(rel),
+                                relPath = rel,
+                                size = size,
+                                mtime = o.optLong("mtime", 0),
+                            )
+                        }
+                        callback(Result.success(out))
+                        return@execute
+                    } catch (e: Exception) {
+                        failed = true
+                        throw e
+                    } finally {
+                        release(conn, forceClose = if (isTunnel) failed else true)
                     }
-                    if (code !in 200..299) throw IOException(errorFromResponse(body, "服务器返回 $code"))
-                    val arr = JSONObject(body).optJSONArray("files") ?: JSONArray()
-                    val out = ArrayList<SharedFile>()
-                    for (i in 0 until minOf(arr.length(), 500)) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val rel = o.optString("rel_path", "").ifBlank { o.optString("name", "") }
-                        if (rel.isBlank() || rel.length > 4096 || rel.any { it.isISOControl() }) continue
-                        val size = o.optLong("size", -1)
-                        if (size < 0) continue
-                        out += SharedFile(
-                            name = fileStore.safeName(rel),
-                            relPath = rel,
-                            size = size,
-                            mtime = o.optLong("mtime", 0),
-                        )
-                    }
-                    callback(Result.success(out))
-                } finally {
-                    release(conn)
                 }
+                callback(Result.failure(AuthException("请在对方设备核对指纹并信任本机")))
             } catch (e: Exception) {
                 callback(Result.failure(e))
             }
@@ -1729,22 +1828,27 @@ class LanDropEngine private constructor(private val app: Context) {
         executor.execute {
             var target: FileStore.IncomingTarget? = null
             var conn: HttpsURLConnection? = null
+            val isTunnel = peer.source == "tunnel"
+            var failed = false
             try {
                 val path = "/api/shared/download?path=" + Uri.encode(file.relPath, "/")
                 conn = authenticated(peer, "GET", path).apply {
-                    connectTimeout = 6000
+                    connectTimeout = if (isTunnel) 15_000 else 6000
                     readTimeout = 30_000
                     requestMethod = "GET"
                     setRequestProperty("Accept-Encoding", "identity")
                 }
                 val code = conn.responseCode
                 if (code == 401 || code == 403) {
+                    if (isTunnel) tunnel.clearRemoteVerified(peer.deviceId)
                     val msg = readStreamText(conn.errorStream)
                     throw AuthException(errorFromResponse(msg, "请在对方设备核对指纹并信任本机"))
                 }
                 if (code !in 200..299) {
+                    failed = true
                     throw IOException(errorFromResponse(readStreamText(conn.errorStream), "服务器返回 $code"))
                 }
+                if (isTunnel) tunnel.recordResponseMeta(peer.deviceId, conn, markTrusted = true)
                 val expected = conn.getHeaderField("X-Content-SHA256")
                 if (expected == null || !expected.matches(digestPattern)) throw IOException("缺少有效的 SHA-256 校验值")
                 val hash = MessageDigest.getInstance("SHA-256")
@@ -1782,11 +1886,12 @@ class LanDropEngine private constructor(private val app: Context) {
                     )
                 }
             } catch (e: Exception) {
+                failed = true
                 runCatching { target?.abort() }
                 val msg = if (e is AuthException) "下载失败：${e.message ?: "请在对方设备核对指纹并信任本机"}" else "下载失败：${friendly(e)}"
                 updateItem(item.id, persist = true) { it.copy(status = "error", error = msg) }
             } finally {
-                conn?.let { release(it) }
+                conn?.let { release(it, forceClose = if (isTunnel) failed else true) }
             }
         }
     }

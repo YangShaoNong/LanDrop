@@ -1643,6 +1643,105 @@ class TestLanDropEndToEnd(unittest.TestCase):
             self.assertEqual((Path(self.win_cfg.download_dir) / "tun_dn.bin").read_bytes(), payload_dn)
             outbox_dir = Path(self.mac_cfg.download_dir) / TUNNEL_OUTBOX_DIR
             self.assertFalse(any(outbox_dir.iterdir()) if outbox_dir.is_dir() else False)
+
+            # 9. Verify 1-RTT fast hello, challenge_nonce piggybacking, replay/skew checks, and X-LD-Next-Nonce
+            from app.transport import HEX, tunnel_fast_hello_transcript, tunnel_info_transcript
+            from app.identity import Identity
+            import secrets
+
+            c_nonce_info = secrets.token_hex(16)
+            req_info = urllib.request.Request(f"https://127.0.0.1:{mac_port}/api/info?nonce={c_nonce_info}")
+            with opener.open(req_info, timeout=5.0) as resp:
+                info_json = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(HEX.fullmatch(info_json.get("challenge_nonce", "")))
+
+            c_nonce_fast = secrets.token_hex(16)
+            ts_now = int(time.time())
+            win_ident = self.win_state.trust.identity
+            fast_body = json.dumps({
+                "mode": "fast",
+                "c_nonce": c_nonce_fast,
+                "ts": ts_now,
+                "device_id": win_id,
+                "device_name": self.win_cfg.device_name,
+                "os": "Windows",
+                "fingerprint": win_fp,
+                "certificate": win_ident.certificate,
+                "signature": win_ident.sign(tunnel_fast_hello_transcript(c_nonce_fast, ts_now, mac_fp, win_id)),
+            }).encode("utf-8")
+            req_fast = urllib.request.Request(
+                f"https://127.0.0.1:{mac_port}/api/tunnel/hello",
+                data=fast_body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(fast_body))},
+                method="POST",
+            )
+            with opener.open(req_fast, timeout=5.0) as resp:
+                fast_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(fast_res["ok"])
+            self.assertTrue(fast_res["trusted_by_host"])
+            self.assertTrue(HEX.fullmatch(fast_res["next_nonce"]))
+            self.assertTrue(Identity.verify(
+                fast_res["certificate"],
+                mac_fp,
+                tunnel_info_transcript(c_nonce_fast, mac_id, mac_fp),
+                fast_res["server_sig"],
+            ))
+
+            # Replay of identical (device_id, c_nonce) must be rejected with 401
+            req_replay = urllib.request.Request(
+                f"https://127.0.0.1:{mac_port}/api/tunnel/hello",
+                data=fast_body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(fast_body))},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                opener.open(req_replay, timeout=5.0)
+            self.assertEqual(err.exception.code, 401)
+            err.exception.close()
+
+            # Clock skew > 300s must return 409 with fallback challenge nonce
+            c_nonce_skew = secrets.token_hex(16)
+            ts_old = ts_now - 600
+            skew_body = json.dumps({
+                "mode": "fast",
+                "c_nonce": c_nonce_skew,
+                "ts": ts_old,
+                "device_id": win_id,
+                "device_name": self.win_cfg.device_name,
+                "os": "Windows",
+                "fingerprint": win_fp,
+                "certificate": win_ident.certificate,
+                "signature": win_ident.sign(tunnel_fast_hello_transcript(c_nonce_skew, ts_old, mac_fp, win_id)),
+            }).encode("utf-8")
+            req_skew = urllib.request.Request(
+                f"https://127.0.0.1:{mac_port}/api/tunnel/hello",
+                data=skew_body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(skew_body))},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                opener.open(req_skew, timeout=5.0)
+            self.assertEqual(err.exception.code, 409)
+            skew_json = json.loads(err.exception.read().decode("utf-8"))
+            err.exception.close()
+            self.assertTrue(HEX.fullmatch(skew_json.get("nonce", "")))
+
+            # Authenticated TLS request using piggybacked next_nonce must return X-LD-Next-Nonce header
+            sig_ac = win_ident.sign(transport.proof(mac_fp, win_id, fast_res["next_nonce"], "GET", "/api/auth-check"))
+            req_ac = urllib.request.Request(
+                f"https://127.0.0.1:{mac_port}/api/auth-check",
+                headers={
+                    "X-LD-Id": win_id,
+                    "X-LD-Cert": win_ident.certificate,
+                    "X-LD-Nonce": fast_res["next_nonce"],
+                    "X-LD-Signature": sig_ac,
+                },
+            )
+            with opener.open(req_ac, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                piggy_nonce = resp.headers.get("X-LD-Next-Nonce", "")
+                resp.read()
+            self.assertTrue(HEX.fullmatch(piggy_nonce))
         finally:
             self.win_state.tunnel.disconnect(mac_id)
             self.mac_state.tunnel.handle_bye(win_id)

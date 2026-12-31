@@ -1045,6 +1045,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun connectTunnelFromUi(rawLink: String) {
+        emitEvent("tunnelConnecting", "", mapOf("active" to "true"))
         emitEvent("toast", "正在校验设备签名并连接 HTTPS 隧道…")
         Thread({
             runCatching { engine.tunnel.connect(rawLink) }
@@ -1053,18 +1054,26 @@ class MainActivity : AppCompatActivity() {
                     val pid = res.optString("deviceId", "")
                     logDiag("已通过 HTTPS 隧道连接：$name")
                     runOnUiThread {
+                        emitEvent("tunnelConnecting", "", mapOf("active" to "false"))
                         pushStateToWeb()
                         val peer = engine.uiState().peers.firstOrNull { it.deviceId == pid }
                         if (peer != null && !engine.isTrusted(peer)) {
                             emitEvent("openTrust", "", mapOf("deviceId" to pid))
                         } else {
+                            if (peer != null && engine.isTrusted(peer)) {
+                                engine.selectPeer(peer)
+                                pushStateToWeb()
+                            }
                             emitEvent("toast", "已连接「$name」（HTTPS 隧道）")
                         }
                     }
                 }
                 .onFailure { err ->
                     logDiag("HTTPS 隧道连接失败：${friendly(err)}")
-                    emitEvent("toast", "隧道连接失败：${friendly(err)}")
+                    runOnUiThread {
+                        emitEvent("tunnelConnecting", "", mapOf("active" to "false"))
+                        emitEvent("toast", "隧道连接失败：${friendly(err)}")
+                    }
                 }
         }, "landrop-tunnel-connect").start()
     }

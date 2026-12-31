@@ -45,6 +45,10 @@ def tunnel_hello_transcript(nonce: str, server_fp: str, client_id: str) -> str:
     return f'LanDrop-Tunnel-Hello|{nonce}|{server_fp}|{client_id}'
 
 
+def tunnel_fast_hello_transcript(client_nonce: str, ts: int, server_fp: str, client_id: str) -> str:
+    return f'LanDrop-Tunnel-FastHello|{client_nonce}|{ts}|{server_fp}|{client_id}'
+
+
 def public_ssl_context() -> ssl.SSLContext:
     """Create a verifying HTTPS SSLContext, falling back to system CA bundles on macOS Python."""
     ctx = ssl.create_default_context()

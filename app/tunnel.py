@@ -43,6 +43,7 @@ from .transport import (
     proof,
     public_ssl_context,
     tunnel_challenge_transcript,
+    tunnel_fast_hello_transcript,
     tunnel_hello_transcript,
     tunnel_info_transcript,
 )
@@ -202,6 +203,7 @@ class TunnelManager:
         self._inbound: Dict[str, _InboundTunnelPeer] = {}
         self._jobs: Dict[str, _InboundTunnelJob] = {}
         self._outbound: Dict[str, _OutboundTunnelClient] = {}
+        self._seen_fast_hellos: Dict[Tuple[str, str], float] = {}
 
     @property
     def custom_url(self) -> str:
@@ -446,7 +448,7 @@ class TunnelManager:
 
     def _verify_remote_info(self, base_url: str, expected_fp: str) -> Dict[str, Any]:
         c_nonce = secrets.token_hex(16)
-        status, _, raw = self._http_raw(f'{base_url}/api/info?nonce={c_nonce}', 'GET', timeout=10.0)
+        status, _, raw = self._http_raw(f'{base_url}/api/info?nonce={c_nonce}', 'GET', timeout=15.0)
         if status != 200:
             raise _TunnelHttpError(f'无法连接目标隧道（HTTP {status}）', status)
         info = json.loads(raw.decode('utf-8'))
@@ -494,23 +496,7 @@ class TunnelManager:
         return hdrs
 
     # ---------------- Host Inbound Endpoints (Client -> Host) ----------------
-    def handle_hello(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        nonce = str(body.get('nonce') or '').lower()
-        cid = str(body.get('device_id') or '').strip()
-        cname = str(body.get('device_name') or cid).strip()[:128]
-        cos = str(body.get('os') or 'Unknown').strip()[:64]
-        cfp = str(body.get('fingerprint') or '').lower()
-        cert = str(body.get('certificate') or '')
-        sig = str(body.get('signature') or '')
-        if not ID.fullmatch(cid) or not HEX.fullmatch(cfp) or not cname:
-            raise ValueError('无效的隧道握手信息')
-        if cid == self._state.config.device_id or cfp == self._state.trust.identity.fingerprint:
-            raise ValueError('不能连接本机自己')
-        if not self._state.trust.consume_nonce(nonce):
-            raise _TunnelHttpError('握手挑战已过期，请重试', 401)
-        own_fp = self._state.trust.identity.fingerprint
-        if not Identity.verify(cert, cfp, tunnel_hello_transcript(nonce, own_fp, cid), sig):
-            raise _TunnelHttpError('设备身份签名校验失败', 401)
+    def _register_inbound_peer(self, cid: str, cname: str, cos: str, cfp: str) -> bool:
         with self._lock:
             existing = self._inbound.get(cid)
             if existing is None and len(self._inbound) >= 32:
@@ -521,12 +507,84 @@ class TunnelManager:
                 existing.last_seen = time.monotonic()
             else:
                 self._inbound[cid] = _InboundTunnelPeer(cid, cname, cos, cfp)
+        saved = self._state.trust.get(cid)
+        trusted_by_host = bool(saved and saved.get('fingerprint') == cfp)
         self._state.diag_log.add('tunnel', f'peer connected via HTTPS tunnel: {cname} ({cid[:8]})')
+        return trusted_by_host
+
+    def handle_hello(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        mode = str(body.get('mode') or '').strip().lower()
+        cid = str(body.get('device_id') or '').strip()
+        cname = str(body.get('device_name') or cid).strip()[:128]
+        cos = str(body.get('os') or 'Unknown').strip()[:64]
+        cfp = str(body.get('fingerprint') or '').lower()
+        cert = str(body.get('certificate') or '')
+        sig = str(body.get('signature') or '')
+        if not ID.fullmatch(cid) or not HEX.fullmatch(cfp) or not cname:
+            raise ValueError('无效的隧道握手信息')
+        if cid == self._state.config.device_id or cfp == self._state.trust.identity.fingerprint:
+            raise ValueError('不能连接本机自己')
+        ident = self._state.trust.identity
+        own_fp = ident.fingerprint
+
+        if mode == 'fast':
+            c_nonce = str(body.get('c_nonce') or '').strip().lower()
+            if not _is_valid_client_nonce(c_nonce):
+                raise ValueError('无效的握手随机数')
+            try:
+                ts = int(body.get('ts') or 0)
+            except (TypeError, ValueError):
+                raise ValueError('无效的握手时间戳')
+            if abs(time.time() - ts) > 300:
+                return {
+                    'ok': False,
+                    'status': 409,
+                    'error': '设备时钟偏差超过 5 分钟',
+                    'nonce': self._state.trust.issue(),
+                }
+            if not Identity.verify(cert, cfp, tunnel_fast_hello_transcript(c_nonce, ts, own_fp, cid), sig):
+                raise _TunnelHttpError('设备身份签名校验失败', 401)
+            now_mono = time.monotonic()
+            with self._lock:
+                if len(self._seen_fast_hellos) >= 1024:
+                    cutoff = now_mono - 360.0
+                    for k, seen_at in list(self._seen_fast_hellos.items()):
+                        if seen_at < cutoff:
+                            self._seen_fast_hellos.pop(k, None)
+                    while len(self._seen_fast_hellos) >= 1024:
+                        self._seen_fast_hellos.pop(next(iter(self._seen_fast_hellos)), None)
+                key = (cid, c_nonce)
+                prev_seen = self._seen_fast_hellos.get(key)
+                if prev_seen is not None and (now_mono - prev_seen) <= 360.0:
+                    raise _TunnelHttpError('握手请求已重放，请重试', 401)
+                self._seen_fast_hellos[key] = now_mono
+            trusted_by_host = self._register_inbound_peer(cid, cname, cos, cfp)
+            return {
+                'ok': True,
+                'device_id': self._state.config.device_id,
+                'device_name': self._state.config.device_name,
+                'os': platform.system(),
+                'fingerprint': own_fp,
+                'certificate': ident.certificate,
+                'server_sig': ident.sign(tunnel_info_transcript(c_nonce, self._state.config.device_id, own_fp)),
+                'trusted_by_host': trusted_by_host,
+                'next_nonce': self._state.trust.issue(),
+            }
+
+        nonce = str(body.get('nonce') or '').lower()
+        if not self._state.trust.consume_nonce(nonce):
+            raise _TunnelHttpError('握手挑战已过期，请重试', 401)
+        if not Identity.verify(cert, cfp, tunnel_hello_transcript(nonce, own_fp, cid), sig):
+            raise _TunnelHttpError('设备身份签名校验失败', 401)
+        trusted_by_host = self._register_inbound_peer(cid, cname, cos, cfp)
         return {
             'ok': True,
             'device_id': self._state.config.device_id,
             'device_name': self._state.config.device_name,
+            'os': platform.system(),
             'fingerprint': own_fp,
+            'trusted_by_host': trusted_by_host,
+            'next_nonce': self._state.trust.issue(),
         }
 
     def _prune_inbound_locked(self) -> None:
@@ -543,7 +601,7 @@ class TunnelManager:
         with self._lock:
             peer = self._inbound.get(peer_id)
         if peer is None:
-            return {'ok': True, 'events': []}
+            return {'ok': True, 'events': [], 'next_nonce': self._state.trust.issue()}
         peer.last_seen = time.monotonic()
         wait_bounded = min(max(wait_s, 0.0), 25.0)
         deadline = time.monotonic() + wait_bounded
@@ -556,7 +614,7 @@ class TunnelManager:
             events = list(peer.queue)
             peer.queue.clear()
         peer.last_seen = time.monotonic()
-        return {'ok': True, 'events': events}
+        return {'ok': True, 'events': events, 'next_nonce': self._state.trust.issue()}
 
     def handle_ack(self, peer_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         req_id = str(body.get('req_id') or '')
@@ -576,7 +634,7 @@ class TunnelManager:
                 if waiter is not None:
                     waiter[1][0] = body
                     waiter[0].set()
-        return {'ok': True}
+        return {'ok': True, 'next_nonce': self._state.trust.issue()}
 
     def handle_file_slice(self, peer_id: str, job_id: str, offset: int, length: int) -> bytes:
         if offset < 0 or length <= 0 or length > TUNNEL_CHUNK_MAX:
@@ -745,14 +803,73 @@ class TunnelManager:
         return {'ok': True}
 
     # ---------------- Outbound Client (Desktop -> Remote Host Tunnel) ----------------
+    def _try_fast_hello(self, base_url: str, expected_fp: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        c_nonce = secrets.token_hex(16)
+        ts = int(time.time())
+        cfg = self._state.config
+        ident = self._state.trust.identity
+        sig = ident.sign(tunnel_fast_hello_transcript(c_nonce, ts, expected_fp, cfg.device_id))
+        payload = json.dumps({
+            'mode': 'fast',
+            'c_nonce': c_nonce,
+            'ts': ts,
+            'device_id': cfg.device_id,
+            'device_name': cfg.device_name,
+            'os': platform.system(),
+            'fingerprint': ident.fingerprint,
+            'certificate': ident.certificate,
+            'signature': sig,
+        }, ensure_ascii=False).encode('utf-8')
+        status, _, raw = self._http_raw(
+            f'{base_url}/api/tunnel/hello',
+            'POST',
+            {'Content-Type': 'application/json; charset=utf-8', 'Content-Length': str(len(payload))},
+            payload,
+            timeout=15.0,
+        )
+        data: Dict[str, Any] = {}
+        try:
+            data = json.loads(raw.decode('utf-8')) if raw else {}
+        except Exception:
+            data = {}
+        if status in (400, 401, 409):
+            fallback_nonce = str(data.get('nonce') or '').lower()
+            return None, (fallback_nonce if HEX.fullmatch(fallback_nonce) else '')
+        if status != 200 or not data.get('ok'):
+            raise _TunnelHttpError(str(data.get('error') or f'隧道握手失败（HTTP {status}）'), status)
+        pid = str(data.get('device_id') or '')
+        fp = str(data.get('fingerprint') or '').lower()
+        cert = str(data.get('certificate') or '')
+        server_sig = str(data.get('server_sig') or '')
+        if not ID.fullmatch(pid) or fp != expected_fp:
+            raise PairError('目标隧道设备指纹与链接不一致，已中止连接')
+        if pid == cfg.device_id or fp == ident.fingerprint:
+            raise ValueError('不能连接本机自己')
+        if not cert or not server_sig or not Identity.verify(cert, expected_fp, tunnel_info_transcript(c_nonce, pid, expected_fp), server_sig):
+            raise PairError('目标隧道设备签名校验失败，请确认对方为新版 LanDrop')
+        return data, ''
+
     def connect_remote(self, raw_link: str, *, allow_localhost_http: bool = False) -> Dict[str, Any]:
         base_url, expected_fp = parse_tunnel_link(raw_link, allow_localhost_http=allow_localhost_http)
-        info = self._verify_remote_info(base_url, expected_fp)
+        info: Optional[Dict[str, Any]] = None
+        if expected_fp:
+            fast_res, fallback_nonce = self._try_fast_hello(base_url, expected_fp)
+            if fast_res is not None:
+                info = fast_res
+            else:
+                info_res = self._verify_remote_info(base_url, expected_fp)
+                pre_nonce = fallback_nonce or str(info_res.get('challenge_nonce') or '').lower()
+                self._send_hello(base_url, str(info_res['fingerprint']).lower(), pre_nonce=pre_nonce if HEX.fullmatch(pre_nonce) else '')
+                info = info_res
+        else:
+            info_res = self._verify_remote_info(base_url, expected_fp)
+            pre_nonce = str(info_res.get('challenge_nonce') or '').lower()
+            self._send_hello(base_url, str(info_res['fingerprint']).lower(), pre_nonce=pre_nonce if HEX.fullmatch(pre_nonce) else '')
+            info = info_res
         pid = str(info['device_id'])
         pname = str(info.get('device_name') or pid)
         pos = str(info.get('os') or 'Unknown')
         pfp = str(info['fingerprint']).lower()
-        self._send_hello(base_url, pfp)
 
         client = _OutboundTunnelClient(pid, pname, pos, pfp, base_url)
         with self._lock:
@@ -766,8 +883,8 @@ class TunnelManager:
         self._state.diag_log.add('tunnel', f'connected to remote HTTPS tunnel: {pname} ({pid[:8]})')
         return {'ok': True, 'peer': self.get_peer(pid), 'status': self.status()}
 
-    def _send_hello(self, base_url: str, server_fp: str) -> None:
-        nonce = self._fetch_verified_challenge(base_url, server_fp)
+    def _send_hello(self, base_url: str, server_fp: str, pre_nonce: str = '') -> None:
+        nonce = pre_nonce if HEX.fullmatch(pre_nonce or '') else self._fetch_verified_challenge(base_url, server_fp)
         cfg = self._state.config
         ident = self._state.trust.identity
         sig = ident.sign(tunnel_hello_transcript(nonce, server_fp, cfg.device_id))
@@ -785,7 +902,7 @@ class TunnelManager:
             'POST',
             {'Content-Type': 'application/json; charset=utf-8', 'Content-Length': str(len(payload))},
             payload,
-            timeout=10.0,
+            timeout=15.0,
         )
         if status != 200:
             msg = f'隧道握手失败（HTTP {status}）'

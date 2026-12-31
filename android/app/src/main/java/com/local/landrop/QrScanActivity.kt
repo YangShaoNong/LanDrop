@@ -83,6 +83,7 @@ class QrScanActivity : AppCompatActivity() {
         val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java)
         hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
         hints[DecodeHintType.CHARACTER_SET] = "UTF-8"
+        hints[DecodeHintType.TRY_HARDER] = true
         setHints(hints)
     }
 
@@ -281,7 +282,7 @@ class QrScanActivity : AppCompatActivity() {
                 val resSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(1280, 720),
+                            Size(1920, 1080),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                         ),
                     )
@@ -353,19 +354,39 @@ class QrScanActivity : AppCompatActivity() {
                 height,
                 false,
             )
+            val frameMod = frameCount++ % 3
             var decoded: String? = null
-            try {
-                decoded = liveReader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
-            } catch (_: NotFoundException) {
-                if ((frameCount++ and 1) == 1) {
-                    try {
-                        liveReader.reset()
-                        decoded = liveReader.decodeWithState(BinaryBitmap(HybridBinarizer(source.invert()))).text
-                    } catch (_: NotFoundException) {
-                    }
+            val tryDecode: (BinaryBitmap) -> String? = { bmp ->
+                try {
+                    liveReader.decodeWithState(bmp).text
+                } catch (_: NotFoundException) {
+                    null
+                } finally {
+                    liveReader.reset()
                 }
-            } finally {
-                liveReader.reset()
+            }
+            decoded = tryDecode(BinaryBitmap(HybridBinarizer(source)))
+            if (decoded == null) {
+                decoded = tryDecode(BinaryBitmap(GlobalHistogramBinarizer(source)))
+            }
+            if (decoded == null && frameMod == 1) {
+                val cropW = (width * 0.68f).toInt().coerceAtLeast(1)
+                val cropH = (height * 0.68f).toInt().coerceAtLeast(1)
+                val cropL = (width - cropW) / 2
+                val cropT = (height - cropH) / 2
+                val cropped = PlanarYUVLuminanceSource(
+                    reusableYBuffer,
+                    width,
+                    height,
+                    cropL,
+                    cropT,
+                    cropW,
+                    cropH,
+                    false,
+                )
+                decoded = tryDecode(BinaryBitmap(HybridBinarizer(cropped)))
+            } else if (decoded == null && frameMod == 2) {
+                decoded = tryDecode(BinaryBitmap(HybridBinarizer(source.invert())))
             }
 
             if (!decoded.isNullOrBlank()) {

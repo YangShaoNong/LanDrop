@@ -793,7 +793,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta8"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta9"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -1704,12 +1704,33 @@
         });
       }
 
+      let tunnelConnecting = false;
+      function applyTunnelConnectingUi() {
+        const badge = $("mTunnelBadge");
+        const scanBtn = $("mBtnTunnelScan");
+        const pasteBtn = $("mBtnTunnelPasteConnect");
+        const connBtn = $("mBtnTunnelConnect");
+        if (scanBtn) scanBtn.disabled = tunnelConnecting;
+        if (pasteBtn) pasteBtn.disabled = tunnelConnecting;
+        if (connBtn) {
+          connBtn.disabled = tunnelConnecting;
+          connBtn.textContent = tunnelConnecting ? "连接中…" : "连接";
+        }
+        if (tunnelConnecting && badge) {
+          badge.className = "pill-badge pill-wan";
+          badge.textContent = "正在连接隧道…";
+        }
+      }
+
       function renderWan(state) {
         const tunList = $("mTunnelSessionsList");
         const tunnels = (state && Array.isArray(state.tunnel)) ? state.tunnel : [];
         const badge = $("mTunnelBadge");
         if (badge) {
-          if (tunnels.length > 0) {
+          if (tunnelConnecting) {
+            badge.className = "pill-badge pill-wan";
+            badge.textContent = "正在连接隧道…";
+          } else if (tunnels.length > 0) {
             badge.className = "pill-badge pill-ok";
             badge.textContent = `已连接 ${tunnels.length} 台`;
           } else {
@@ -1717,6 +1738,7 @@
             badge.textContent = "兼容手机代理";
           }
         }
+        applyTunnelConnectingUi();
         if (tunList) {
           tunList.innerHTML = tunnels.length === 0
             ? ""
@@ -2052,7 +2074,10 @@
           const data = typeof ev === "string" ? JSON.parse(ev) : ev;
           if (!data) return;
           if (data.type === "toast" && data.message) toast(data.message);
-          else if (data.type === "openTrust" && data.deviceId) openTrustModal(data.deviceId);
+          else if (data.type === "tunnelConnecting") {
+            tunnelConnecting = String(data.active) === "true" || data.active === true;
+            renderWan(currentState);
+          } else if (data.type === "openTrust" && data.deviceId) openTrustModal(data.deviceId);
           else if (data.type === "manualAdded" && data.deviceId) {
             $("mManualInput").value = "";
             toast(`已添加设备：${data.deviceName || data.deviceId}`);

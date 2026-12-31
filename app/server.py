@@ -296,6 +296,8 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if status == 200 and isinstance(self.connection, ssl.SSLSocket) and getattr(self, "sender", None) is not None:
+            self.send_header("X-LD-Next-Nonce", self.state.trust.issue())
         self.end_headers()
         self.wfile.write(body)
         if not self.close_connection:
@@ -454,6 +456,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                     ident = self.state.trust.identity
                     info['certificate'] = ident.certificate
                     info['server_sig'] = ident.sign(tunnel_info_transcript(c_nonce, cfg.device_id, ident.fingerprint))
+                    info['challenge_nonce'] = self.state.trust.issue()
             self._send_json(info)
             return
 
@@ -736,7 +739,9 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/tunnel/hello":
             try:
-                self._send_json(self.state.tunnel.handle_hello(self._read_json()))
+                res = self.state.tunnel.handle_hello(self._read_json())
+                status = int(res.get("status") or 200) if res.get("ok") is False else 200
+                self._send_json(res, status)
             except Exception as e:
                 status = getattr(e, "status", None)
                 self._send_json({"ok": False, "error": str(e)}, status if isinstance(status, int) else 400)

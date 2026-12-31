@@ -32,8 +32,8 @@ android {
         applicationId = "com.local.landrop"
         minSdk = 29
         targetSdk = 35
-        versionCode = 31
-        versionName = "3.0.3-beta8"
+        versionCode = 32
+        versionName = "3.0.3-beta9"
     }
 
     signingConfigs {
