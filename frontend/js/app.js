@@ -91,7 +91,21 @@ const state = {
   },
   pairingSession: null,
   lastDiag: null,
+  alertedIntegrityIds: new Set(),
 };
+
+function isIntegrityError(msg) {
+  const s = String(msg || "").toLowerCase();
+  return /sha-?256|checksum|hash|integrity|corrupt|mismatch|校验|哈希|不一致|损坏/.test(s);
+}
+
+function showIntegrityAlert(filename, detail) {
+  const modal = $("integrityModal");
+  if (!modal) return;
+  $("integrityDesc").textContent = `后台自动校验发现「${filename || "未知文件"}」的 SHA-256 哈希不一致，文件可能在传输过程中损坏。建议删除该文件并重新传输。`;
+  $("integrityDetail").textContent = String(detail || "SHA-256 校验未通过");
+  modal.classList.add("show");
+}
 
 function esc(str) {
   return String(str ?? "")
@@ -314,12 +328,17 @@ function renderTimeline() {
     const pct = m.size ? Math.min(100, Math.round((m.receivedBytes / m.size) * 100)) : 100;
     const fillCls = m.status === "done" ? "done" : m.status === "paused" ? "paused" : m.status === "error" ? "error" : "";
     const statusLine = m.status === "done"
-      ? `${fmtSize(m.size)} · ${m.skipped ? "对方已有同名文件，已跳过" : "已校验 SHA-256"}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}`
+      ? `${fmtSize(m.size)} · ${m.skipped ? "对方已有同名文件，已跳过" : "已完成 · 已自动校验"}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}`
       : m.status === "paused"
       ? `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)} · 已暂停（可从断点秒续）`
       : m.status === "error"
       ? `传输失败：${esc(m.error || "网络中断")}`
       : `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}${m.etaSec ? ` · 剩余 ${m.etaSec}s` : ""}`;
+
+    if (m.status === "error" && isIntegrityError(m.error) && !state.alertedIntegrityIds.has(m.id)) {
+      state.alertedIntegrityIds.add(m.id);
+      showIntegrityAlert(m.filename, m.error);
+    }
 
     const actionBtns = m.status === "uploading"
       ? `${!m.legacy ? `<button class="btn btn-secondary btn-sm" data-act="pause" data-id="${esc(m.id)}">暂停</button>` : ""}
@@ -346,10 +365,7 @@ function renderTimeline() {
           <div class="progress-track">
             <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
           </div>
-          <div class="file-card-actions">
-            <span>SHA-256: ${esc(m.sha256 || "计算中")}</span>
-            <div style="display:flex;gap:6px">${actionBtns}</div>
-          </div>
+          ${actionBtns.trim() ? `<div class="file-card-actions" style="justify-content:flex-end"><div style="display:flex;gap:6px">${actionBtns}</div></div>` : ""}
         </div>
         <div class="msg-meta">${metaLabel}</div>
       </div>
@@ -792,7 +808,11 @@ function renderShared() {
             toast(`已拉取并校验 SHA-256：${item.name}`);
             renderTimeline();
           } catch (err) {
-            toast(`拉取失败：${err.message}`);
+            if (isIntegrityError(err.message)) {
+              showIntegrityAlert(item.name, err.message);
+            } else {
+              toast(`拉取失败：${err.message}`);
+            }
           }
         }
       }
@@ -992,7 +1012,11 @@ async function handleFilesUpload(fileList) {
         if (state.view === "transfer") renderTimeline();
       });
     } catch (err) {
-      toast(`${f.name} 发送失败：${err.message}`);
+      if (isIntegrityError(err.message)) {
+        showIntegrityAlert(f.name, err.message);
+      } else {
+        toast(`${f.name} 发送失败：${err.message}`);
+      }
     }
   }
   renderTimeline();
@@ -1135,6 +1159,30 @@ function bindEvents() {
   $("btnOpenPairSelf").addEventListener("click", () => openPairModal(true));
   $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("show"));
   $("btnCancelPair").addEventListener("click", () => $("pairModal").classList.remove("show"));
+  $("btnCloseIntegrity")?.addEventListener("click", () => $("integrityModal").classList.remove("show"));
+  $("btnOkIntegrity")?.addEventListener("click", () => $("integrityModal").classList.remove("show"));
+
+  // Integrated macOS native window dragging & double-click zoom (DSH-style titlebar)
+  const macBridge = window.webkit?.messageHandlers?.landropWindow;
+  if (macBridge) {
+    const isInteractive = (el) => !!el?.closest("button, a, input, select, textarea, [role='button']");
+    const bindMacDrag = (el, topOnlyPx = 0) => {
+      if (!el) return;
+      el.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || isInteractive(e.target)) return;
+        if (topOnlyPx > 0 && e.clientY > topOnlyPx) return;
+        macBridge.postMessage("drag");
+      });
+      el.addEventListener("dblclick", (e) => {
+        if (isInteractive(e.target)) return;
+        if (topOnlyPx > 0 && e.clientY > topOnlyPx) return;
+        macBridge.postMessage("zoom");
+      });
+    };
+    bindMacDrag(document.querySelector(".sidebar"), 46);
+    bindMacDrag(document.querySelector(".brand-bar"));
+    bindMacDrag(document.querySelector(".main-header"));
+  }
   $("btnConfirmTrust").addEventListener("click", async () => {
     const session = state.pairingSession;
     const peer = session?.peer || selectedPeer();

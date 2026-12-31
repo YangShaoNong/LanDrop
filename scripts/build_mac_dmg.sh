@@ -6,14 +6,17 @@ DIST="$ROOT/dist"
 BUILD="$ROOT/build/mac"
 APP="$BUILD/LanDrop.app"
 DMG_STAGE="$BUILD/dmg_stage"
-DMG_OUT="$DIST/LanDrop-macOS.dmg"
+VERSION="3.0.2-beta3"
+BUILD_NUM="16"
+DMG_DIR="$DIST/v$VERSION"
+DMG_OUT="$DMG_DIR/LanDrop-macOS-$VERSION.dmg"
 
 for dir in "$ROOT/build" "$BUILD" "$DIST" "$ROOT/app" "$ROOT/app/web" "$ROOT/assets"; do
   [[ ! -L "$dir" ]] || { echo "拒绝使用符号链接目录：$dir" >&2; exit 1; }
 done
 [[ ! -L "$DMG_OUT" ]] || { echo "拒绝覆盖符号链接：$DMG_OUT" >&2; exit 1; }
 rm -rf -- "$APP" "$DMG_STAGE"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/backend" "$DIST" "$DMG_STAGE"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/backend" "$DIST" "$DMG_DIR" "$DMG_STAGE"
 
 echo "[1/4] 编译原生 macOS GUI (Swift + WKWebView)..."
 swiftc \
@@ -52,9 +55,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.0.1</string>
+  <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>13</string>
+  <string>${BUILD_NUM}</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>

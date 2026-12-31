@@ -1,7 +1,7 @@
 import Cocoa
 import WebKit
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var webView: WKWebView!
     var backendProcess: Process?
@@ -23,18 +23,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
 
         window = NSWindow(
             contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        window.title = "LanDrop · 局域网快传"
-        window.minSize = NSSize(width: 720, height: 500)
+        window.title = "LanDrop"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.minSize = NSSize(width: 760, height: 520)
         window.delegate = self
         window.center()
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.mediaTypesRequiringUserActionForPlayback = []
+        let shellScript = WKUserScript(
+            source: "document.documentElement.dataset.shell = 'macos';",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        config.userContentController.addUserScript(shellScript)
+        config.userContentController.add(self, name: "landropWindow")
 
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
@@ -170,11 +180,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         let healthURL = URL(string: "http://127.0.0.1:\(port)/api/info")!
         var request = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let expectedVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "3.0.2-beta3"
         let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
             guard let self = self else { return }
             if let http = response as? HTTPURLResponse, http.statusCode == 200,
                let data = data, let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               http.url == healthURL, info["version"] as? String == "3.0.1", info["device_id"] != nil,
+               http.url == healthURL, info["version"] as? String == expectedVersion, info["device_id"] != nil,
                info["http_port"] as? Int == self.port, self.backendProcess?.isRunning == true,
                info["pid"] as? Int32 == self.backendProcess?.processIdentifier {
                 DispatchQueue.main.async {
@@ -220,6 +231,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
                 completionHandler(panel.urls)
             } else {
                 completionHandler(nil)
+            }
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "landropWindow", let action = message.body as? String else { return }
+        DispatchQueue.main.async {
+            if action == "drag", let event = NSApp.currentEvent {
+                self.window.performDrag(with: event)
+            } else if action == "zoom" {
+                self.window.performZoom(nil)
             }
         }
     }

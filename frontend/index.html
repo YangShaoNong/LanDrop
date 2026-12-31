@@ -375,6 +375,23 @@
     </div>
   </div>
 
+  <!-- Integrity Mismatch Alert Modal -->
+  <div class="modal-backdrop" id="integrityModal">
+    <div class="modal-card">
+      <div class="panel-title" style="margin:0">
+        <span style="color:var(--danger)">文件完整性校验未通过</span>
+        <button class="icon-btn" id="btnCloseIntegrity">✕</button>
+      </div>
+      <div style="font-size:13px;color:var(--text-primary);line-height:1.55" id="integrityDesc">
+        后台自动 SHA-256 校验发现文件哈希不一致，文件可能在传输过程中损坏。建议删除该文件并重新传输。
+      </div>
+      <div class="fp-box" id="integrityDetail" style="font-size:12px"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button class="btn btn-primary" id="btnOkIntegrity">我知道了</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script type="module" src="js/app.js"></script>
