@@ -299,9 +299,11 @@ function renderPeers() {
   list.innerHTML = api.peers.map(p => {
     const selected = p.device_id === state.selectedPeerId ? "selected" : "";
     const dotCls = !p.online ? "offline" : (p.mode === "wan" ? "wan" : "");
-    const tag = p.trusted
-      ? `<span class="trust-tag pill-ok">已信任</span>`
-      : `<span class="trust-tag pill-warn">待核对</span>`;
+    const tag = p.fingerprintChanged
+      ? `<span class="trust-tag pill-danger">指纹已变</span>`
+      : p.trusted
+        ? `<span class="trust-tag pill-ok">已信任</span>`
+        : `<span class="trust-tag pill-warn">待核对</span>`;
     return `
       <button class="device-card ${selected}" data-peer-id="${esc(p.device_id)}">
         <div class="device-avatar">
@@ -365,10 +367,18 @@ function renderHeader() {
   $("headerAvatar").innerHTML = osIcon(peer.os);
   $("headerTitle").textContent = peer.device_name;
   const linkMode = peer.mode === "wan" ? "跨公网 P2P 加密" : "局域网直连 · TLS 1.3";
-  const trustText = peer.trusted ? "已信任" : "未配对（需核对指纹）";
+  const trustText = peer.fingerprintChanged
+    ? "指纹已变更（需先撤销旧信任）"
+    : peer.trusted
+      ? "已信任"
+      : "未配对（需核对指纹）";
   const addr = peer.port && peer.mode !== "wan" ? `${peer.ip}:${peer.port}` : (peer.ip || "");
   $("headerSub").textContent = `${addr} · ${linkMode} · ${trustText}`;
-  $("btnVerifyPeer").textContent = peer.trusted ? "核对指纹" : "立即配对";
+  $("btnVerifyPeer").textContent = peer.fingerprintChanged
+    ? "重新配对"
+    : peer.trusted
+      ? "核对指纹"
+      : "立即配对";
 }
 
 function renderTimeline() {
@@ -1003,12 +1013,23 @@ async function refreshDiagnostics() {
   });
 }
 
+let pairModalSeq = 0;
+
 async function openPairModal(selfOnly = false) {
+  const reqSeq = ++pairModalSeq;
   const peer = selectedPeer();
   $("modalOwnFp").textContent = api.me.fingerprint || "—";
   const confirmBtn = $("btnConfirmTrust");
+  const revokeBtn = $("btnRevokeInModal");
   const desc = $("pairDesc");
   state.pairingSession = null;
+  desc.className = "pair-alert";
+  confirmBtn.textContent = "确认指纹一致并信任";
+  confirmBtn.disabled = false;
+  if (revokeBtn) {
+    revokeBtn.style.display = "none";
+    revokeBtn.disabled = false;
+  }
 
   if (selfOnly || !peer) {
     $("modalRemoteFp").textContent = peer ? (peer.fingerprint || "点击「立即配对」获取对方实时证书") : "尚未选择对方设备";
@@ -1018,12 +1039,23 @@ async function openPairModal(selfOnly = false) {
     return;
   }
 
-  confirmBtn.style.display = "";
   if (api.mockMode) {
     $("modalRemoteFp").textContent = peer.fingerprint;
-    desc.textContent = "请确认两端显示的指纹完全一致，确认后该设备将长期免密加密互通。";
-    confirmBtn.disabled = false;
-    state.pairingSession = { peer, fingerprint: peer.fingerprint };
+    if (peer.trusted) {
+      desc.className = "pair-alert ok";
+      desc.textContent = "对方指纹与本机保存记录一致（已信任）。请确保对方也已信任本机。";
+      confirmBtn.style.display = "none";
+      if (revokeBtn) {
+        revokeBtn.style.display = "";
+        revokeBtn.textContent = "撤销信任";
+      }
+      state.pairingSession = { peer, fingerprint: peer.fingerprint, mode: "trusted" };
+    } else {
+      desc.textContent = "请确认两端显示的指纹完全一致，确认后该设备将长期免密加密互通。";
+      confirmBtn.style.display = "";
+      confirmBtn.disabled = false;
+      state.pairingSession = { peer, fingerprint: peer.fingerprint, mode: "trust" };
+    }
     $("pairModal").classList.add("show");
     return;
   }
@@ -1031,27 +1063,50 @@ async function openPairModal(selfOnly = false) {
   // Real backend: inspect live TLS certificate of peer
   $("modalRemoteFp").textContent = "正在读取对方 TLS 1.3 证书…";
   desc.textContent = `正在与 ${peer.device_name} 建立 TLS 握手并校验身份指纹…`;
+  confirmBtn.style.display = "";
   confirmBtn.disabled = true;
+  confirmBtn.textContent = "正在读取证书…";
   $("pairModal").classList.add("show");
 
   try {
     const info = await api.inspectPeer(peer);
+    if (reqSeq !== pairModalSeq) return;
     const formatted = formatFingerprint(info.fingerprint);
     $("modalRemoteFp").textContent = formatted;
     if (info.changed) {
-      desc.textContent = "警告：对方公钥指纹已发生变化！请确认设备是否重置密钥，如需重新信任请先在设置中撤销原信任。";
+      desc.className = "pair-alert danger";
+      desc.textContent = "警告：对方公钥指纹已发生变化（通常是对方重装了软件或重置了密钥）。请当面核对上方指纹，确认安全后先点击「撤销旧信任」，即可重新信任。";
+      confirmBtn.style.display = "none";
       confirmBtn.disabled = true;
+      if (revokeBtn) {
+        revokeBtn.style.display = "";
+        revokeBtn.textContent = "撤销旧信任";
+      }
+      state.pairingSession = { peer, fingerprint: info.fingerprint, mode: "changed" };
     } else if (info.trusted) {
+      desc.className = "pair-alert ok";
       desc.textContent = "对方指纹与本机保存记录一致（已信任）。请确保对方也已信任本机。";
+      confirmBtn.style.display = "none";
       confirmBtn.disabled = true;
+      if (revokeBtn) {
+        revokeBtn.style.display = "";
+        revokeBtn.textContent = "撤销信任";
+      }
+      state.pairingSession = { peer, fingerprint: info.fingerprint, mode: "trusted" };
     } else {
+      desc.className = "pair-alert";
       desc.textContent = "请当面或通过可信渠道逐组比对上方指纹，确认完全一致后点击信任。";
-      state.pairingSession = { peer, fingerprint: info.fingerprint };
+      state.pairingSession = { peer, fingerprint: info.fingerprint, mode: "trust" };
+      confirmBtn.style.display = "";
+      confirmBtn.textContent = "确认指纹一致并信任";
       confirmBtn.disabled = false;
     }
   } catch (err) {
+    if (reqSeq !== pairModalSeq) return;
     $("modalRemoteFp").textContent = "无法读取对方指纹";
+    desc.className = "pair-alert danger";
     desc.textContent = `核对失败：${err.message}`;
+    confirmBtn.style.display = "none";
     confirmBtn.disabled = true;
   }
 }
@@ -1249,8 +1304,14 @@ function bindEvents() {
 
   $("btnVerifyPeer").addEventListener("click", () => openPairModal(false));
   $("btnOpenPairSelf").addEventListener("click", () => openPairModal(true));
-  $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("show"));
-  $("btnCancelPair").addEventListener("click", () => $("pairModal").classList.remove("show"));
+  $("btnClosePair").addEventListener("click", () => {
+    pairModalSeq++;
+    $("pairModal").classList.remove("show");
+  });
+  $("btnCancelPair").addEventListener("click", () => {
+    pairModalSeq++;
+    $("pairModal").classList.remove("show");
+  });
   $("btnCloseIntegrity")?.addEventListener("click", () => $("integrityModal").classList.remove("show"));
   $("btnOkIntegrity")?.addEventListener("click", () => $("integrityModal").classList.remove("show"));
 
@@ -1275,18 +1336,48 @@ function bindEvents() {
     bindMacDrag(document.querySelector(".brand-bar"));
     bindMacDrag(document.querySelector(".main-header"));
   }
+  $("btnRevokeInModal")?.addEventListener("click", async () => {
+    const session = state.pairingSession;
+    const peer = session?.peer || selectedPeer();
+    const revokeBtn = $("btnRevokeInModal");
+    if (!peer || !revokeBtn) return;
+    revokeBtn.disabled = true;
+    try {
+      await api.revokePeer(peer.device_id);
+      renderPeers();
+      renderHeader();
+      renderSettings();
+      if (session?.mode === "changed") {
+        toast("已撤销旧信任，请核对上方新指纹后点击信任");
+        await openPairModal(false);
+      } else {
+        pairModalSeq++;
+        $("pairModal").classList.remove("show");
+        toast("已撤销该设备信任");
+      }
+    } catch (err) {
+      revokeBtn.disabled = false;
+      toast(`撤销失败：${err.message}`);
+    }
+  });
   $("btnConfirmTrust").addEventListener("click", async () => {
     const session = state.pairingSession;
     const peer = session?.peer || selectedPeer();
-    if (!peer) return;
+    const btn = $("btnConfirmTrust");
+    if (!peer || session?.mode !== "trust") return;
+    btn.disabled = true;
+    btn.textContent = "正在保存信任…";
     try {
-      await api.trustPeer(peer, session?.fingerprint || peer.fingerprint);
+      await api.trustPeer(peer, session.fingerprint || peer.fingerprint);
+      pairModalSeq++;
       $("pairModal").classList.remove("show");
       renderPeers();
       renderHeader();
       renderSettings();
       toast("已保存设备公钥指纹，后续自动加密互通");
     } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "确认指纹一致并信任";
       toast(`信任失败：${err.message}`);
     }
   });

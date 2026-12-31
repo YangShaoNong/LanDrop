@@ -224,7 +224,7 @@ export class LanDropAPI {
       device_name: "本机设备",
       ip: "127.0.0.1",
       port: 8765,
-      version: "3.0.2",
+      version: "3.0.3-beta1",
       download_dir: "~/Downloads/LanDrop",
       shared_dir: "~/Downloads/LanDrop/Shared",
       fingerprint: "",
@@ -591,11 +591,9 @@ export class LanDropAPI {
     const map = new Map(this.trusted.map(t => [t.device_id, rawFingerprint(t.fingerprint)]));
     for (const p of this.peers) {
       const saved = map.get(p.device_id);
-      if (saved) {
-        p.trusted = !p.fingerprint || rawFingerprint(p.fingerprint) === saved;
-      } else {
-        p.trusted = false;
-      }
+      const fpRaw = rawFingerprint(p.fingerprint);
+      p.fingerprintChanged = Boolean(saved && fpRaw && fpRaw !== saved);
+      p.trusted = Boolean(saved && !p.fingerprintChanged);
     }
   }
 
@@ -607,15 +605,17 @@ export class LanDropAPI {
     this.peers = rawPeers.map(p => {
       const savedFp = trustMap.get(p.device_id);
       const fpRaw = rawFingerprint(p.fingerprint);
+      const fingerprintChanged = Boolean(savedFp && fpRaw && fpRaw !== savedFp);
       const trusted = typeof p.trusted === "boolean"
-        ? p.trusted
-        : Boolean(savedFp && (!fpRaw || fpRaw === savedFp));
+        ? (p.trusted && !fingerprintChanged)
+        : Boolean(savedFp && !fingerprintChanged);
       const mode = p.mode || (p.source === "wan" ? "wan" : "lan");
       return {
         ...p,
         mode,
         online: p.online !== false,
         trusted,
+        fingerprintChanged,
         fingerprint: p.fingerprint ? formatFingerprint(p.fingerprint) : (savedFp ? formatFingerprint(savedFp) : ""),
         url: p.url || (p.ip ? `https://${p.ip}:${p.port || 8765}` : ""),
       };
@@ -883,6 +883,7 @@ export class LanDropAPI {
   async trustPeer(peer, fingerprint) {
     if (this.mockMode) {
       peer.trusted = true;
+      peer.fingerprintChanged = false;
       if (!this.trusted.some(t => t.device_id === peer.device_id)) {
         this.trusted.push({
           device_id: peer.device_id,
@@ -906,7 +907,10 @@ export class LanDropAPI {
   async revokePeer(deviceId) {
     if (this.mockMode) {
       const p = this.peers.find(x => x.device_id === deviceId);
-      if (p) p.trusted = false;
+      if (p) {
+        p.trusted = false;
+        p.fingerprintChanged = false;
+      }
       this.trusted = this.trusted.filter(t => t.device_id !== deviceId);
       return { ok: true };
     }

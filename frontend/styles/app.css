@@ -409,14 +409,19 @@ button { cursor: pointer; border: none; background: transparent; }
   transition: background 140ms var(--ease), border-color 140ms var(--ease);
   white-space: nowrap;
 }
+.btn:disabled,
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .btn-primary { background: var(--accent); color: var(--text-inverse); border: 1px solid transparent; }
-.btn-primary:hover { background: var(--accent-hover); }
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn-secondary { background: var(--bg-surface-2); color: var(--text-primary); border: 1px solid var(--border-subtle); }
-.btn-secondary:hover { background: var(--bg-surface-hover); border-color: var(--border-strong); }
+.btn-secondary:hover:not(:disabled) { background: var(--bg-surface-hover); border-color: var(--border-strong); }
 .btn-ghost { color: var(--text-secondary); }
-.btn-ghost:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.btn-ghost:hover:not(:disabled) { background: var(--bg-surface-hover); color: var(--text-primary); }
 .btn-danger { background: var(--danger-soft); color: var(--danger); border: 1px solid transparent; }
-.btn-danger:hover { background: #dc2626; color: #fff; }
+.btn-danger:hover:not(:disabled) { background: #dc2626; color: #fff; }
 .btn-sm { padding: 5px 10px; font-size: 12.5px; }
 
 /* Views */
@@ -776,6 +781,28 @@ button { cursor: pointer; border: none; background: transparent; }
   gap: 14px;
 }
 
+.pair-alert {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.pair-alert.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
+  font-weight: 600;
+}
+.pair-alert.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
+  font-weight: 600;
+}
+
 /* Toast */
 .toast {
   position: fixed;
@@ -860,8 +887,8 @@ button { cursor: pointer; border: none; background: transparent; }
 .app-shell .wp-swatch {
   transition: transform 150ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
 }
-.app-shell .btn:active,
-.app-shell .icon-btn:active,
+.app-shell .btn:active:not(:disabled),
+.app-shell .icon-btn:active:not(:disabled),
 .app-shell .device-card:active,
 .app-shell .finder-tile:active,
 .app-shell .wp-swatch:active {
