@@ -188,6 +188,72 @@
       -webkit-backdrop-filter: none !important;
       background-color: var(--cpu-surface);
     }
+
+    /* ===== v3.0.2 Liquid Tab Transitions (GPU-cheap: transform + opacity only) ===== */
+    .phone-tabbar { position: relative; isolation: isolate; }
+    .m-tab { position: relative; z-index: 1; transition: color .25s ease; -webkit-tap-highlight-color: transparent; }
+    .m-tab.active { background: transparent !important; border-color: transparent !important; }
+    .m-tab > span:first-child { display: inline-flex; transition: transform .38s cubic-bezier(.34, 1.56, .64, 1); }
+    .m-tab.active > span:first-child { transform: translateY(-1px) scale(1.12); }
+    .m-tab:active > span:first-child { transform: scale(.9); }
+    .m-tab-lens {
+      position: absolute;
+      z-index: 0;
+      top: 6px;
+      left: 0;
+      height: calc(100% - 12px);
+      width: 0;
+      border-radius: 17px;
+      background: var(--bg-surface-hover);
+      border: 1px solid var(--border-subtle);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45), 0 4px 14px rgba(0, 0, 0, .10);
+      pointer-events: none;
+      transform: translate3d(var(--lens-x, 0px), 0, 0);
+      transition:
+        transform .46s cubic-bezier(.34, 1.32, .64, 1),
+        width .46s cubic-bezier(.34, 1.32, .64, 1);
+    }
+    .m-tab-lens::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      background: radial-gradient(120% 90% at 50% 0%, rgba(255, 255, 255, .38), transparent 62%);
+      opacity: .55;
+      transition: opacity .3s ease;
+    }
+    .m-tab-lens.no-anim { transition: none; }
+    .m-tab-lens.moving { animation: lensStretch .46s cubic-bezier(.3, .7, .4, 1); }
+    .m-tab-lens.moving::after { opacity: 1; }
+    @keyframes lensStretch {
+      0%   { scale: 1 1; }
+      35%  { scale: 1.16 .9; }
+      70%  { scale: .97 1.05; }
+      100% { scale: 1 1; }
+    }
+
+    .m-view.m-enter-fwd  { animation: mViewInFwd  .34s cubic-bezier(.2, .8, .2, 1) both; }
+    .m-view.m-enter-back { animation: mViewInBack .34s cubic-bezier(.2, .8, .2, 1) both; }
+    @keyframes mViewInFwd  { from { opacity: 0; transform: translate3d(22px, 6px, 0) scale(.985); } to { opacity: 1; transform: none; } }
+    @keyframes mViewInBack { from { opacity: 0; transform: translate3d(-22px, 6px, 0) scale(.985); } to { opacity: 1; transform: none; } }
+    .m-view.m-enter-fwd > *, .m-view.m-enter-back > * {
+      animation: mItemRise .42s cubic-bezier(.2, .8, .2, 1) both;
+      animation-delay: calc(min(var(--stagger, 0), 6) * 34ms);
+    }
+    @keyframes mItemRise { from { opacity: 0; transform: translate3d(0, 10px, 0); } to { opacity: 1; transform: none; } }
+    .phone-composer.m-composer-in { animation: mItemRise .3s cubic-bezier(.2, .8, .2, 1) both; }
+
+    /* Narrow-screen modal hardening (Android WebView) */
+    .modal-backdrop { box-sizing: border-box; }
+    .modal-card { box-sizing: border-box; width: 100% !important; max-width: 460px !important; min-width: 0; }
+    .modal-card > *, .modal-card .fp-box { min-width: 0; max-width: 100%; }
+    .modal-card .fp-box { overflow-wrap: anywhere; word-break: break-all; white-space: normal; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .m-tab-lens, .m-tab > span:first-child { transition: none; }
+      .m-tab-lens.moving, .m-view.m-enter-fwd, .m-view.m-enter-back,
+      .m-view.m-enter-fwd > *, .m-view.m-enter-back > *, .phone-composer.m-composer-in { animation: none; }
+    }
   </style>
 </head>
 <body>
@@ -436,10 +502,71 @@
     }
 
     function switchTab(name) {
-      document.querySelectorAll(".m-tab").forEach(t => t.classList.toggle("active", t.dataset.mtab === name));
-      document.querySelectorAll(".m-view").forEach(v => v.classList.toggle("active", v.id === `mview-${name}`));
-      $("mComposer").style.display = name === "transfer" ? "flex" : "none";
+        const order = ["transfer", "devices", "shared", "diag"];
+        const prev = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
+        const scroller = document.getElementById("phoneContent") || document.querySelector(".phone-content");
+        window.__mScroll = window.__mScroll || {};
+        if (scroller && prev !== name) window.__mScroll[prev] = scroller.scrollTop;
+        if (typeof activeTab !== "undefined") activeTab = name;
+        window.__mActiveTab = name;
+        document.querySelectorAll(".m-tab").forEach(t => t.classList.toggle("active", t.dataset.mtab === name));
+        const forward = order.indexOf(name) >= order.indexOf(prev);
+        document.querySelectorAll(".m-view").forEach(v => {
+          const on = v.id === `mview-${name}`;
+          v.classList.toggle("active", on);
+          v.classList.remove("m-enter-fwd", "m-enter-back");
+          if (on && prev !== name) {
+            Array.from(v.children).forEach((c, i) => c.style.setProperty("--stagger", i));
+            void v.offsetWidth;
+            v.classList.add(forward ? "m-enter-fwd" : "m-enter-back");
+            v.addEventListener("animationend", function done(e) {
+              if (e.target !== v) return;
+              v.classList.remove("m-enter-fwd", "m-enter-back");
+              v.removeEventListener("animationend", done);
+            });
+          }
+        });
+        const composer = document.getElementById("mComposer");
+        const showComposer = name === "transfer";
+        if (composer) {
+          const wasHidden = composer.style.display === "none";
+          composer.style.display = showComposer ? "flex" : "none";
+          composer.classList.remove("m-composer-in");
+          if (showComposer && wasHidden) { void composer.offsetWidth; composer.classList.add("m-composer-in"); }
+        }
+        if (scroller && prev !== name) {
+          const saved = window.__mScroll[name];
+          scroller.scrollTop = saved != null ? saved : (name === "transfer" ? scroller.scrollHeight : 0);
+        }
+        moveTabLens(prev !== name);
     }
+
+      /* ---- Liquid glass sliding tab lens ---- */
+      function moveTabLens(animate) {
+        const bar = document.querySelector(".phone-tabbar");
+        if (!bar) return;
+        let lens = bar.querySelector(".m-tab-lens");
+        if (!lens) {
+          lens = document.createElement("span");
+          lens.className = "m-tab-lens no-anim";
+          bar.insertBefore(lens, bar.firstChild);
+        }
+        const active = bar.querySelector(".m-tab.active");
+        if (!active) return;
+        if (!animate) lens.classList.add("no-anim");
+        lens.style.width = active.offsetWidth + "px";
+        lens.style.setProperty("--lens-x", active.offsetLeft + "px");
+        if (animate) {
+          lens.classList.remove("moving");
+          void lens.offsetWidth;
+          lens.classList.add("moving");
+        } else {
+          void lens.offsetWidth;
+          requestAnimationFrame(() => lens.classList.remove("no-anim"));
+        }
+      }
+      window.addEventListener("resize", () => moveTabLens(false));
+      requestAnimationFrame(() => moveTabLens(false));
 
     function selectPeer(id) {
       currentPeerId = id;
