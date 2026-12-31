@@ -251,7 +251,7 @@ button { cursor: pointer; border: none; background: transparent; }
   100% { scale: 1 1; }
 }
 
-.pill-badge { font-size: 11.5px; padding: 2px 8px; border-radius: var(--radius-pill); font-weight: 650; }
+.pill-badge { font-size: 11.5px; padding: 2px 8px; border-radius: var(--radius-pill); font-weight: 650; white-space: nowrap; flex-shrink: 0; display: inline-flex; align-items: center; line-height: 1.4; }
 .pill-ok { background: var(--ok-soft); color: var(--ok); }
 .pill-warn { background: var(--warn-soft); color: var(--warn); }
 .pill-danger { background: var(--danger-soft); color: var(--danger); }
@@ -748,7 +748,8 @@ button { cursor: pointer; border: none; background: transparent; }
   flex-direction: column;
   gap: 6px;
 }
-.diag-item-head { display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 13.5px; }
+.diag-item-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; font-weight: 700; font-size: 13.5px; }
+.diag-item-head > span:first-child { min-width: 0; flex: 1; line-height: 1.4; }
 .diag-detail { font-size: 12.5px; color: var(--text-secondary); line-height: 1.5; user-select: text; }
 .diag-fix { font-size: 12.5px; font-weight: 550; color: var(--text-primary); background: var(--accent-soft); border: 1px solid var(--border-subtle); padding: 7px 10px; border-radius: var(--radius-sm); margin-top: 2px; }
 

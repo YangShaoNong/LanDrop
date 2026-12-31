@@ -153,6 +153,23 @@ class MainActivity : AppCompatActivity() {
         pushStateToWeb()
     }
 
+    private val qrScanLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val qr = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_RESULT)?.trim().orEmpty()
+            if (qr.isNotBlank()) {
+                connectTunnelFromUi(qr)
+            }
+        }
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
+        } else {
+            emitEvent("toast", "未授予相机权限，可在系统设置中开启或使用「剪贴板一键连接」")
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -526,7 +543,7 @@ class MainActivity : AppCompatActivity() {
         val wanDetail = when {
             tunCount > 0 -> "已通过 HTTPS 隧道连接 $tunCount 台跨网设备（兼容代理 VPN）"
             vlanIps.isNotEmpty() -> "检测到虚拟局域网地址（${vlanIps.joinToString("、")}），可直接作为局域网设备互传"
-            else -> "跨网通道待命：在「设备」页粘贴电脑端 HTTPS 隧道链接或添加虚拟内网 IP 即可连接"
+            else -> "跨网通道待命：在「设备」页扫码、粘贴电脑端 HTTPS 隧道链接或添加虚拟内网 IP 即可连接"
         }
         checks.put(
             JSONObject()
@@ -981,6 +998,17 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun connectTunnel(rawLink: String) {
             connectTunnelFromUi(rawLink)
+        }
+
+        @JavascriptInterface
+        fun scanTunnelQr() {
+            runOnUiThread {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    qrScanLauncher.launch(Intent(this@MainActivity, QrScanActivity::class.java))
+                } else {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
         }
 
         @JavascriptInterface
