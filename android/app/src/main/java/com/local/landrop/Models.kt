@@ -13,9 +13,11 @@ data class Peer(
     val fingerprint: String,
     val source: String = "udp",
     val lastSeen: Long = System.currentTimeMillis(),
+    val wanTransport: String = "",
+    val wanRttMs: Int = 0,
 ) {
     // Stable routing label for selection/preferences, never opened as a URL.
-    val url: String get() = "http://$ip:$port"
+    val url: String get() = if (source == "wan") "wan://$deviceId" else "http://$ip:$port"
     internal val endpoint: String get() = "https://$ip:$port"
 }
 
@@ -39,6 +41,7 @@ data class TimelineItem(
     val etaSec: Long = -1L,
     val resumable: Boolean = false,
     val skipped: Boolean = false,
+    val peerId: String = "",
 )
 
 data class SharedFile(

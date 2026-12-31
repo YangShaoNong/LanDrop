@@ -143,39 +143,79 @@
         <div class="page-scroll">
           <div class="panel-card">
             <h3 class="panel-title">
-              <span>跨公网免配置互传</span>
-              <span class="pill-badge pill-wan">P2P 打洞 + 密文中继</span>
+              <span>零服务器 P2P 直连（无需中继）</span>
+              <span class="pill-badge pill-wan" id="wanNatStatus">未探测网络</span>
             </h3>
-            <p class="panel-desc">不在同一个局域网时，可通过一次性口令建立端到端加密通道（优先 P2P 直连，打洞失败自动走密文中继，中继节点无法解密内容）。</p>
+            <p class="panel-desc">不依赖任何云服务器：通过 STUN / IPv6 探测直连地址，交换一次加密直连口令即可端到端 UDP 直传（IPv6 或开放 NAT 一步直连，双侧圆锥 NAT 粘贴回复口令即可打洞）。</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+              <button class="btn btn-secondary btn-sm" id="btnProbeWan">重新探测 NAT / IPv6</button>
+              <button class="btn btn-primary btn-sm" id="btnGenP2PInvite">生成直连口令</button>
+              <span style="font-size:12px;color:var(--text-secondary);align-self:center" id="wanEndpointsHint"></span>
+            </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
               <div class="diag-item">
                 <div class="diag-item-head">
-                  <span>本机跨网连接码</span>
-                  <button class="btn btn-ghost btn-sm" id="btnCopyWanCode">复制</button>
+                  <span>本机 P2P 直连口令</span>
+                  <button class="btn btn-ghost btn-sm" id="btnCopyP2PTicket">复制</button>
                 </div>
-                <div class="fp-box" id="wanMyCode" style="font-size:16px;font-weight:700;text-align:center;letter-spacing:0.12em">LD-7492-K8M3</div>
-                <div class="diag-detail">有效期 10 分钟 · 仅已信任设备可免核对直连，新设备需确认指纹。</div>
+                <div class="fp-box" id="wanP2PMyTicket" style="font-size:11.5px;max-height:84px;overflow-y:auto;word-break:break-all">点击上方「生成直连口令」生成一次性 LDP2P 口令</div>
+                <div class="diag-detail">通过微信 / QQ / 邮件发给对方即可，口令仅含公钥与临时打洞地址，不含明文密钥。</div>
               </div>
               <div class="diag-item">
-                <div class="diag-item-head"><span>连接远端设备</span></div>
+                <div class="diag-item-head"><span>粘贴对方口令（或回复口令）</span></div>
                 <div class="input-row">
-                  <input class="text-input" id="wanTargetCode" placeholder="输入对方连接码（如 LD-XXXX-XXXX）">
-                  <button class="btn btn-primary" id="btnConnectWan">连接</button>
+                  <input class="text-input" id="wanP2PPeerTicket" placeholder="粘贴 LDP2P-... 口令">
+                  <button class="btn btn-primary" id="btnConnectP2P">开始直连</button>
                 </div>
-                <div class="diag-detail">支持跨 Wi-Fi、4G/5G 手机热点与不同城市的电脑互传。</div>
+                <div id="wanP2PReplyWrap" style="display:none;margin-top:8px">
+                  <div class="diag-item-head" style="margin-bottom:4px">
+                    <span style="font-size:12px">若对方也在 NAT 后，请将下方回复口令发回对方</span>
+                    <button class="btn btn-ghost btn-sm" id="btnCopyP2PReply">复制回复</button>
+                  </div>
+                  <div class="fp-box" id="wanP2PReplyTicket" style="font-size:11.5px;max-height:70px;overflow-y:auto;word-break:break-all"></div>
+                </div>
               </div>
             </div>
           </div>
 
           <div class="panel-card">
             <h3 class="panel-title">
-              <span>信令与中继节点</span>
-              <span class="pill-badge pill-ok" id="wanNodeStatus">公共节点已就绪 · 38ms</span>
+              <span>一键短口令（自动 P2P + 密文中继回退）</span>
+              <span class="pill-badge pill-neutral" id="wanNodeStatus">未配置中继</span>
             </h3>
-            <p class="panel-desc">默认使用内置公共加密中继，也可随时替换为你自己的轻量中继节点地址。</p>
-            <div class="input-row">
-              <input class="text-input" id="wanRelayUrl" value="wss://relay.landrop.local (默认公共节点 / 可替换)">
-              <button class="btn btn-secondary" id="btnTestRelay">测速连通</button>
+            <p class="panel-desc">配置可选的零知识中继节点后，只需输入 8 位短口令即可自动尝试 UDP 打洞，失败自动无缝回退至 AES-256-GCM 二进制密文中继（中继无法解密内容）。</p>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:12px">
+              <div class="diag-item">
+                <div class="diag-item-head">
+                  <span>本机跨网短口令</span>
+                  <button class="btn btn-ghost btn-sm" id="btnCopyWanCode">复制</button>
+                </div>
+                <div class="fp-box" id="wanMyCode" style="font-size:16px;font-weight:700;text-align:center;letter-spacing:0.12em">LD-7492-K8M3</div>
+                <div class="diag-detail">有效期 10 分钟 · 双击刷新。仅已信任设备可直接互传，新设备需核对指纹。</div>
+              </div>
+              <div class="diag-item">
+                <div class="diag-item-head"><span>输入对方短口令连接</span></div>
+                <div class="input-row">
+                  <input class="text-input" id="wanTargetCode" placeholder="输入对方短口令（如 LD-XXXX-XXXX）">
+                  <button class="btn btn-primary" id="btnConnectWan">连接</button>
+                </div>
+                <div class="diag-detail">支持跨 Wi-Fi、4G/5G 手机热点与不同城市设备互传。</div>
+              </div>
+            </div>
+            <div class="input-row" style="flex-wrap:wrap">
+              <input class="text-input" id="wanRelayUrl" placeholder="可选：自建中继地址（如 https://relay.example.com）" style="min-width:240px">
+              <input class="text-input" id="wanRelayToken" type="password" placeholder="可选访问令牌" style="max-width:160px">
+              <button class="btn btn-secondary" id="btnTestRelay">测速保存</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3 class="panel-title">
+              <span>已连接的跨公网会话</span>
+              <span class="pill-badge pill-neutral" id="wanSessionCount">0</span>
+            </h3>
+            <div id="wanSessionsList" style="display:flex;flex-direction:column;gap:8px">
+              <div class="diag-detail">暂无活跃跨公网会话</div>
             </div>
           </div>
         </div>

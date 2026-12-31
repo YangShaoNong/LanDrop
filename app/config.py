@@ -225,6 +225,7 @@ class AppConfig:
     shared_dir: str = field(default_factory=lambda: str(default_shared_dir()))
     shared_roots: List[Dict[str, str]] = field(default_factory=list)
     wan_relay_url: str = ""
+    wan_relay_token: str = ""
     pin: str = field(default="", repr=False)  # Legacy constructor compatibility only.
     manual_peers: List[str] = field(default_factory=list)  # List of "host:port"
     unpinned_peers: List[str] = field(default_factory=list)  # Trusted device_ids unpinned from sidebar
@@ -263,6 +264,7 @@ class AppConfig:
             "shared_dir": self.shared_dir,
             "shared_roots": list(self.shared_roots),
             "wan_relay_url": self.wan_relay_url,
+            "wan_relay_token": self.wan_relay_token,
             "manual_peers": list(self.manual_peers),
             "unpinned_peers": list(self.unpinned_peers),
         }
@@ -277,6 +279,7 @@ class AppConfig:
             "shared_dir": self.shared_dir,
             "shared_roots": self.all_shared_roots(),
             "wan_relay_url": self.wan_relay_url,
+            "wan_relay_token_set": bool(self.wan_relay_token),
             "secure": True,
             "os": platform.system(),
             "local_ips": get_local_ips(),
@@ -331,6 +334,9 @@ class AppConfig:
         relay_url = raw.get("wan_relay_url", "")
         if relay_url and not valid_text(relay_url, 512):
             raise ValueError("无效的中继节点地址")
+        relay_token = raw.get("wan_relay_token", "")
+        if relay_token and not valid_text(relay_token, 256):
+            raise ValueError("无效的中继访问令牌")
         for key in ("http_port", "discovery_port"):
             if key in raw and (type(raw[key]) is not int or not 1 <= raw[key] <= 65535):
                 raise ValueError(f"无效端口: {key}")
@@ -338,6 +344,7 @@ class AppConfig:
                  "discovery_port", "download_dir", "shared_dir", "manual_peers") if key in raw}
         kwargs["shared_roots"] = cleaned_roots
         kwargs["wan_relay_url"] = str(relay_url or "").strip()
+        kwargs["wan_relay_token"] = str(relay_token or "").strip()
         kwargs["unpinned_peers"] = unpinned_peers
         return cls(**kwargs)
 

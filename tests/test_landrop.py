@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import os
 import sys
 import tempfile
 import threading
+import time
 import ssl
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -853,6 +855,323 @@ class TestLanDropEndToEnd(unittest.TestCase):
             {"direction": "sent", "filename": "b.bin", "size": 10, "peer": "bad", "peer_id": "bad id!"},
         )
         self.assertEqual(rec_bad["entry"]["peer_id"], "")
+
+    def test_21_wan_p2p_zero_server_chat_and_file(self):
+        mac_id = self.mac_cfg.device_id
+        win_id = self.win_cfg.device_id
+        mac_fp = self.mac_state.trust.identity.fingerprint
+        win_fp = self.win_state.trust.identity.fingerprint
+        # Reset trust to test 403 enforcement
+        http_json(f"{self.mac_url}/api/revoke", "POST", {"device_id": win_id})
+        http_json(f"{self.win_url}/api/revoke", "POST", {"device_id": mac_id})
+        try:
+            # 1. Zero-server invite / reply ticket exchange over loopback UDP
+            inv = self.mac_state.wan.create_p2p_invite(run_stun=False)
+            self.assertTrue(inv["ticket"].startswith("LDP2P-"))
+            mac_port4 = self.mac_state.wan._udp.port4
+
+            rep = self.win_state.wan.connect_p2p_ticket(
+                inv["ticket"], run_stun=False, extra_endpoints=[f"127.0.0.1:{mac_port4}"]
+            )
+            self.assertEqual(rep["stage"], "reply")
+            self.assertTrue(rep["reply_ticket"].startswith("LDP2P-"))
+            win_port4 = self.win_state.wan._udp.port4
+
+            fin = self.mac_state.wan.connect_p2p_ticket(
+                rep["reply_ticket"], run_stun=False, extra_endpoints=[f"127.0.0.1:{win_port4}"]
+            )
+            self.assertEqual(fin["stage"], "connecting")
+
+            deadline = time.monotonic() + 5.0
+            mac_peer = win_peer = None
+            while time.monotonic() < deadline:
+                mac_peer = self.mac_state.wan.get_peer(win_id)
+                win_peer = self.win_state.wan.get_peer(mac_id)
+                if mac_peer and win_peer:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(mac_peer)
+            self.assertIsNotNone(win_peer)
+            self.assertEqual(mac_peer["wan_transport"], "p2p")
+            self.assertEqual(win_peer["wan_transport"], "p2p")
+
+            # 2. Untrusted peer must be rejected with 403
+            wan_hdrs = {
+                "X-LD-Target": win_id,
+                "X-LD-Url": f"wan://{win_id}",
+                "X-LD-Expected": win_fp,
+            }
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": "blocked"}, wan_hdrs)
+            self.assertEqual(err.exception.code, 403)
+            err.exception.close()
+
+            # 3. Trust ONLY Mac -> Win first: remote WAN peer must still reject with 403
+            _, mac_tr = http_json(
+                f"{self.mac_url}/api/trust", "POST",
+                {"device_id": win_id, "url": f"wan://{win_id}", "fingerprint": win_fp},
+            )
+            self.assertTrue(mac_tr["trusted"])
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": "one-way-blocked"}, wan_hdrs)
+            self.assertEqual(err.exception.code, 403)
+            err.exception.close()
+
+            # Now trust Win -> Mac as well and verify mutual auth-check returns 200
+            _, win_tr = http_json(
+                f"{self.win_url}/api/trust", "POST",
+                {"device_id": mac_id, "url": f"wan://{mac_id}", "fingerprint": mac_fp},
+            )
+            self.assertTrue(win_tr["trusted"])
+            ac_status, ac_res = http_json(f"{self.mac_url}/api/relay/auth-check", "GET", None, wan_hdrs)
+            self.assertEqual(ac_status, 200)
+            self.assertTrue(ac_res["ok"])
+
+            # 4. E2E encrypted P2P chat message
+            status, sent = http_json(
+                f"{self.mac_url}/api/relay/clipboard", "POST",
+                {"text": "wan-p2p-direct-hello-2026"}, wan_hdrs,
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(sent["ok"])
+            win_msgs = http_json(f"{self.win_url}/api/history")[1]["messages"]
+            self.assertTrue(any(m.get("text") == "wan-p2p-direct-hello-2026" and m.get("peer_id") == mac_id for m in win_msgs))
+
+            # 5. 150 KiB binary file transfer over reliable UDP P2P
+            payload = os.urandom(150 * 1024)
+            sha = hashlib.sha256(payload).hexdigest()
+            _, init_res = http_json(
+                f"{self.mac_url}/api/relay/upload-init", "POST",
+                {"rel_path": "p2p_150k.bin", "size": len(payload), "sha256": sha, "chunk_size": 256 * 1024, "conflict": "overwrite"},
+                wan_hdrs,
+            )
+            self.assertTrue(init_res["ok"])
+            up_hdrs = {
+                **wan_hdrs,
+                "X-LanDrop-Local": "1",
+                "X-Upload-Id": init_res["upload_id"],
+                "X-Chunk-Index": "0",
+                "X-Chunk-SHA256": sha,
+                "Content-Type": "application/octet-stream",
+            }
+            req = urllib.request.Request(f"{self.mac_url}/api/relay/upload-chunk", data=payload, headers=up_hdrs)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                self.assertTrue(json.load(resp)["ok"])
+            _, done_res = http_json(
+                f"{self.mac_url}/api/relay/upload-complete", "POST",
+                {"upload_id": init_res["upload_id"]}, wan_hdrs,
+            )
+            self.assertTrue(done_res["ok"])
+            self.assertEqual(done_res["sha256"], sha)
+            saved = Path(self.win_cfg.download_dir) / "p2p_150k.bin"
+            self.assertEqual(saved.read_bytes(), payload)
+        finally:
+            self.mac_state.wan.disconnect(win_id, notify=False)
+            self.win_state.wan.disconnect(mac_id, notify=False)
+
+    def test_22_wan_relay_auto_fallback_and_resume(self):
+        from relay_server.relay_server import create_relay_server
+
+        mac_id = self.mac_cfg.device_id
+        win_id = self.win_cfg.device_id
+        mac_fp = self.mac_state.trust.identity.fingerprint
+        win_fp = self.win_state.trust.identity.fingerprint
+        http_json(f"{self.mac_url}/api/revoke", "POST", {"device_id": win_id})
+        http_json(f"{self.win_url}/api/revoke", "POST", {"device_id": mac_id})
+
+        relay_srv = create_relay_server("127.0.0.1", 0, token="secret-tok")
+        relay_url = f"http://127.0.0.1:{relay_srv.server_port}"
+        threading.Thread(target=relay_srv.serve_forever, daemon=True).start()
+        try:
+            # 1. Token enforcement on /room/* while /health remains open
+            _, health = http_json(f"{relay_url}/health")
+            self.assertTrue(health["ok"])
+            self.assertTrue(health["auth_required"])
+            self.assertTrue(health["frames"])
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                http_json(f"{relay_url}/room/{'a' * 32}/poll?receiver=x")
+            self.assertEqual(err.exception.code, 401)
+            err.exception.close()
+
+            # 2. Configure both peers with relay + token
+            _, st_mac = http_json(f"{self.mac_url}/api/wan/relay", "POST", {"relay_url": relay_url, "relay_token": "secret-tok"})
+            _, st_win = http_json(f"{self.win_url}/api/wan/relay", "POST", {"relay_url": relay_url, "relay_token": "secret-tok"})
+            self.assertTrue(st_mac["relay_ok"])
+            self.assertTrue(st_win["relay_ok"])
+            self.assertTrue(st_mac["relay_token_set"])
+
+            # 3. Connect via short code with P2P disabled -> automatic fallback to encrypted relay
+            code = st_win["code"]
+            self.mac_state.wan.connect_code(code, p2p_timeout=0.5, disable_p2p=True)
+
+            deadline = time.monotonic() + 8.0
+            mac_peer = win_peer = None
+            while time.monotonic() < deadline:
+                mac_peer = self.mac_state.wan.get_peer(win_id)
+                win_peer = self.win_state.wan.get_peer(mac_id)
+                if mac_peer and win_peer:
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(mac_peer)
+            self.assertIsNotNone(win_peer)
+            self.assertEqual(mac_peer["wan_transport"], "relay")
+            self.assertEqual(win_peer["wan_transport"], "relay")
+
+            # 4. Untrusted rejection (403)
+            wan_hdrs = {
+                "X-LD-Target": win_id,
+                "X-LD-Url": f"wan://{win_id}",
+                "X-LD-Expected": win_fp,
+            }
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": "blocked"}, wan_hdrs)
+            self.assertEqual(err.exception.code, 403)
+            err.exception.close()
+
+            # 5. Trust ONLY Mac -> Win first: remote WAN peer must still reject with 403
+            http_json(
+                f"{self.mac_url}/api/trust", "POST",
+                {"device_id": win_id, "url": f"wan://{win_id}", "fingerprint": win_fp},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": "one-way-blocked"}, wan_hdrs)
+            self.assertEqual(err.exception.code, 403)
+            err.exception.close()
+
+            # Now trust Win -> Mac, check mutual auth-check 200, send secret chat + verify zero plaintext in relay hub
+            http_json(
+                f"{self.win_url}/api/trust", "POST",
+                {"device_id": mac_id, "url": f"wan://{mac_id}", "fingerprint": mac_fp},
+            )
+            ac_status, ac_res = http_json(f"{self.mac_url}/api/relay/auth-check", "GET", None, wan_hdrs)
+            self.assertEqual(ac_status, 200)
+            self.assertTrue(ac_res["ok"])
+            secret_text = "ZERO-KNOWLEDGE-RELAY-SECRET-98765"
+            http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": secret_text}, wan_hdrs)
+            raw_hub = repr(relay_srv.hub._rooms)
+            self.assertNotIn("ZERO-KNOWLEDGE-RELAY-SECRET", raw_hub)
+            win_msgs = http_json(f"{self.win_url}/api/history")[1]["messages"]
+            self.assertTrue(any(m.get("text") == secret_text and m.get("peer_id") == mac_id for m in win_msgs))
+
+            # 6. 600 KiB multi-chunk upload over encrypted binary relay frames
+            chunk_size = 256 * 1024
+            payload = os.urandom(600 * 1024)
+            sha = hashlib.sha256(payload).hexdigest()
+            _, init_res = http_json(
+                f"{self.mac_url}/api/relay/upload-init", "POST",
+                {"rel_path": "relay_600k.bin", "size": len(payload), "sha256": sha, "chunk_size": chunk_size, "conflict": "overwrite"},
+                wan_hdrs,
+            )
+            total_chunks = (len(payload) + chunk_size - 1) // chunk_size
+            for idx in range(total_chunks):
+                part = payload[idx * chunk_size:(idx + 1) * chunk_size]
+                part_sha = hashlib.sha256(part).hexdigest()
+                up_hdrs = {
+                    **wan_hdrs,
+                    "X-LanDrop-Local": "1",
+                    "X-Upload-Id": init_res["upload_id"],
+                    "X-Chunk-Index": str(idx),
+                    "X-Chunk-SHA256": part_sha,
+                    "Content-Type": "application/octet-stream",
+                }
+                req = urllib.request.Request(f"{self.mac_url}/api/relay/upload-chunk", data=part, headers=up_hdrs)
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.assertTrue(json.load(resp)["ok"])
+            _, done_res = http_json(
+                f"{self.mac_url}/api/relay/upload-complete", "POST",
+                {"upload_id": init_res["upload_id"]}, wan_hdrs,
+            )
+            self.assertEqual(done_res["sha256"], sha)
+            saved = Path(self.win_cfg.download_dir) / "relay_600k.bin"
+            self.assertEqual(saved.read_bytes(), payload)
+        finally:
+            self.mac_state.wan.disconnect(win_id, notify=False)
+            self.win_state.wan.disconnect(mac_id, notify=False)
+            http_json(f"{self.mac_url}/api/wan/relay", "POST", {"relay_url": "", "relay_token": ""})
+            http_json(f"{self.win_url}/api/wan/relay", "POST", {"relay_url": "", "relay_token": ""})
+            relay_srv.shutdown()
+            relay_srv.server_close()
+
+    def test_23_wan_p2p_crypto_and_stun_vectors(self):
+        import ipaddress
+        import socket
+        import struct
+        from app import wan_p2p as p2p
+
+        # 1. STUN XOR-MAPPED-ADDRESS IPv4 & IPv6 vectors
+        tx = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
+        req = p2p.build_stun_request(tx)
+        self.assertEqual(len(req), 20)
+        self.assertEqual(req[8:20], tx)
+
+        xport = 45678 ^ (p2p.STUN_MAGIC_COOKIE >> 16)
+        v4_ip = int.from_bytes(socket.inet_aton("203.0.113.42"), "big") ^ p2p.STUN_MAGIC_COOKIE
+        attr_v4 = struct.pack(">HHBBHI", 0x0020, 8, 0, 0x01, xport, v4_ip)
+        resp_v4 = struct.pack(">HHI", 0x0101, len(attr_v4), p2p.STUN_MAGIC_COOKIE) + tx + attr_v4
+        self.assertEqual(p2p.parse_stun_response(resp_v4, tx), ("203.0.113.42", 45678))
+
+        raw_v6 = ipaddress.IPv6Address("2001:db8::42").packed
+        mask_v6 = struct.pack(">I", p2p.STUN_MAGIC_COOKIE) + tx
+        xor_v6 = bytes(a ^ b for a, b in zip(raw_v6, mask_v6))
+        attr_v6 = struct.pack(">HHBBH", 0x0020, 20, 0, 0x02, xport) + xor_v6
+        resp_v6 = struct.pack(">HHI", 0x0101, len(attr_v6), p2p.STUN_MAGIC_COOKIE) + tx + attr_v6
+        self.assertEqual(p2p.parse_stun_response(resp_v6, tx), ("2001:db8::42", 45678))
+
+        # 2. Ticket encode/decode round-trip
+        payload = {
+            "v": 2, "s": "0123456789abcdef", "id": "dev-a", "n": "MacBook",
+            "o": "Darwin", "f": "a" * 64, "k": "pub-key", "e": ["203.0.113.1:5000", "[2001:db8::1]:6000"], "nat": "cone",
+        }
+        ticket = p2p.encode_ticket(payload)
+        self.assertTrue(ticket.startswith("LDP2P-"))
+        self.assertEqual(p2p.decode_ticket(ticket), payload)
+
+        # 3. ENC_DATA / ENC_ACK binary codecs + tamper rejection
+        key = os.urandom(32)
+        sid = p2p.sid_to_bytes("0123456789abcdef")
+        pkt = p2p.pack_enc_data(key, sid, 7, p2p.KIND_FILE_SLICE, b"hello-cipher")
+        self.assertEqual(p2p.unpack_enc_data(key, pkt), (sid, 7, p2p.KIND_FILE_SLICE, b"hello-cipher"))
+        tampered = pkt[:-1] + bytes([pkt[-1] ^ 0xFF])
+        self.assertIsNone(p2p.unpack_enc_data(key, tampered))
+
+        ack = p2p.pack_enc_ack(key, sid, 5, 0b1010)
+        self.assertEqual(p2p.unpack_enc_ack(key, ack), (sid, 5, 0b1010))
+
+        # 4. ReliableChannel out-of-order + packet loss SACK recovery
+        delivered = []
+        tx_pkts = []
+        rx_ack = []
+        drop_once = {1}
+
+        def send_a(p):
+            if p[2] == p2p.TYPE_ENC_DATA:
+                parsed = p2p.unpack_enc_data(key, p)
+                if parsed and parsed[1] in drop_once:
+                    drop_once.remove(parsed[1])
+                    return
+                tx_pkts.append(p)
+
+        def send_b(p):
+            rx_ack.append(p)
+
+        ch_a = p2p.ReliableChannel(key, sid, send_a, lambda k, b: None)
+        ch_b = p2p.ReliableChannel(key, sid, send_b, lambda k, b: delivered.append(b))
+        for i in range(4):
+            ch_a.send(p2p.KIND_CTRL_JSON, f"m{i}".encode())
+        # Deliver 0, 2, 3 (1 was dropped!)
+        for p in tx_pkts:
+            ch_b.on_data_packet(p)
+        self.assertEqual(delivered, [b"m0"])
+        # Feed SACK back to A, then advance clock / retransmit missing seq 1
+        for a in rx_ack:
+            ch_a.on_ack_packet(a)
+        for s, entry in ch_a._inflight.items():
+            entry[1] -= 1.0  # force RTO expiration
+        tx_pkts.clear()
+        ch_a.tick()
+        self.assertEqual(len(tx_pkts), 1)  # only missing seq 1 retransmitted!
+        ch_b.on_data_packet(tx_pkts[0])
+        self.assertEqual(delivered, [b"m0", b"m1", b"m2", b"m3"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

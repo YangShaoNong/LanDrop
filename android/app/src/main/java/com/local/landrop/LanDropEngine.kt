@@ -87,6 +87,8 @@ class LanDropEngine private constructor(private val app: Context) {
     internal val trustStore = TrustStore(prefs)
     private val resolver = app.contentResolver
     val fileStore = FileStore(app)
+    internal lateinit var wan: WanEngine
+        private set
     private val executor = Executors.newFixedThreadPool(4)
     private val lock = Any()
     private val timeline = ArrayList<TimelineItem>()
@@ -219,6 +221,31 @@ class LanDropEngine private constructor(private val app: Context) {
         }
         loadHistory()
         refreshSharedCache(notify = false)
+        wan = WanEngine(
+            context = app,
+            prefs = prefs,
+            deviceId = deviceId,
+            deviceNameProvider = { nameCache },
+            secureLink = secureLink,
+            trustStore = trustStore,
+            fileStore = fileStore,
+            onStateChanged = { bump() },
+            onIncomingText = { peerId, peerName, text ->
+                addItem(
+                    TimelineItem(
+                        id = 0,
+                        type = "text",
+                        direction = "received",
+                        peer = peerName,
+                        peerId = peerId,
+                        text = text,
+                        status = "done",
+                    )
+                )
+            },
+            onIncomingFileEvent = { item -> addItem(item) },
+            conflictPolicyProvider = { conflictPolicy() },
+        )
         executor.execute { runCatching { cleanupExpiredResumableSessions() } }
         resumeNetworking()
     }
@@ -336,6 +363,7 @@ class LanDropEngine private constructor(private val app: Context) {
                 if (tick++ % 4 == 0) runCatching { refreshNetwork() }
             }
         }, 0, 2, java.util.concurrent.TimeUnit.SECONDS)
+        if (::wan.isInitialized) wan.startIfConfigured()
     }
 
     @Synchronized fun pauseNetworking() {
@@ -542,8 +570,16 @@ class LanDropEngine private constructor(private val app: Context) {
 
     private fun livePeers(): List<Peer> {
         val now = SystemClock.elapsedRealtime()
-        return peers.values
-            .filter { now - it.lastSeen <= PEER_TTL }
+        val byId = LinkedHashMap<String, Peer>()
+        for (p in peers.values) {
+            if (now - p.lastSeen <= PEER_TTL) byId[p.deviceId] = p
+        }
+        if (::wan.isInitialized) {
+            for (wp in wan.wanPeers()) {
+                if (!byId.containsKey(wp.deviceId)) byId[wp.deviceId] = wp
+            }
+        }
+        return byId.values
             .sortedWith(compareBy<Peer> { it.deviceName.lowercase(Locale.ROOT) }.thenBy { it.deviceId })
     }
 
@@ -739,6 +775,7 @@ class LanDropEngine private constructor(private val app: Context) {
                     savedUri = o.optString("savedUri", ""),
                     savedPath = o.optString("savedPath", ""),
                     skipped = o.optBoolean("skipped", false),
+                    peerId = o.optString("peerId", ""),
                 )
                 if (item.id > maxId) maxId = item.id
                 timeline.add(item)
@@ -756,7 +793,7 @@ class LanDropEngine private constructor(private val app: Context) {
         .put("total", it.total).put("bytes", it.bytes).put("status", it.status)
         .put("error", it.error).put("timestamp", it.timestamp)
         .put("savedUri", it.savedUri).put("savedPath", it.savedPath)
-        .put("skipped", it.skipped)
+        .put("skipped", it.skipped).put("peerId", it.peerId)
 
     // Bound serialized history even for large clipboard messages. Keep the newest
     // records and replace the file only after every byte was written successfully.
@@ -950,6 +987,15 @@ class LanDropEngine private constructor(private val app: Context) {
     }
 
     fun probeTrust(peer: Peer, callback: (Result<Unit>) -> Unit) {
+        if (peer.source == "wan") {
+            executor.execute {
+                callback(runCatching {
+                    if (!isTrusted(peer)) throw AuthException("请在对方设备核对指纹并信任本机")
+                    wan.authCheck(peer.deviceId)
+                })
+            }
+            return
+        }
         executor.execute {
             callback(runCatching {
                 val conn = authenticated(peer, "GET", "/api/auth-check")
@@ -981,12 +1027,16 @@ class LanDropEngine private constructor(private val app: Context) {
         val item = addItem(
             TimelineItem(
                 id = 0, type = "text", direction = "sent", peer = peer.deviceName,
-                text = clean, status = "active",
+                peerId = peer.deviceId, text = clean, status = "active",
             )
         )
         executor.execute {
             try {
-                postJson(peer, "/api/clipboard", body)
+                if (peer.source == "wan") {
+                    wan.sendText(peer.deviceId, clean)
+                } else {
+                    postJson(peer, "/api/clipboard", body)
+                }
                 updateItem(item.id, persist = true) { it.copy(status = "done") }
             } catch (e: Exception) {
                 updateItem(item.id, persist = true) {
@@ -1406,7 +1456,7 @@ class LanDropEngine private constructor(private val app: Context) {
                     item = addItem(
                         TimelineItem(
                             id = 0, type = "file", direction = "sent", peer = peer.deviceName,
-                            filename = name, total = total.coerceAtLeast(0), bytes = 0, status = "active",
+                            peerId = peer.deviceId, filename = name, total = total.coerceAtLeast(0), bytes = 0, status = "active",
                         )
                     )
                     activeTransfers[item.id] = ctrl
@@ -1438,22 +1488,58 @@ class LanDropEngine private constructor(private val app: Context) {
                     val expected = hash.digest().toHexStringLower()
                     if (generation != epoch) throw IOException("后台传输已暂停")
 
-                    val usedResumable = sendFileResumable(
-                        peer = peer, uri = uri, temp = temp, name = name,
-                        total = total, expectedSha = expected, itemId = item.id,
-                        ctrl = ctrl, epoch = epoch,
-                    )
-                    if (!usedResumable) {
-                        sendFileLegacy(
+                    if (peer.source == "wan") {
+                        val tracker = SpeedTracker(0L)
+                        val skipped = wan.sendFile(
+                            peerId = peer.deviceId,
+                            uri = uri,
+                            name = name,
+                            total = total,
+                            sha256 = expected,
+                            conflict = conflictPolicy(),
+                            onProgress = { sentBytes ->
+                                val (bps, eta) = tracker.update(sentBytes, total)
+                                updateItem(item.id) {
+                                    it.copy(bytes = sentBytes, total = total, speedBps = bps, etaSec = eta, resumable = true)
+                                }
+                            },
+                            isCancelled = { ctrl.cancelled.get() },
+                        )
+                        if (ctrl.cancelled.get()) {
+                            updateItem(item.id, persist = true) {
+                                it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
+                            }
+                        } else {
+                            updateItem(item.id, persist = true) {
+                                it.copy(
+                                    bytes = total,
+                                    total = total,
+                                    status = "done",
+                                    skipped = skipped,
+                                    speedBps = 0L,
+                                    etaSec = -1L,
+                                    resumable = true,
+                                )
+                            }
+                        }
+                    } else {
+                        val usedResumable = sendFileResumable(
                             peer = peer, uri = uri, temp = temp, name = name,
-                            total = total, expected = expected, itemId = item.id,
+                            total = total, expectedSha = expected, itemId = item.id,
                             ctrl = ctrl, epoch = epoch,
                         )
+                        if (!usedResumable) {
+                            sendFileLegacy(
+                                peer = peer, uri = uri, temp = temp, name = name,
+                                total = total, expected = expected, itemId = item.id,
+                                ctrl = ctrl, epoch = epoch,
+                            )
+                        }
                     }
                 } catch (e: Exception) {
                     val existing = item
                     if (ctrl.cancelled.get()) {
-                        sendCancelRemote(peer, ctrl.uploadId.get())
+                        if (peer.source != "wan") sendCancelRemote(peer, ctrl.uploadId.get())
                         if (existing != null) {
                             updateItem(existing.id, persist = true) {
                                 it.copy(status = "cancelled", error = "已取消", speedBps = 0L, etaSec = -1L)
@@ -1469,7 +1555,7 @@ class LanDropEngine private constructor(private val app: Context) {
                             addItem(
                                 TimelineItem(
                                     id = 0, type = "file", direction = "sent", peer = peer.deviceName,
-                                    filename = name,
+                                    peerId = peer.deviceId, filename = name,
                                     status = "error", error = msg,
                                 )
                             )
@@ -1528,7 +1614,7 @@ class LanDropEngine private constructor(private val app: Context) {
         val item = addItem(
             TimelineItem(
                 id = 0, type = "file", direction = "received", peer = peer.deviceName,
-                filename = file.name, total = file.size, bytes = 0, status = "active",
+                peerId = peer.deviceId, filename = file.name, total = file.size, bytes = 0, status = "active",
             )
         )
         executor.execute {

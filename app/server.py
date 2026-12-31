@@ -488,7 +488,11 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/peers":
-            self._send_json({"peers": self.state.discovery.list_peers()})
+            lan_peers = self.state.discovery.list_peers()
+            lan_online_ids = {p["device_id"] for p in lan_peers if p.get("online", True)}
+            wan_peers = [p for p in self.state.wan.list_peers() if p["device_id"] not in lan_online_ids]
+            merged = [p for p in lan_peers if p["device_id"] not in {w["device_id"] for w in wan_peers}] + wan_peers
+            self._send_json({"peers": merged})
             return
 
         if path == "/api/history":
@@ -612,7 +616,38 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/wan/relay":
             try:
                 body = self._read_json()
-                self._send_json(self.state.wan.set_relay_url(str(body.get("relay_url") or "")))
+                token = body.get("relay_token") if "relay_token" in body else None
+                self._send_json(self.state.wan.set_relay_url(str(body.get("relay_url") or ""), token=token))
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/wan/probe":
+            try:
+                self._send_json(self.state.wan.probe_network())
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/wan/p2p/invite":
+            try:
+                self._send_json(self.state.wan.create_p2p_invite())
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/wan/p2p/connect":
+            try:
+                body = self._read_json()
+                self._send_json(self.state.wan.connect_p2p_ticket(str(body.get("ticket") or "")))
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/wan/disconnect":
+            try:
+                body = self._read_json()
+                self._send_json(self.state.wan.disconnect(str(body.get("device_id") or "")))
             except Exception as e:
                 self._send_json({"ok": False, "error": str(e)}, 400)
             return

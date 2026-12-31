@@ -357,6 +357,8 @@ class MainActivity : AppCompatActivity() {
                     .put("os", p.os)
                     .put("fingerprint", p.fingerprint)
                     .put("source", p.source)
+                    .put("wanTransport", p.wanTransport)
+                    .put("wanRttMs", p.wanRttMs)
                     .put("trusted", trusted)
                     .put("fingerprintMismatch", mismatch)
             )
@@ -391,6 +393,7 @@ class MainActivity : AppCompatActivity() {
                     .put("type", item.type)
                     .put("direction", item.direction)
                     .put("peer", item.peer)
+                    .put("peerId", item.peerId)
                     .put("text", item.text)
                     .put("filename", item.filename)
                     .put("total", item.total)
@@ -440,6 +443,7 @@ class MainActivity : AppCompatActivity() {
             .put("trusted", trustedArr)
             .put("timeline", timelineArr)
             .put("shared", sharedArr)
+            .put("wan", engine.wan.statusJson())
             .put("diagnostics", buildDiagnosticsJson(s))
             .toString()
     }
@@ -510,6 +514,32 @@ class MainActivity : AppCompatActivity() {
                     else "未授予通知权限，切到后台时系统可能更快冻结传输服务"
                 )
                 .put("fix", if (notifGranted) "" else "可在系统设置中开启 LanDrop 通知权限；若仅前台使用可忽略此提醒。")
+        )
+
+        // 5. WAN P2P / Relay readiness
+        val wan = engine.wan.statusJson()
+        val wanStunOk = wan.optBoolean("stunOk", false)
+        val wanIpv6Ok = wan.optBoolean("ipv6Ok", false)
+        val wanRelayOk = wan.optBoolean("relayOk", false)
+        val wanSessions = wan.optJSONArray("sessions")?.length() ?: 0
+        val wanReady = wanStunOk || wanIpv6Ok || wanRelayOk || wanSessions > 0
+        val wanDetail = buildString {
+            if (wanSessions > 0) append("活跃会话 $wanSessions 个 · ")
+            append(if (wanStunOk) "STUN 就绪" else "STUN 未探测")
+            if (wanIpv6Ok) append(" · 公网 IPv6 可用")
+            if (wanRelayOk) append(" · 中继已连通")
+        }
+        checks.put(
+            JSONObject()
+                .put("id", "wan")
+                .put("title", "跨公网 P2P / 密文中继")
+                .put("status", if (wanReady) "ok" else "warn")
+                .put("detail", wanDetail)
+                .put(
+                    "fix",
+                    if (wanReady) ""
+                    else "如需跨公网直传，可在「设备」页点击「探测网络」生成 LDP2P 直连口令，或配置 HTTPS 中继节点；仅局域网使用可忽略此提醒。"
+                )
         )
 
         val logsArr = JSONArray()
@@ -597,6 +627,9 @@ class MainActivity : AppCompatActivity() {
                 .put("ip", peer.ip)
                 .put("port", peer.port)
                 .put("os", peer.os)
+                .put("source", peer.source)
+                .put("wanTransport", peer.wanTransport)
+                .put("wanRttMs", peer.wanRttMs)
                 .put("fingerprint", peer.fingerprint)
                 .put("ownFingerprint", s.fingerprint)
                 .put("trusted", trusted)
@@ -699,6 +732,10 @@ class MainActivity : AppCompatActivity() {
                 val peer = engine.selectedPeer()
                 if (peer == null) {
                     pushPeerShared("", emptyList(), "请先选择互传设备")
+                    return@runOnUiThread
+                }
+                if (peer.source == "wan") {
+                    pushPeerShared(peer.deviceId, emptyList(), "跨公网直连暂不支持浏览对方共享箱，请直接在传输页发送文件")
                     return@runOnUiThread
                 }
                 if (!engine.isTrusted(peer)) {
@@ -822,6 +859,126 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setSystemBarStyle(isDark: Boolean) {
             runOnUiThread { applySystemBarAppearance(isDark) }
+        }
+
+        @JavascriptInterface
+        fun probeWan() {
+            Thread({
+                runCatching { engine.wan.probeNetwork() }
+                    .onSuccess { res ->
+                        val nat = res.optString("natType", "unknown")
+                        logDiag("公网探测完成：NAT=$nat")
+                        runOnUiThread {
+                            pushStateToWeb()
+                            emitEvent("toast", if (res.optBoolean("stunOk") || res.optBoolean("ipv6Ok")) "公网探测完成（$nat）" else "未检测到公网出口或 STUN 不可达")
+                        }
+                    }
+                    .onFailure { err ->
+                        emitEvent("toast", "公网探测失败：${friendly(err)}")
+                    }
+            }, "landrop-wan-probe").start()
+        }
+
+        @JavascriptInterface
+        fun createP2PInvite() {
+            Thread({
+                runCatching { engine.wan.createP2PInvite() }
+                    .onSuccess { res ->
+                        val ticket = res.optString("ticket", "")
+                        runOnUiThread {
+                            pushStateToWeb()
+                            emitEvent("wanInvite", "已生成 LDP2P 直连口令", mapOf("ticket" to ticket))
+                        }
+                    }
+                    .onFailure { err ->
+                        emitEvent("toast", "生成直连口令失败：${friendly(err)}")
+                    }
+            }, "landrop-wan-invite").start()
+        }
+
+        @JavascriptInterface
+        fun connectP2PTicket(ticket: String) {
+            Thread({
+                runCatching { engine.wan.connectP2PTicket(ticket) }
+                    .onSuccess { res ->
+                        val stage = res.optString("stage", "")
+                        val replyTicket = res.optString("replyTicket", "")
+                        logDiag("已发起 P2P 直连（stage=$stage）")
+                        runOnUiThread {
+                            pushStateToWeb()
+                            if (replyTicket.isNotBlank()) {
+                                emitEvent("wanReply", "已生成回执口令，请发回给对方完成双向打洞", mapOf("ticket" to replyTicket))
+                            } else {
+                                emitEvent("toast", "正在尝试 UDP 打洞直连…")
+                            }
+                        }
+                    }
+                    .onFailure { err ->
+                        emitEvent("toast", "直连失败：${friendly(err)}")
+                    }
+            }, "landrop-wan-connect").start()
+        }
+
+        @JavascriptInterface
+        fun connectWanCode(code: String) {
+            Thread({
+                runCatching { engine.wan.connectCode(code) }
+                    .onSuccess {
+                        logDiag("已通过短口令发起跨公网连接")
+                        runOnUiThread {
+                            pushStateToWeb()
+                            emitEvent("toast", "正在优先尝试 P2P 直连，超时将自动切换密文中继…")
+                        }
+                    }
+                    .onFailure { err ->
+                        emitEvent("toast", "短口令连接失败：${friendly(err)}")
+                    }
+            }, "landrop-wan-code").start()
+        }
+
+        @JavascriptInterface
+        fun refreshWanCode() {
+            engine.wan.refreshCode()
+            runOnUiThread {
+                pushStateToWeb()
+                emitEvent("toast", "已刷新本机公网短口令")
+            }
+        }
+
+        @JavascriptInterface
+        fun saveWanRelay(url: String, token: String) {
+            Thread({
+                runCatching { engine.wan.saveRelay(url, token.takeIf { it.isNotEmpty() }) }
+                    .onSuccess { res ->
+                        val ok = res.optBoolean("relayOk", false)
+                        val cleaned = res.optString("relayUrl", "")
+                        val msg = when {
+                            cleaned.isBlank() -> "已清除中继节点配置"
+                            ok -> "中继节点已连通（${res.optInt("latencyMs", 0)}ms）"
+                            else -> "中继节点无响应，请检查地址与 TLS"
+                        }
+                        runOnUiThread {
+                            pushStateToWeb()
+                            emitEvent("toast", msg)
+                        }
+                    }
+                    .onFailure { err ->
+                        runOnUiThread {
+                            pushStateToWeb()
+                            emitEvent("toast", "中继保存/测速失败：${friendly(err)}")
+                        }
+                    }
+            }, "landrop-wan-relay").start()
+        }
+
+        @JavascriptInterface
+        fun disconnectWan(deviceId: String) {
+            engine.wan.disconnect(deviceId, notify = true)
+            logDiag("已断开跨公网会话：$deviceId")
+            runOnUiThread {
+                pushStateToWeb()
+                emitEvent("toast", "已断开跨公网连接")
+            }
         }
     }
 
@@ -973,7 +1130,12 @@ class MainActivity : AppCompatActivity() {
         }
         val labels = peers.map {
             val status = if (engine.isTrusted(it)) "本机已信任" else "需核对指纹"
-            "${osIconFor(it.os)}  ${it.deviceName}\n${it.ip}:${it.port} · $status"
+            val addr = if (it.source == "wan") {
+                if (it.wanTransport == "p2p") "P2P 直连" else "密文中继"
+            } else {
+                "${it.ip}:${it.port}"
+            }
+            "${osIconFor(it.os)}  ${it.deviceName}\n$addr · $status"
         }.toTypedArray()
         dialog.setItems(labels) { _, which -> sendSharedIntent(peers[which], uris, text) }.show()
     }

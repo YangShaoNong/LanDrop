@@ -233,7 +233,7 @@ export class LanDropAPI {
       device_name: "本机设备",
       ip: "127.0.0.1",
       port: 8765,
-      version: "3.0.3-beta2",
+      version: "3.0.3-beta3",
       download_dir: "~/Downloads/LanDrop",
       shared_dir: "~/Downloads/LanDrop/Shared",
       fingerprint: "",
@@ -590,6 +590,7 @@ export class LanDropAPI {
     if (cfg.http_port) this.me.port = cfg.http_port;
     if (cfg.ip) this.me.ip = cfg.ip;
     if (cfg.wan_relay_url) this.wanStatus.relay_url = cfg.wan_relay_url;
+    if (typeof cfg.wan_relay_token_set === "boolean") this.wanStatus.relay_token_set = cfg.wan_relay_token_set;
     if (Array.isArray(cfg.unpinned_peers)) {
       this.unpinnedPeers = new Set(cfg.unpinned_peers.filter(x => typeof x === "string"));
     }
@@ -1240,7 +1241,7 @@ export class LanDropAPI {
           filename: file.name,
           size: file.size,
           sha256: digest,
-          chunk_size: this.me.chunk_size || DEFAULT_CHUNK_SIZE,
+          chunk_size: peer.mode === "wan" ? 256 * 1024 : (this.me.chunk_size || DEFAULT_CHUNK_SIZE),
           conflict,
         }),
       });
@@ -1349,7 +1350,8 @@ export class LanDropAPI {
           }
         };
 
-        const workerCount = Math.min(CONCURRENT_CHUNKS, pendingChunks.length);
+        const maxWorkers = peer.mode === "wan" ? 1 : CONCURRENT_CHUNKS;
+        const workerCount = Math.min(maxWorkers, pendingChunks.length);
         if (workerCount > 0) {
           await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
         }
@@ -1572,14 +1574,58 @@ export class LanDropAPI {
     return data;
   }
 
-  async saveWanRelay(relayUrl) {
+  async probeWan() {
     if (this.mockMode) {
-      this.wanStatus.relay_url = relayUrl;
-      this.wanStatus.relay_ok = true;
-      this.wanStatus.latency_ms = 38;
+      this.wanStatus.nat_type = "cone";
+      this.wanStatus.stun_ok = true;
+      this.wanStatus.public_endpoints = ["203.0.113.10:51234"];
       return this.wanStatus;
     }
-    const data = await this._json("/api/wan/relay", { relay_url: relayUrl });
+    const data = await this._json("/api/wan/probe", {});
+    this.wanStatus = { ...this.wanStatus, ...data };
+    return this.wanStatus;
+  }
+
+  async createP2PInvite() {
+    if (this.mockMode) {
+      const ticket = "LDP2P-MOCK-" + Math.random().toString(36).slice(2, 12).toUpperCase();
+      this.wanStatus.last_invite_ticket = ticket;
+      return { ok: true, ticket, nat_type: "cone", endpoints: ["203.0.113.10:51234"] };
+    }
+    const data = await this._json("/api/wan/p2p/invite", {});
+    if (data.status) this.wanStatus = { ...this.wanStatus, ...data.status };
+    return data;
+  }
+
+  async connectP2PTicket(ticket) {
+    if (this.mockMode) {
+      this.addLog("wan: mock P2P ticket punch requested");
+      return { ok: true, stage: "reply", reply_ticket: "LDP2P-REPLY-MOCK" };
+    }
+    const data = await this._json("/api/wan/p2p/connect", { ticket });
+    if (data.status) this.wanStatus = { ...this.wanStatus, ...data.status };
+    await this.getPeers().catch(() => {});
+    return data;
+  }
+
+  async disconnectWan(deviceId) {
+    if (this.mockMode) return { ok: true };
+    const data = await this._json("/api/wan/disconnect", { device_id: deviceId });
+    if (data.status) this.wanStatus = { ...this.wanStatus, ...data.status };
+    await this.getPeers().catch(() => {});
+    return data;
+  }
+
+  async saveWanRelay(relayUrl, relayToken = undefined) {
+    if (this.mockMode) {
+      this.wanStatus.relay_url = relayUrl;
+      this.wanStatus.relay_ok = Boolean(relayUrl);
+      this.wanStatus.latency_ms = relayUrl ? 38 : 0;
+      return this.wanStatus;
+    }
+    const payload = { relay_url: relayUrl };
+    if (relayToken !== undefined && relayToken !== "") payload.relay_token = relayToken;
+    const data = await this._json("/api/wan/relay", payload);
     this.wanStatus = { ...this.wanStatus, ...data };
     return this.wanStatus;
   }

@@ -48,6 +48,10 @@ class LimitedBody:
 
 
 def resolve(state, key, url):
+    if url == f'wan://{key}' and getattr(state, 'wan', None) is not None:
+        wp = state.wan.get_peer(key)
+        if wp and wp.get('online', True):
+            return wp
     for p in state.discovery.list_peers():
         if p['device_id'] == key and p['url'] == url and p.get('online', True):
             return p
@@ -72,10 +76,17 @@ def pair(handler, action):
                     cfg.unpinned_peers = before
         return {'ok': True}
     peer = resolve(state, key, data['url'])
-    info = inspect_endpoint(peer['ip'], peer['port'])
-    if info['device_id'] != key or info.get('http_port') != peer['port']:
-        state.discovery.refresh()
-        raise PairError('此地址的设备已变化，已停止配对，请刷新后重新核对')
+    if peer.get('mode') == 'wan':
+        info = {
+            'device_id': peer['device_id'],
+            'device_name': peer['device_name'],
+            'fingerprint': peer['fingerprint'],
+        }
+    else:
+        info = inspect_endpoint(peer['ip'], peer['port'])
+        if info['device_id'] != key or info.get('http_port') != peer['port']:
+            state.discovery.refresh()
+            raise PairError('此地址的设备已变化，已停止配对，请刷新后重新核对')
     fp = info['fingerprint']
     if action == 'trust':
         if data['fingerprint'] != fp:
@@ -90,6 +101,33 @@ def relay(h, action):
     key = unquote(hdr.get('X-LD-Target', ''))
     peer = resolve(state, key, hdr.get('X-LD-Url'))
     expected = hdr.get('X-LD-Expected')
+    if peer.get('mode') == 'wan':
+        saved = state.trust.get(key)
+        if not saved or saved.get('fingerprint') != expected or peer.get('fingerprint') != expected:
+            raise PairError('设备指纹未信任或已变更，请重新核对指纹')
+        if action in ('shared', 'pull-shared'):
+            raise RelayStatusError('跨公网模式暂不支持浏览对方共享箱，请直接发送文件', 400)
+        if action == 'auth-check':
+            return state.wan.auth_check(key)
+        if action == 'clipboard':
+            text = h._read_json()['text']
+            return state.wan.send_text(key, text)
+        if action == 'upload-init':
+            return state.wan.upload_init(key, h._read_json())
+        if action == 'upload-chunk':
+            chunk_sha = hdr.get('X-Chunk-SHA256', '')
+            size = int(hdr['Content-Length'])
+            upload_id = str(hdr.get('X-Upload-Id') or '')
+            chunk_index = int(hdr.get('X-Chunk-Index') or '-1')
+            if not HEX.fullmatch(chunk_sha) or size < 0 or size > 8 * 1024 * 1024:
+                raise ValueError('无效的分块长度或 SHA-256')
+            raw = LimitedBody(h.rfile, size).read(size)
+            return state.wan.upload_chunk(key, upload_id, chunk_index, raw, chunk_sha)
+        if action == 'upload-complete':
+            return state.wan.upload_complete(key, str(h._read_json().get('upload_id') or ''))
+        if action == 'upload-cancel':
+            return state.wan.upload_cancel(key, str(h._read_json().get('upload_id') or ''))
+        raise RelayStatusError('跨公网模式暂不支持此操作', 400)
     if action == 'pull-shared':
         rel = h._read_json()['rel_path']
         path = '/api/shared/download?path=' + quote(rel)
@@ -172,7 +210,8 @@ def dispatch(handler, path):
     except ssl.SSLError:
         handler._send_json({'error': '加密握手失败，请确保双方已升级至 2.2+，且系统支持 TLS 1.3'}, 502)
     except (KeyError, TypeError, ValueError) as exc:
-        handler._send_json({'error': str(exc)}, 400)
+        status = getattr(exc, 'status', None)
+        handler._send_json({'error': str(exc)}, status if isinstance(status, int) else 400)
     except Exception as exc:
         handler.state.discovery.refresh()
         handler._send_json({'error': f'连接中断，请检查热点或对方地址：{exc}'}, 502)

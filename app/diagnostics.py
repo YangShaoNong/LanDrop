@@ -154,14 +154,31 @@ def collect_diagnostics(state: Any) -> Dict[str, Any]:
     # 6. WAN Relay / P2P
     if getattr(state, 'wan', None) is not None:
         wan_st = state.wan.status()
+        active_sessions = [s for s in wan_st.get('sessions', []) if s.get('transport') in ('p2p', 'relay')]
+        p2p_ready = bool(wan_st.get('stun_ok') or wan_st.get('ipv6_ok'))
+        relay_ok = bool(wan_st.get('relay_ok'))
+        if active_sessions:
+            detail = f"已连接 {len(active_sessions)} 个跨公网加密会话（{'P2P 直连' if any(s.get('transport') == 'p2p' for s in active_sessions) else '密文中继'}）。"
+            st_level = 'ok'
+            fix = ''
+        elif relay_ok:
+            detail = f"中继节点已连通（{wan_st.get('latency_ms', 0)} ms），端到端加密通道就绪。"
+            st_level = 'ok'
+            fix = ''
+        elif p2p_ready:
+            detail = f"零服务器 P2P 直连就绪（NAT: {wan_st.get('nat_type', 'unknown')}），可直接交换 LDP2P 口令。"
+            st_level = 'ok'
+            fix = ''
+        else:
+            detail = '尚未探测 STUN/IPv6 或连接中继节点（局域网传输不受影响）。'
+            st_level = 'warn'
+            fix = '可在「跨公网互传」页面探测网络并生成零服务器 P2P 直连口令，或配置可选密文中继。'
         checks.append({
             'id': 'wan',
             'title': '跨公网 P2P / 密文中继',
-            'status': 'ok' if wan_st.get('relay_ok') else 'warn',
-            'detail': (f"中继节点已连通（{wan_st.get('latency_ms', 0)} ms），端到端加密通道就绪。"
-                       if wan_st.get('relay_ok')
-                       else '未连接公网中继节点（局域网传输不受影响）。'),
-            **({} if wan_st.get('relay_ok') else {'fix': '可在「跨公网互传」页面配置公网或自建密文中继节点地址。'}),
+            'status': st_level,
+            'detail': detail,
+            **({'fix': fix} if fix else {}),
         })
 
     overall = 'error' if any(c['status'] == 'error' for c in checks) else (
