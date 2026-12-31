@@ -562,7 +562,7 @@ class LanDropEngine private constructor(private val app: Context) {
             try {
                 if (!started || epoch != generation || current?.network != wifi?.network) return@execute
                 val uri = URI("https://$key")
-                val info = fetchInfo("https://$key/api/info", if (source == "manual") 3500 else 1800, current)
+                val info = fetchInfo("https://$key/api/info", if (source == "manual") 5000 else 1800, current)
                 val peer = parsePeer(info, uri.host ?: return@execute, source, uri.port)
                 synchronized(this) {
                     if (epoch == generation && current?.network == wifi?.network &&
@@ -672,7 +672,7 @@ class LanDropEngine private constructor(private val app: Context) {
         }
         executor.execute {
             try {
-                val info = fetchInfo("https://$key/api/info", 4500)
+                val info = fetchInfo("https://$key/api/info", 6000)
                 val uri = URI("https://$key")
                 val host = uri.host ?: ""
                 val p = uri.port.takeIf { it > 0 } ?: DEFAULT_HTTP_PORT
@@ -704,18 +704,33 @@ class LanDropEngine private constructor(private val app: Context) {
         }
     }
 
+    private fun isVirtualLanHost(ip: String): Boolean {
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        val b0 = parts[0].toIntOrNull() ?: return false
+        val b1 = parts[1].toIntOrNull() ?: return false
+        return b0 == 100 && b1 in 64..127
+    }
+
     fun virtualLanIps(): List<String> {
         val out = LinkedHashSet<String>()
         runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
                 if (!nif.isUp || nif.isLoopback) return@forEach
-                for (addr in nif.inetAddresses.toList()) {
+                val name = nif.name.lowercase(Locale.ROOT)
+                val isVirtualIf = name.startsWith("tun") || name.startsWith("utun") ||
+                    name.startsWith("tailscale") || name.startsWith("zt") ||
+                    name.startsWith("et") || name.startsWith("wg")
+                for (ia in nif.interfaceAddresses) {
+                    val addr = ia.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val b = addr.address
                         val b0 = b[0].toInt() and 0xFF
                         val b1 = b[1].toInt() and 0xFF
                         if (b0 == 198 && (b1 == 18 || b1 == 19)) continue
-                        if (b0 == 100 && b1 in 64..127) {
+                        val inCgnat = b0 == 100 && b1 in 64..127
+                        val inVlanPrivate = isVirtualIf && addr.isSiteLocalAddress && ia.networkPrefixLength in 1..28
+                        if (inCgnat || inVlanPrivate) {
                             addr.hostAddress?.let { out.add(it) }
                         }
                     }
@@ -1009,9 +1024,10 @@ class LanDropEngine private constructor(private val app: Context) {
         val expected = trustStore.find(peer.deviceId)?.fingerprint
         if (expected == null || expected != peer.fingerprint) throw AuthException("请先核对指纹并信任此设备")
         val challenge = connection("${peer.endpoint}/api/challenge", expected, route)
+        val challengeTimeout = if (peer.source == "manual" || isVirtualLanHost(peer.ip)) 6000 else 3500
         val nonce = try {
-            challenge.connectTimeout = 3500
-            challenge.readTimeout = 3500
+            challenge.connectTimeout = challengeTimeout
+            challenge.readTimeout = challengeTimeout
             challenge.requestMethod = "GET"
             if (challenge.responseCode != 200) throw AuthException("无法获取设备验证请求")
             JSONObject(readStreamText(challenge.inputStream, 4096)).getString("nonce")
@@ -1136,8 +1152,9 @@ class LanDropEngine private constructor(private val app: Context) {
                     val (conn, fromCache) = authenticatedWithMeta(peer, "GET", "/api/auth-check")
                     var failed = false
                     try {
-                        conn.connectTimeout = if (isTunnel) 15_000 else 3500
-                        conn.readTimeout = if (isTunnel) 15_000 else 3500
+                        val lanTimeout = if (peer.source == "manual" || isVirtualLanHost(peer.ip)) 6000 else 3500
+                        conn.connectTimeout = if (isTunnel) 15_000 else lanTimeout
+                        conn.readTimeout = if (isTunnel) 15_000 else lanTimeout
                         val code = conn.responseCode
                         runCatching {
                             readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream, 4096)

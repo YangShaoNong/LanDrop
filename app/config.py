@@ -207,12 +207,16 @@ def get_virtual_lan_ips() -> List[str]:
     system = platform.system()
     if system == "Darwin":
         for block in re.split(r"(?m)(?=^\w+: flags=)", _output("/sbin/ifconfig", "-a")):
+            first_line = block.splitlines()[0] if block else ""
             name = block.partition(":")[0].lower()
             if not name.startswith(("utun", "tailscale", "zt", "et", "tun", "wg")):
                 continue
+            flags_up = "UP" in first_line
             explicit = name.startswith(("tailscale", "zt", "et", "wg"))
-            for ip in re.findall(r"\binet ([\d.]+)\b", block):
-                _add(ip, allow_private=explicit)
+            for ip, peer_ip, mask in re.findall(r"\binet ([\d.]+)(?: --> ([\d.]+))? netmask (0x[\da-fA-F]{8})", block):
+                is_proxy_tun = (mask.lower() == "0xfffffffc") or (bool(peer_ip) and peer_ip == ip)
+                allow_priv = explicit or (flags_up and name.startswith(("utun", "tun")) and not is_proxy_tun)
+                _add(ip, allow_private=allow_priv)
     elif system == "Windows":
         script = r"""
         foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {

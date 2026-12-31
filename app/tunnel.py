@@ -48,12 +48,25 @@ from .transport import (
     tunnel_info_transcript,
 )
 
-TUNNEL_PEER_TTL_S = 50.0
+TUNNEL_PEER_TTL_S = 180.0
 TUNNEL_CHUNK_MAX = 4 * 1024 * 1024
 TUNNEL_OUTBOX_DIR = '.landrop-tunnel-out'
 TUNNEL_INBOX_DIR = '.landrop-tunnel-in'
 _TRY_CF_RE = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com', re.IGNORECASE)
 _CLIENT_NONCE_RE = re.compile(r'^[0-9a-f]{16,64}$')
+_RESERVED_TRY_CF_HOSTS = frozenset({'api.trycloudflare.com', 'www.trycloudflare.com', 'trycloudflare.com'})
+
+
+def _extract_trycloudflare_url(line: str) -> str:
+    for cand in _TRY_CF_RE.findall(line or ''):
+        host = (urllib.parse.urlsplit(cand).hostname or '').lower()
+        if not host or host in _RESERVED_TRY_CF_HOSTS:
+            continue
+        sub = host.removesuffix('.trycloudflare.com')
+        if '-' not in sub:
+            continue
+        return cand.rstrip('/')
+    return ''
 
 
 def _is_valid_client_nonce(val: str) -> bool:
@@ -324,9 +337,9 @@ class TunnelManager:
                 for line in proc.stdout:
                     if self._stop.is_set():
                         break
-                    m = _TRY_CF_RE.search(line)
-                    if m and not found_url:
-                        found_url = m.group(0).rstrip('/')
+                    cand_url = _extract_trycloudflare_url(line)
+                    if cand_url and not found_url:
+                        found_url = cand_url
                         with self._lock:
                             self._tunnel_url = found_url
                             self._tunnel_state = 'running'
@@ -597,11 +610,23 @@ class TunnelManager:
                 self._jobs.pop(jid, None)
                 j.path.unlink(missing_ok=True)
 
-    def handle_poll(self, peer_id: str, wait_s: float = 20.0) -> Dict[str, Any]:
+    def handle_poll(
+        self,
+        peer_id: str,
+        wait_s: float = 20.0,
+        sender_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         with self._lock:
             peer = self._inbound.get(peer_id)
+            if peer is None and sender_info:
+                fp = str(sender_info.get('fingerprint') or '').lower()
+                if HEX.fullmatch(fp):
+                    cname = str(sender_info.get('device_name') or peer_id).strip()[:128]
+                    peer = _InboundTunnelPeer(peer_id, cname, 'Unknown', fp)
+                    self._inbound[peer_id] = peer
+                    self._state.diag_log.add('tunnel', f're-registered peer via HTTPS tunnel poll: {cname} ({peer_id[:8]})')
         if peer is None:
-            return {'ok': True, 'events': [], 'next_nonce': self._state.trust.issue()}
+            return {'ok': True, 'events': []}
         peer.last_seen = time.monotonic()
         wait_bounded = min(max(wait_s, 0.0), 25.0)
         deadline = time.monotonic() + wait_bounded
@@ -614,7 +639,7 @@ class TunnelManager:
             events = list(peer.queue)
             peer.queue.clear()
         peer.last_seen = time.monotonic()
-        return {'ok': True, 'events': events, 'next_nonce': self._state.trust.issue()}
+        return {'ok': True, 'events': events}
 
     def handle_ack(self, peer_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         req_id = str(body.get('req_id') or '')
@@ -634,7 +659,7 @@ class TunnelManager:
                 if waiter is not None:
                     waiter[1][0] = body
                     waiter[0].set()
-        return {'ok': True, 'next_nonce': self._state.trust.issue()}
+        return {'ok': True}
 
     def handle_file_slice(self, peer_id: str, job_id: str, offset: int, length: int) -> bytes:
         if offset < 0 or length <= 0 or length > TUNNEL_CHUNK_MAX:

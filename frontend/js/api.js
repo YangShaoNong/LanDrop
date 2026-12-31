@@ -245,7 +245,7 @@ export class LanDropAPI {
       device_name: "本机设备",
       ip: "127.0.0.1",
       port: 8765,
-      version: "3.0.3-beta9",
+      version: "3.0.3-beta10",
       download_dir: "~/Downloads/LanDrop",
       shared_dir: "~/Downloads/LanDrop/Shared",
       fingerprint: "",

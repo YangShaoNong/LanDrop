@@ -309,7 +309,7 @@ class PeerDiscovery:
             return None
         try:
             announce = advertise and self.config.http_port == DEFAULT_HTTP_PORT
-            data = inspect_endpoint(host, port, timeout=4.0,
+            data = inspect_endpoint(host, port, timeout=5.0,
                                     advertise=self.config.device_id if announce else None)
         except Exception:
             return None  # Offline, incompatible or failed TLS; never retry over HTTP.

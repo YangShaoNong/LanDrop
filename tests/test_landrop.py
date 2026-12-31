@@ -295,7 +295,7 @@ class TestLanDropEndToEnd(unittest.TestCase):
              patch('app.discovery.inspect_endpoint', return_value=info) as check, \
              patch.object(disc._jobs, 'task_done', side_effect=disc._stop_event.set):
             disc._probe_loop()
-            check.assert_called_once_with('192.168.137.130', 8765, timeout=4.0, advertise=None)
+            check.assert_called_once_with('192.168.137.130', 8765, timeout=5.0, advertise=None)
         self.assertEqual(disc.get_peer(key)['ip'], '192.168.137.130')
         self.assertEqual(self.win_state.trust.get(key), {})
         disc._record_peer(info, '192.168.137.132', 'beacon')
@@ -1742,6 +1742,56 @@ class TestLanDropEndToEnd(unittest.TestCase):
                 piggy_nonce = resp.headers.get("X-LD-Next-Nonce", "")
                 resp.read()
             self.assertTrue(HEX.fullmatch(piggy_nonce))
+
+            # 10. Regression assertions for the 4 live-log tunnel bugs (beta10)
+            from app.tunnel import _extract_trycloudflare_url
+            self.assertEqual(_extract_trycloudflare_url("requesting https://api.trycloudflare.com/tunnel"), "")
+            self.assertEqual(_extract_trycloudflare_url("docs at https://www.trycloudflare.com"), "")
+            self.assertEqual(
+                _extract_trycloudflare_url("Your quick Tunnel is https://musical-serve-poultry-pixel.trycloudflare.com"),
+                "https://musical-serve-poultry-pixel.trycloudflare.com",
+            )
+
+            # Evict Win from inbound map and verify trusted GET /api/tunnel/poll auto-re-registers it
+            with self.mac_state.tunnel._lock:
+                self.mac_state.tunnel._inbound.pop(win_id, None)
+            self.assertIsNone(self.mac_state.tunnel.get_peer(win_id))
+            sig_poll = win_ident.sign(transport.proof(mac_fp, win_id, piggy_nonce, "GET", "/api/tunnel/poll"))
+            req_poll = urllib.request.Request(
+                f"https://127.0.0.1:{mac_port}/api/tunnel/poll?wait=0.1",
+                headers={
+                    "X-LD-Id": win_id,
+                    "X-LD-Cert": win_ident.certificate,
+                    "X-LD-Nonce": piggy_nonce,
+                    "X-LD-Signature": sig_poll,
+                },
+            )
+            with opener.open(req_poll, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                poll_json = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(HEX.fullmatch(resp.headers.get("X-LD-Next-Nonce", "")))
+            self.assertTrue(poll_json["ok"])
+            self.assertNotIn("next_nonce", poll_json)
+            self.assertIsNotNone(self.mac_state.tunnel.get_peer(win_id))
+
+            # Bodyless GET with Transfer-Encoding: chunked succeeds; POST with Transfer-Encoding still rejected (400)
+            req_te_get = urllib.request.Request(
+                f"https://127.0.0.1:{mac_port}/api/info",
+                headers={"Transfer-Encoding": "chunked"},
+            )
+            with opener.open(req_te_get, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                resp.read()
+            req_te_post = urllib.request.Request(
+                f"https://127.0.0.1:{mac_port}/api/tunnel/hello",
+                data=b"0\r\n\r\n",
+                headers={"Transfer-Encoding": "chunked", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                opener.open(req_te_post, timeout=5.0)
+            self.assertEqual(err.exception.code, 400)
+            err.exception.close()
         finally:
             self.win_state.tunnel.disconnect(mac_id)
             self.mac_state.tunnel.handle_bye(win_id)

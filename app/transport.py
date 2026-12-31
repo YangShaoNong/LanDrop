@@ -139,7 +139,7 @@ class Trust:
                 if len(self.nonces) < 1024 and self.nonces[first] > now:
                     break
                 self.nonces.pop(first)
-            self.nonces[nonce] = now + 60
+            self.nonces[nonce] = now + 90
         return nonce
 
     def consume_nonce(self, nonce: str) -> bool:

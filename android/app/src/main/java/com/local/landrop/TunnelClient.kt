@@ -55,7 +55,7 @@ internal class TunnelClient(
     )
 
     companion object {
-        private const val NONCE_TTL_MS = 45_000L
+        private const val NONCE_TTL_MS = 40_000L
         private const val MAX_CACHED_NONCES = 4
         private const val TUNNEL_CONNECT_TIMEOUT_MS = 15_000
         private const val TUNNEL_READ_TIMEOUT_MS = 15_000
@@ -189,7 +189,7 @@ internal class TunnelClient(
             val now = SystemClock.elapsedRealtime()
             synchronized(sess.cachedNonces) {
                 while (sess.cachedNonces.isNotEmpty()) {
-                    val (nonce, ts) = sess.cachedNonces.removeFirst()
+                    val (nonce, ts) = sess.cachedNonces.removeLast()
                     if (now - ts < NONCE_TTL_MS && nonce.matches(digestPattern)) {
                         return nonce to true
                     }

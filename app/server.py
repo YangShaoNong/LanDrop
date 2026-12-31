@@ -251,14 +251,21 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
 
     def _allow(self, path):
         self.sender = None
-        length = self.headers.get('Content-Length', '0')
-        if ('Transfer-Encoding' in self.headers or not length.isascii() or not length.isdecimal()
+        has_te = 'Transfer-Encoding' in self.headers
+        raw_cl = self.headers.get('Content-Length')
+        length = raw_cl if raw_cl is not None else '0'
+        te_ok = has_te and self.command == 'GET' and (raw_cl is None or raw_cl == '0')
+        if ((has_te and not te_ok) or not length.isascii() or not length.isdecimal()
                 or len(length) > 19 or int(length) > 2**63-1 or (self.command == 'GET' and int(length))
                 or any(len(self.headers.get_all(k, [])) > 1 for k in ('Content-Length', 'Host', 'Origin', 'X-LanDrop-Local'))):
             if isinstance(self.connection, ssl.SSLSocket):
-                self.state.diag_log.add('peer', f'{self.command} {path} from {self.client_address[0]} -> 400: invalid length/TE')
+                te_val = self.headers.get('Transfer-Encoding', '')
+                self.state.diag_log.add('peer', f'{self.command} {path} from {self.client_address[0]} -> 400: invalid length/TE (te={te_val!r} cl={raw_cl!r})')
             self._send_json({'error': '无效的请求长度'}, 400)
             return False
+        if te_ok:
+            # Close bodyless TE GET requests so proxies cannot cause keep-alive desync.
+            self.close_connection = True
         self.connection.settimeout(90)
         if isinstance(self.connection, ssl.SSLSocket):
             # Allow HTTP/1.1 Keep-Alive reuse for authenticated peer transfers;
@@ -484,7 +491,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                 wait_s = float(query.get("wait", ["20"])[0])
             except ValueError:
                 wait_s = 20.0
-            self._send_json(self.state.tunnel.handle_poll(str(self.sender["device_id"]), wait_s=wait_s))
+            self._send_json(self.state.tunnel.handle_poll(str(self.sender["device_id"]), wait_s=wait_s, sender_info=self.sender))
             return
 
         if path == "/api/tunnel/file":

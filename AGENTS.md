@@ -31,7 +31,8 @@
 - `3.0.3-alpha7` / `3.0.3-beta7`：用 **方案 D（可插拔 HTTPS 隧道 + 二维码/短链一步双向直连）** 与 **方案 B（Tailscale/EasyTier 等 `100.64.0.0/10` 虚拟局域网直连）** 覆盖原 UDP P2P 跨网交互——桌面端支持一键启动 `cloudflared`（`--protocol http2` 兼容 Clash TUN）或自定义外部 HTTPS 隧道地址并自动生成零依赖 SVG 二维码与分享链接；三端支持虚拟局域网 IP 识别与 Clash TUN/MagicDNS 共存提示、手动设备列表与 `landrop://` 深链直连；后端严格保持控制面仅限回环 HTTP（隧道 TLS 层返回 `403`），兼容保留旧 `app/wan.py` 供历史单测回归。
 - `3.0.3-alpha8` / `3.0.3-beta8`：Android 端内置基于 CameraX 1.4.1 + ZXing 3.5.3 的原生二维码扫描器（`QrScanActivity`，支持手电筒、点击对焦、相册选图识别，无需存储权限，兼容各品牌系统与代理环境，并在「设备」页提供「扫码连接」入口）；同时修复手机端与桌面端诊断页 `.pill-badge` / `.diag-item-head` 在长标题下将「正常」等徽章挤压成竖排的问题。
 - `3.0.3-alpha9` / `3.0.3-beta9`：修复 QR v7–v12 定位校正图（alignment pattern）被时序图跳过导致桌面端 `trycloudflare.com` 二维码无法扫出问题（放大桌面端二维码框至 200px，升级 Android 扫码器为 1080p + `TRY_HARDER` + `GlobalHistogramBinarizer` + 中心裁剪）；新增 1-RTT 快速隧道握手（`mode=fast` + 重放保护 + 时钟偏差 `409` 自动回退）、`/api/info` 预签 `challenge_nonce` 与 `X-LD-Next-Nonce` 随响应捎带复用；Android 端隧道全面启用 Keep-Alive 连接池、15s 连接/验证超时与 0-RTT 近期已验证 `probeTrust` 快速通道，彻底解决扫码无响应、连接慢与发消息「验证超时」。
-- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha10` / `3.0.3-beta10`** 起算。
+- `3.0.3-alpha10` / `3.0.3-beta10`：修复实机日志抓到的 4 个 HTTPS 隧道 Bug（过滤 `api.trycloudflare.com` 误匹配假二维码、TTL 扩至 180s 且 `/api/tunnel/poll` 自动重建掉线会话、Nonce TTL 扩至 90s 且 Android 改为 LIFO 取最新并移除响应体重复 `next_nonce`、允许无请求体 `GET` 携带 `Transfer-Encoding` 并强制关闭连接避免 `cloudflared` 触发 `400`）；同时完善虚拟局域网（方案 B）体验——macOS 与 Android 均自动识别 EasyTier/ZeroTier 私网子网（排除 `/30` Clash TUN 与 `198.18.0.0/15` Fake-IP），并将虚拟内网/手动设备探测与校验超时放宽至 5–6s。
+- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha11` / `3.0.3-beta11`** 起算。
 
 ## 2. 打包产物存放规范
 
