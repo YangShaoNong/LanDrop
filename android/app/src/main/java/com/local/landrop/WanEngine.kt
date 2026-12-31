@@ -74,9 +74,9 @@ internal class WanEngine(
         private const val STUN_COOKIE = 0x2112A442
         private val STUN_SERVERS = listOf(
             "stun.miwifi.com" to 3478,
-            "stun.chat.bilibili.com" to 3478,
-            "stun.syncthing.net" to 3478,
             "stun.l.google.com" to 19302,
+            "stun1.l.google.com" to 19302,
+            "stun2.l.google.com" to 19302,
             "stun.cloudflare.com" to 3478,
         )
         private val MAGIC = byteArrayOf('L'.code.toByte(), 'D'.code.toByte())
@@ -101,8 +101,9 @@ internal class WanEngine(
         private const val MAX_RTO_MS = 1500L
         private const val PUNCH_INTERVAL_MS = 200L
         private const val PING_INTERVAL_MS = 3000L
-        private const val P2P_KEEPALIVE_TIMEOUT_MS = 18_000L
+        private const val P2P_KEEPALIVE_TIMEOUT_MS = 30_000L
         private const val P2P_PROBE_CANDIDATES_AFTER_MS = 6_000L
+        private const val MANUAL_P2P_PUNCH_TIMEOUT_MS = 120_000L
         private const val CODE_TTL_MS = 600_000L
         private const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         private const val PREF_RELAY_URL = "wan_relay_url"
@@ -121,8 +122,10 @@ internal class WanEngine(
     @Volatile private var natType: String = "unknown"
     @Volatile private var stunOk: Boolean = false
     @Volatile private var ipv6Ok: Boolean = false
+    @Volatile private var ipv6StunOk: Boolean = false
     @Volatile private var proxyTun: Boolean = false
     @Volatile private var natProbedAtMs: Long = 0L
+    @Volatile private var lastPunchError: String = ""
     @Volatile private var publicEndpoints: List<String> = emptyList()
     @Volatile private var cachedEndpoints: List<String> = emptyList()
     @Volatile private var lastInviteTicket: String = ""
@@ -537,6 +540,9 @@ internal class WanEngine(
                     disconnect(peerId, notify = false)
                     return
                 }
+                if (mtype == "ping") {
+                    return
+                }
                 val reqId = msg.optString("req_id", "")
                 if (!isTrusted()) {
                     reply(reqId, "${mtype}_ack", JSONObject().put("ok", false).put("status", 403).put("error", "对方还未信任本机，请在对方设备核对并信任本机指纹"))
@@ -748,7 +754,10 @@ internal class WanEngine(
             .put("natType", natType)
             .put("stunOk", stunOk)
             .put("ipv6Ok", ipv6Ok)
+            .put("ipv6StunOk", ipv6StunOk)
             .put("proxyTun", proxyTun)
+            .put("punching", pending.values.any { !it.connected.get() && !it.cancelled.get() && it.peerEndpoints.isNotEmpty() })
+            .put("lastPunchError", lastPunchError)
             .put("publicEndpoints", pubArr)
             .put("lastInviteTicket", lastInviteTicket)
             .put("lastReplyTicket", lastReplyTicket)
@@ -757,73 +766,129 @@ internal class WanEngine(
 
     fun probeNetwork(): JSONObject {
         ensureUdp()
-        var foundProxyTun = false
-        val targets = ArrayList<Pair<Pair<String, Int>, InetSocketAddress>>()
-        for ((host, port) in STUN_SERVERS) {
-            if (stopFlag.get()) break
-            runCatching {
-                val addr = InetAddress.getByName(host)
-                if (isFakeIp(addr)) foundProxyTun = true
-                targets.add((host to port) to InetSocketAddress(addr, port))
-            }
-        }
-        val mapped = ArrayList<Pair<String, Int>>()
-        val respondedServers = HashSet<Pair<String, Int>>()
+        val mapped4 = ArrayList<Pair<String, Int>>()
+        val mapped6 = ArrayList<Pair<String, Int>>()
+        val responded4 = HashSet<Pair<String, Int>>()
+        val responded6 = HashSet<Pair<String, Int>>()
         val doneTxs = HashSet<String>()
         val txKeys = ArrayList<String>()
+        var foundProxyTun = false
+        var workersDone = 0
+        val totalWorkers = STUN_SERVERS.size
+        var v4DoneAt = 0L
         val waitLock = Object()
-        val s4 = sock4
-        if (s4 != null && targets.isNotEmpty()) {
-            val deadline = SystemClock.elapsedRealtime() + 2000L
-            for ((srv, target) in targets) {
-                if (stopFlag.get()) break
-                val txId = ByteArray(12).also { random.nextBytes(it) }
-                val txKey = txId.toHexLower()
-                txKeys.add(txKey)
-                val req = buildStunRequest(txId)
-                stunWaiters[txKey] = { res ->
-                    synchronized(waitLock) {
-                        doneTxs.add(txKey)
-                        if (res != null) {
-                            respondedServers.add(srv)
-                            mapped.add(res)
+        val deadline = SystemClock.elapsedRealtime() + 2000L
+
+        fun sendProbe(srv: Pair<String, Int>, target: InetSocketAddress, isV6: Boolean) {
+            val sock = if (isV6) sock6 else sock4
+            if (sock == null || stopFlag.get()) return
+            val txId = ByteArray(12).also { random.nextBytes(it) }
+            val txKey = txId.toHexLower()
+            val req = buildStunRequest(txId)
+            synchronized(waitLock) { txKeys.add(txKey) }
+            stunWaiters[txKey] = { res ->
+                synchronized(waitLock) {
+                    doneTxs.add(txKey)
+                    if (res != null) {
+                        if (isV6) {
+                            val parsedAddr = runCatching { InetAddress.getByName(res.first) }.getOrNull()
+                            if (parsedAddr is Inet6Address && isGlobalIpv6(parsedAddr)) {
+                                responded6.add(srv)
+                                mapped6.add(res)
+                            }
+                        } else {
+                            responded4.add(srv)
+                            mapped4.add(res)
+                            if (responded4.size >= 2 && v4DoneAt == 0L) {
+                                v4DoneAt = SystemClock.elapsedRealtime()
+                            }
                         }
+                    }
+                    waitLock.notifyAll()
+                }
+            }
+            try {
+                sock.send(DatagramPacket(req, req.size, target))
+            } catch (_: Exception) {
+                stunWaiters.remove(txKey)
+                synchronized(waitLock) {
+                    doneTxs.add(txKey)
+                    waitLock.notifyAll()
+                }
+            }
+        }
+
+        for (srv in STUN_SERVERS) {
+            ioPool.execute {
+                val (host, port) = srv
+                try {
+                    if (!stopFlag.get()) {
+                        val addrs = runCatching { InetAddress.getAllByName(host) }.getOrNull().orEmpty()
+                        val v4 = addrs.firstOrNull { it is Inet4Address } as? Inet4Address
+                        if (v4 != null) {
+                            if (isFakeIp(v4)) {
+                                synchronized(waitLock) { foundProxyTun = true }
+                            }
+                            sendProbe(srv, InetSocketAddress(v4, port), isV6 = false)
+                        }
+                        if (sock6 != null) {
+                            val v6 = addrs.firstOrNull { it is Inet6Address && (isGlobalIpv6(it) || isFakeIpV6(it)) } as? Inet6Address
+                            if (v6 != null) {
+                                if (isFakeIpV6(v6)) {
+                                    synchronized(waitLock) { foundProxyTun = true }
+                                } else {
+                                    sendProbe(srv, InetSocketAddress(v6, port), isV6 = true)
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(waitLock) {
+                        workersDone++
                         waitLock.notifyAll()
                     }
                 }
-                try {
-                    s4.send(DatagramPacket(req, req.size, target))
-                } catch (_: Exception) {
-                    stunWaiters.remove(txKey)
-                    synchronized(waitLock) { doneTxs.add(txKey) }
-                }
             }
-            val expected = txKeys.size
-            if (expected > 0) {
-                synchronized(waitLock) {
-                    while (!stopFlag.get() && respondedServers.size < 2 && doneTxs.size < expected) {
-                        val rem = deadline - SystemClock.elapsedRealtime()
-                        if (rem <= 0L) break
-                        runCatching { waitLock.wait(minOf(rem, 200L)) }
-                    }
-                }
-            }
-            for (txKey in txKeys) stunWaiters.remove(txKey)
         }
+
+        if (totalWorkers > 0) {
+            synchronized(waitLock) {
+                while (!stopFlag.get()) {
+                    val now = SystemClock.elapsedRealtime()
+                    val rem = deadline - now
+                    if (rem <= 0L) break
+                    val allDone = workersDone >= totalWorkers && doneTxs.size >= txKeys.size
+                    val v4Ready = responded4.size >= 2
+                    val v6Settled = responded6.isNotEmpty() || (v4DoneAt > 0L && now >= v4DoneAt + 400L)
+                    if (allDone || (v4Ready && v6Settled)) break
+                    var waitFor = minOf(rem, 200L)
+                    if (v4Ready && v4DoneAt > 0L) {
+                        waitFor = minOf(waitFor, maxOf(20L, (v4DoneAt + 400L) - now))
+                    }
+                    runCatching { waitLock.wait(waitFor) }
+                }
+            }
+        }
+        val cleanupKeys = synchronized(waitLock) { txKeys.toList() }
+        for (txKey in cleanupKeys) stunWaiters.remove(txKey)
+
         val localEps = gatherLocalEndpoints(port4, port6)
-        val hasV6 = localEps.any { it.startsWith("[") }
-        val pubEps = mapped.map { formatEndpoint(it.first, it.second) }.distinct()
+        val pubV4 = mapped4.map { formatEndpoint(it.first, it.second) }.distinct()
+        val pubV6 = mapped6.map { formatEndpoint(it.first, it.second) }.distinct()
+        val pubEps = (pubV4 + pubV6).distinct()
+        val hasV6 = pubV6.isNotEmpty() || localEps.any { it.startsWith("[") }
         val allEps = LinkedHashSet<String>()
         allEps.addAll(pubEps)
         allEps.addAll(localEps)
         publicEndpoints = pubEps
         cachedEndpoints = allEps.toList()
-        stunOk = mapped.isNotEmpty()
+        stunOk = mapped4.isNotEmpty()
         ipv6Ok = hasV6
+        ipv6StunOk = pubV6.isNotEmpty()
         proxyTun = foundProxyTun
         natProbedAtMs = SystemClock.elapsedRealtime()
         natType = when {
-            mapped.size >= 2 -> if (mapped.toSet().size == 1) "cone" else "symmetric"
+            mapped4.size >= 2 -> if (mapped4.toSet().size == 1) "cone" else "symmetric"
             hasV6 -> "ipv6"
             else -> "unknown"
         }
@@ -833,6 +898,7 @@ internal class WanEngine(
 
     fun createP2PInvite(): JSONObject {
         ensureUdp()
+        lastPunchError = ""
         if (!stunOk || publicEndpoints.isEmpty() || (SystemClock.elapsedRealtime() - natProbedAtMs) > 60_000L) {
             runCatching { probeNetwork() }
         }
@@ -859,13 +925,18 @@ internal class WanEngine(
             parseEndpoint(epsArr.optString(i, ""))?.let { if (it !in peerEps) peerEps.add(it) }
         }
         ensureUdp()
+        lastPunchError = ""
         val expectedFp = data.getString("f").lowercase(Locale.US)
         val activeSess = sessionsBySid[sid]
         if (activeSess != null && !activeSess.closed.get() && activeSess.peerId == peerId && activeSess.peerFp == expectedFp) {
-            val added = activeSess.addCandidates(peerEps)
-            if (activeSess.transport == "p2p" && added.isNotEmpty()) {
+            activeSess.addCandidates(peerEps)
+            if (activeSess.transport == "p2p") {
                 val pingPkt = packPing(TYPE_PING, activeSess.sidBytes, System.currentTimeMillis())
-                for (addr in added) sendUdp(pingPkt, addr)
+                val targets = LinkedHashSet<InetSocketAddress>()
+                activeSess.remoteAddr?.let { targets.add(it) }
+                targets.addAll(activeSess.snapshotCandidates().take(8))
+                for (addr in targets) sendUdp(pingPkt, addr)
+                ioPool.execute { runCatching { activeSess.sendCtrl(JSONObject().put("type", "ping")) } }
             }
             onStateChanged()
             return JSONObject().put("ok", true).put("stage", "already_connected").put("sessionId", sid).put("replyTicket", "")
@@ -1223,29 +1294,67 @@ internal class WanEngine(
         return byteArrayOf(MAGIC[0], MAGIC[1], type) + raw
     }
 
+    fun pingActiveSessions() {
+        ioPool.execute {
+            val ts = System.currentTimeMillis()
+            for (sess in sessionsByPeer.values) {
+                if (sess.closed.get() || sess.transport != "p2p") continue
+                val pkt = packPing(TYPE_PING, sess.sidBytes, ts)
+                val targets = LinkedHashSet<InetSocketAddress>()
+                sess.remoteAddr?.let { targets.add(it) }
+                targets.addAll(sess.snapshotCandidates().take(6))
+                for (addr in targets) sendUdp(pkt, addr)
+                runCatching { sess.sendCtrl(JSONObject().put("type", "ping")) }
+            }
+        }
+    }
+
     private fun startPunchLoop(hs: PendingHandshake) {
         ioPool.execute {
             val pkt = buildPunchPacket(TYPE_PUNCH_SYN, hs.sessionId, hs.pubB64u)
-            val deadline = SystemClock.elapsedRealtime() + (if (hs.fallbackToRelay) hs.p2pTimeoutMs else 25_000L)
+            val started = SystemClock.elapsedRealtime()
+            val durationMs = if (hs.fallbackToRelay) hs.p2pTimeoutMs else MANUAL_P2P_PUNCH_TIMEOUT_MS
+            val deadline = started + durationMs
             while (!stopFlag.get() && !hs.connected.get() && !hs.cancelled.get()) {
                 for (addr in hs.peerEndpoints) sendUdp(pkt, addr)
-                if (SystemClock.elapsedRealtime() >= deadline) break
-                runCatching { Thread.sleep(PUNCH_INTERVAL_MS) }
+                val now = SystemClock.elapsedRealtime()
+                if (now >= deadline) break
+                val sleepMs = if (hs.fallbackToRelay) {
+                    PUNCH_INTERVAL_MS
+                } else {
+                    val elapsed = now - started
+                    when {
+                        elapsed < 15_000L -> 200L
+                        elapsed < 45_000L -> 500L
+                        else -> 1000L
+                    }
+                }
+                runCatching { Thread.sleep(minOf(sleepMs, maxOf(20L, deadline - now))) }
             }
-            if (!hs.connected.get() && !hs.cancelled.get() && hs.fallbackToRelay &&
-                hs.relayUrl.isNotBlank() && hs.relayRoom.isNotBlank() && hs.peerPub.isNotBlank() && hs.expectedFp.isNotBlank()
-            ) {
-                val key = deriveSessionKey(hs.keyPair, hs.peerPub, hs.sessionId, secureLink.fingerprint, hs.expectedFp)
-                val sess = WanSession(
-                    sessionId = hs.sessionId, sidBytes = hs.sidBytes, key = key,
-                    peerId = hs.peerId, peerName = hs.peerName, peerOs = hs.peerOs, peerFp = hs.expectedFp,
-                    transport = "relay", relayRoom = hs.relayRoom, relayUrl = hs.relayUrl, relayToken = hs.relayToken,
-                )
-                installSession(sess)
-                hs.connected.set(true)
-                pending.remove(hs.sessionId)
-                sess.startRelayReceiver()
-                onStateChanged()
+            if (!hs.connected.get() && !hs.cancelled.get() && !stopFlag.get()) {
+                if (hs.fallbackToRelay &&
+                    hs.relayUrl.isNotBlank() && hs.relayRoom.isNotBlank() && hs.peerPub.isNotBlank() && hs.expectedFp.isNotBlank()
+                ) {
+                    val key = deriveSessionKey(hs.keyPair, hs.peerPub, hs.sessionId, secureLink.fingerprint, hs.expectedFp)
+                    val sess = WanSession(
+                        sessionId = hs.sessionId, sidBytes = hs.sidBytes, key = key,
+                        peerId = hs.peerId, peerName = hs.peerName, peerOs = hs.peerOs, peerFp = hs.expectedFp,
+                        transport = "relay", relayRoom = hs.relayRoom, relayUrl = hs.relayUrl, relayToken = hs.relayToken,
+                    )
+                    installSession(sess)
+                    hs.connected.set(true)
+                    pending.remove(hs.sessionId)
+                    sess.startRelayReceiver()
+                    onStateChanged()
+                } else {
+                    pending.remove(hs.sessionId, hs)
+                    lastPunchError = when {
+                        proxyTun -> "P2P 打洞超时：本机检测到代理 TUN（Fake-IP），可能拦截或分流了跨网 UDP；请关闭 TUN 后重试，或配置 HTTPS 中继"
+                        natType == "symmetric" -> "P2P 打洞超时：本机为对称型 NAT，跨网 UDP 直连受限，建议改用同一 Wi-Fi、双侧 IPv6 或配置 HTTPS 中继"
+                        else -> "P2P 打洞超时：未收到对方 UDP 响应，请确认双方已互贴口令、网络允许 UDP 直连或改用 HTTPS 中继"
+                    }
+                    onStateChanged()
+                }
             }
         }
     }
@@ -1292,6 +1401,7 @@ internal class WanEngine(
                 installSession(sess)
                 hs.connected.set(true)
                 pending.remove(sid)
+                lastPunchError = ""
                 onStateChanged()
             }
             if (type == TYPE_PUNCH_SYN) {
@@ -1337,7 +1447,8 @@ internal class WanEngine(
             }
             TYPE_PONG -> if (pkt.size == 19) {
                 sess.markRx()
-                if (addr == sess.remoteAddr || addr in sess.snapshotCandidates()) {
+                val roamed = addr != sess.remoteAddr && addr in sess.snapshotCandidates()
+                if (addr == sess.remoteAddr || roamed) {
                     sess.remoteAddr = addr
                     if (sess.transport != "p2p") sess.transport = "p2p"
                 }
@@ -1346,6 +1457,9 @@ internal class WanEngine(
                 if (rtt in 1..60_000) {
                     sess.rttMs = rtt
                     onStateChanged()
+                }
+                if (roamed) {
+                    ioPool.execute { runCatching { sess.sendCtrl(JSONObject().put("type", "ping")) } }
                 }
             }
         }
@@ -1593,6 +1707,11 @@ internal class WanEngine(
                     val xip = ByteBuffer.wrap(pkt, pos + 4, 4).order(ByteOrder.BIG_ENDIAN).int xor STUN_COOKIE
                     val ipBytes = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(xip).array()
                     return InetAddress.getByAddress(ipBytes).hostAddress!! to port
+                } else if (fam == 0x02 && al >= 20) {
+                    val mask = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).putInt(STUN_COOKIE).put(txId).array()
+                    val ipBytes = ByteArray(16) { i -> (pkt[pos + 4 + i].toInt() xor mask[i].toInt()).toByte() }
+                    val host = InetAddress.getByAddress(ipBytes).hostAddress?.substringBefore('%') ?: return null
+                    return host to port
                 }
             } else if (at == 0x0001 && al >= 8 && fallback == null) {
                 val fam = pkt[pos + 1].toInt() and 0xFF
@@ -1614,17 +1733,41 @@ internal class WanEngine(
         return b0 == 198 && (b1 == 18 || b1 == 19)
     }
 
+    private fun isFakeIpV6(addr: Inet6Address): Boolean {
+        val b = addr.address
+        if (b.size != 16) return false
+        for (i in 0 until 10) if (b[i].toInt() != 0) return false
+        if ((b[10].toInt() and 0xFF) != 0xFF || (b[11].toInt() and 0xFF) != 0xFF) return false
+        val b12 = b[12].toInt() and 0xFF
+        val b13 = b[13].toInt() and 0xFF
+        return b12 == 198 && (b13 == 18 || b13 == 19)
+    }
+
+    private fun isGlobalIpv6(addr: Inet6Address): Boolean {
+        if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress ||
+            addr.isAnyLocalAddress || addr.isSiteLocalAddress
+        ) return false
+        val b = addr.address
+        if (b.size != 16) return false
+        val b0 = b[0].toInt() and 0xFF
+        if ((b0 and 0xFE) == 0xFC) return false // skip ULA fc00::/7
+        var isV4Mapped = true
+        for (i in 0 until 10) if (b[i].toInt() != 0) isV4Mapped = false
+        if (isV4Mapped && (b[10].toInt() and 0xFF) == 0xFF && (b[11].toInt() and 0xFF) == 0xFF) return false
+        return true
+    }
+
     private fun gatherLocalEndpoints(p4: Int, p6: Int): List<String> {
         val out = LinkedHashSet<String>()
         runCatching {
             for (nif in NetworkInterface.getNetworkInterfaces()) {
                 if (!nif.isUp || nif.isLoopback) continue
+                val nname = nif.name.orEmpty().lowercase(Locale.US)
+                if (nname.startsWith("tun") || nname.startsWith("utun") || nname.startsWith("ppp") || nname.startsWith("dummy")) continue
                 for (addr in nif.inetAddresses) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isAnyLocalAddress && !addr.isMulticastAddress && !isFakeIp(addr) && p4 > 0) {
                         addr.hostAddress?.let { out.add(formatEndpoint(it, p4)) }
-                    } else if (addr is Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isMulticastAddress && p6 > 0) {
-                        val b0 = addr.address[0].toInt() and 0xFF
-                        if ((b0 and 0xFE) == 0xFC) continue // skip ULA fc00::/7
+                    } else if (addr is Inet6Address && isGlobalIpv6(addr) && p6 > 0) {
                         addr.hostAddress?.substringBefore('%')?.let { out.add(formatEndpoint(it, p6)) }
                     }
                 }

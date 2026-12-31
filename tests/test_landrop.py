@@ -1314,9 +1314,9 @@ class TestLanDropEndToEnd(unittest.TestCase):
             win_msgs = http_json(f"{self.win_url}/api/history")[1]["messages"]
             self.assertTrue(any(m.get("text") == "p2p-after-late-reply" and m.get("peer_id") == mac_id for m in win_msgs))
 
-            # Simulate dead link beyond 18s keepalive timeout
+            # Simulate dead link beyond keepalive timeout (30s)
             mac_sess = self.mac_state.wan._sessions_by_peer[win_id]
-            mac_sess.last_rx_at -= 25.0
+            mac_sess.last_rx_at -= 35.0
             self.mac_state.wan._tick_once(send_ping=True)
             self.assertIsNone(self.mac_state.wan.get_peer(win_id))
             self.assertTrue(mac_sess.closed.is_set())
@@ -1326,6 +1326,134 @@ class TestLanDropEndToEnd(unittest.TestCase):
                 f"Expected keepalive timeout log in {diag['logs'][:10]}",
             )
         finally:
+            self.mac_state.wan.disconnect(win_id, notify=False)
+            self.win_state.wan.disconnect(mac_id, notify=False)
+
+    def test_26_wan_p2p_roaming_and_punch_timeout_status(self):
+        import socket
+        from app import wan_p2p as p2p
+
+        self.assertFalse(p2p._is_global_ipv6("::ffff:198.18.1.172"))
+        self.assertTrue(p2p._is_fake_ip_v6("::ffff:198.18.1.172"))
+
+        mac_id = self.mac_cfg.device_id
+        win_id = self.win_cfg.device_id
+        mac_fp = self.mac_state.trust.identity.fingerprint
+        win_fp = self.win_state.trust.identity.fingerprint
+        http_json(f"{self.mac_url}/api/revoke", "POST", {"device_id": win_id})
+        http_json(f"{self.win_url}/api/revoke", "POST", {"device_id": mac_id})
+
+        mac_port = self.mac_state.wan._ensure_udp().port4
+        orig_proxy_tun = self.mac_state.wan._nat_info.get("proxy_tun", False)
+        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        temp_sock.bind(("127.0.0.1", 0))
+        roam_addr = temp_sock.getsockname()
+        try:
+            inv = self.mac_state.wan.create_p2p_invite(run_stun=False)
+            self.win_state.wan.connect_p2p_ticket(
+                inv["ticket"],
+                run_stun=False,
+                extra_endpoints=[f"127.0.0.1:{mac_port}"],
+            )
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                mp = self.mac_state.wan.get_peer(win_id)
+                wp = self.win_state.wan.get_peer(mac_id)
+                if mp and wp and mp["wan_transport"] == "p2p" and wp["wan_transport"] == "p2p":
+                    break
+                time.sleep(0.05)
+            mac_sess = self.mac_state.wan._sessions_by_peer[win_id]
+            win_sess = self.win_state.wan._sessions_by_peer[mac_id]
+            orig_win_addr = mac_sess.remote_addr
+
+            http_json(
+                f"{self.mac_url}/api/trust", "POST",
+                {"device_id": win_id, "url": f"wan://{win_id}", "fingerprint": win_fp},
+            )
+            http_json(
+                f"{self.win_url}/api/trust", "POST",
+                {"device_id": mac_id, "url": f"wan://{mac_id}", "fingerprint": mac_fp},
+            )
+
+            # Simulate Win roaming to a brand new UDP port with an authenticated encrypted ping
+            mac_sess.last_rx_at -= 10.0
+            old_rx = mac_sess.last_rx_at
+            with win_sess.channel._cond:
+                seq = win_sess.channel._next_seq
+                win_sess.channel._next_seq += 1
+                win_sess.channel._send_base = max(win_sess.channel._send_base, seq + 1)
+            pkt = p2p.pack_enc_data(mac_sess.key, mac_sess.sid_bytes, seq, p2p.KIND_CTRL_JSON, b'{"type":"ping"}')
+            temp_sock.sendto(pkt, ("127.0.0.1", mac_port))
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and mac_sess.remote_addr != roam_addr:
+                time.sleep(0.03)
+            self.assertEqual(mac_sess.remote_addr, roam_addr)
+            self.assertGreater(mac_sess.last_rx_at, old_rx)
+
+            # Win sends an encrypted ping from its real port so Mac switches back and delivers clipboard
+            win_sess.send_ctrl({"type": "ping"})
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and mac_sess.remote_addr != orig_win_addr:
+                time.sleep(0.03)
+            self.assertEqual(mac_sess.remote_addr, orig_win_addr)
+
+            wan_hdrs = {
+                "X-LD-Target": win_id,
+                "X-LD-Url": f"wan://{win_id}",
+                "X-LD-Expected": win_fp,
+            }
+            code, res = http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": "p2p-after-roam"}, wan_hdrs)
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            win_msgs = http_json(f"{self.win_url}/api/history")[1]["messages"]
+            self.assertTrue(any(m.get("text") == "p2p-after-roam" and m.get("peer_id") == mac_id for m in win_msgs))
+
+            # Disconnect active session, test proxy_tun warning in diagnostics, then test Step 2 punch timeout visibility
+            self.mac_state.wan.disconnect(win_id, notify=False)
+            self.win_state.wan.disconnect(mac_id, notify=False)
+
+            with self.mac_state.wan._lock:
+                self.mac_state.wan._nat_info["proxy_tun"] = True
+            _, diag_tun = http_json(f"{self.mac_url}/api/diagnostics")
+            wan_check = next(c for c in diag_tun["checks"] if c["id"] == "wan")
+            self.assertEqual(wan_check["status"], "warn")
+            self.assertIn("TUN", wan_check["detail"])
+
+            inv2 = self.mac_state.wan.create_p2p_invite(run_stun=False)
+            hs2 = self.mac_state.wan._pending[inv2["session_id"]]
+            hs2.manual_timeout = 0.35
+            _, fake_pub = p2p.generate_ephemeral_keypair()
+            fake_reply = p2p.encode_ticket({
+                "v": 2,
+                "s": inv2["session_id"],
+                "id": win_id,
+                "n": self.win_cfg.device_name,
+                "o": "Android",
+                "f": win_fp,
+                "k": fake_pub,
+                "e": ["127.0.0.1:1"],
+                "nat": "unknown",
+            })
+            conn_res = self.mac_state.wan.connect_p2p_ticket(fake_reply, run_stun=False)
+            self.assertEqual(conn_res["stage"], "connecting")
+            self.assertTrue(conn_res["status"]["punching"])
+
+            deadline = time.monotonic() + 2.5
+            st = conn_res["status"]
+            while time.monotonic() < deadline and st["punching"]:
+                time.sleep(0.05)
+                st = self.mac_state.wan.status()
+            self.assertFalse(st["punching"])
+            self.assertTrue(st["last_punch_error"])
+            _, diag_after = http_json(f"{self.mac_url}/api/diagnostics")
+            self.assertTrue(any("punching P2P reply" in line for line in diag_after["logs"]))
+            self.assertTrue(any("P2P punch timed out" in line for line in diag_after["logs"]))
+        finally:
+            temp_sock.close()
+            with self.mac_state.wan._lock:
+                self.mac_state.wan._nat_info["proxy_tun"] = orig_proxy_tun
+                self.mac_state.wan._last_punch_error = ""
             self.mac_state.wan.disconnect(win_id, notify=False)
             self.win_state.wan.disconnect(mac_id, notify=False)
 

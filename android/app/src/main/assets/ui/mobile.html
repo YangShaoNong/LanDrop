@@ -825,7 +825,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta5"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta6"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -1746,15 +1746,22 @@
         const natDesc = $("mWanNatDesc");
         if (natDesc) {
           const eps = Array.isArray(wan.publicEndpoints) ? wan.publicEndpoints : [];
-          let desc = eps.length > 0
-            ? `已发现公网端点：${eps.join("、")}`
-            : (wan.ipv6Ok ? "已检测到可用公网 IPv6，可直接交换 LDP2P 口令直连。" : "无需服务器即可通过 LDP2P 直连口令完成端到端加密 UDP 打洞；也可配置自建 HTTPS 中继并用短口令自动兜底。");
-          if (wan.proxyTun) {
-            desc += " 检测到代理 TUN（Fake-IP），可能影响跨网 UDP 打洞，建议关闭 TUN 或改用中继。";
-          } else if (natType === "symmetric") {
-            desc += " 当前为对称型 NAT，跨网打洞成功率较低，建议改用同一 Wi-Fi、IPv6 或配置 HTTPS 中继。";
+          const parts = [];
+          if (eps.length > 0) parts.push(`已发现公网端点：${eps.join("、")}`);
+          if (wan.ipv6Ok) parts.push(eps.length > 0 ? "IPv6 公网已就绪" : "已检测到可用公网 IPv6，可直接交换 LDP2P 口令直连");
+          else if (wan.stunOk) parts.push("当前无公网 IPv6");
+          if (parts.length === 0) {
+            parts.push("无需服务器即可通过 LDP2P 直连口令完成端到端加密 UDP 打洞；也可配置自建 HTTPS 中继并用短口令自动兜底");
           }
-          natDesc.textContent = desc;
+          if (wan.proxyTun) {
+            parts.push("检测到代理 TUN（Fake-IP），可能影响跨网 UDP 打洞，建议关闭 TUN 或改用中继");
+          } else if (natType === "symmetric") {
+            parts.push("当前为对称型 NAT，跨网打洞成功率较低，建议改用同一 Wi-Fi、IPv6 或配置 HTTPS 中继");
+          }
+          if (wan.punching) {
+            parts.push("正在双向 UDP 打洞中（最长 120 秒）… 请将回执口令粘贴到对方设备");
+          }
+          natDesc.textContent = parts.join(" · ");
         }
         const myTicket = wan.lastInviteTicket || "";
         const myWrap = $("mWanMyTicketWrap");
@@ -1787,7 +1794,11 @@
         if (sessList) {
           const sessions = Array.isArray(wan.sessions) ? wan.sessions : [];
           sessList.innerHTML = sessions.length === 0
-            ? ""
+            ? (wan.punching
+                ? `<div style="font-size:12px;color:var(--text-secondary)">正在双向 UDP 打洞中（最长 120 秒）… 请将回执口令粘贴到对方设备。</div>`
+                : (wan.lastPunchError
+                    ? `<div style="font-size:12px;color:var(--danger)">${esc(wan.lastPunchError)}</div>`
+                    : ""))
             : sessions.map(s => `
                 <div class="self-card" style="padding:8px 10px">
                   <div class="self-info" style="min-width:0;flex:1;margin-right:8px">

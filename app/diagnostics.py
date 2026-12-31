@@ -165,8 +165,12 @@ def collect_diagnostics(state: Any) -> Dict[str, Any]:
             detail = f"中继节点已连通（{wan_st.get('latency_ms', 0)} ms），端到端加密通道就绪。"
             st_level = 'ok'
             fix = ''
+        elif wan_st.get('proxy_tun'):
+            detail = f"检测到代理 TUN（Fake-IP）可能干扰跨公网 UDP 打洞（NAT: {wan_st.get('nat_type', 'unknown')}）。"
+            st_level = 'warn'
+            fix = '跨公网 P2P 打洞时建议暂时关闭 Clash/代理的 TUN 模式，或在「跨公网互传」配置 HTTPS 密文中继。'
         elif p2p_ready:
-            detail = f"零服务器 P2P 直连就绪（NAT: {wan_st.get('nat_type', 'unknown')}），可直接交换 LDP2P 口令。"
+            detail = f"零服务器 P2P 直连就绪（NAT: {wan_st.get('nat_type', 'unknown')}{' · IPv6 可用' if wan_st.get('ipv6_ok') else ''}），可直接交换 LDP2P 口令。"
             st_level = 'ok'
             fix = ''
         else:

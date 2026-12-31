@@ -44,9 +44,9 @@ RELAY_SLICE_MAX = 256 * 1024
 STUN_MAGIC_COOKIE = 0x2112A442
 STUN_SERVERS: Tuple[Tuple[str, int], ...] = (
     ('stun.miwifi.com', 3478),
-    ('stun.chat.bilibili.com', 3478),
-    ('stun.syncthing.net', 3478),
     ('stun.l.google.com', 19302),
+    ('stun1.l.google.com', 19302),
+    ('stun2.l.google.com', 19302),
     ('stun.cloudflare.com', 3478),
 )
 
@@ -190,10 +190,20 @@ def parse_endpoint(ep: str) -> Optional[Tuple[str, int]]:
         return None
 
 
+def _is_fake_ip_v6(addr_str: str) -> bool:
+    try:
+        ip = ipaddress.IPv6Address(addr_str.split('%')[0])
+    except ValueError:
+        return False
+    return ip.ipv4_mapped is not None and ip.ipv4_mapped in _FAKE_IP_NET
+
+
 def _is_global_ipv6(addr_str: str) -> bool:
     try:
         ip = ipaddress.IPv6Address(addr_str.split('%')[0])
     except ValueError:
+        return False
+    if ip.ipv4_mapped is not None:
         return False
     if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
         return False
@@ -376,8 +386,19 @@ def gather_local_endpoints(port4: int, port6: int = 0) -> List[str]:
                     eps.insert(0, ep)
     except OSError:
         pass
-    # Collect global IPv6 addresses if sock6 bound
+    # Collect global IPv6 addresses if sock6 bound (kernel route probe catches SLAAC on macOS)
     if port6 > 0:
+        for probe_ip in ('2400:3200::1', '2606:4700:4700::1111'):
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s6:
+                    s6.connect((probe_ip, 80))
+                    ip6 = s6.getsockname()[0].split('%')[0]
+                    if _is_global_ipv6(ip6):
+                        ep = format_endpoint(ip6, port6)
+                        if ep not in eps:
+                            eps.append(ep)
+            except OSError:
+                pass
         try:
             for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET6):
                 ip = info[4][0].split('%')[0]
@@ -648,89 +669,139 @@ class UdpP2PNode:
 
     def probe_stun(self, servers: Tuple[Tuple[str, int], ...] = STUN_SERVERS, timeout: float = 2.0) -> Dict[str, Any]:
         proxy_tun = False
-        targets: List[Tuple[Tuple[str, int], Tuple[str, int]]] = []
-        for host, port in servers:
-            if self._stop.is_set():
-                break
-            try:
-                infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-                if not infos:
-                    continue
-                target = infos[0][4][:2]
-            except OSError:
-                continue
-            try:
-                if ipaddress.IPv4Address(target[0]) in _FAKE_IP_NET:
-                    proxy_tun = True
-            except ValueError:
-                pass
-            targets.append(((host, port), target))
-
-        mapped: List[Tuple[str, int]] = []
-        responded_servers: set[Tuple[str, int]] = set()
+        mapped4: List[Tuple[str, int]] = []
+        mapped6: List[Tuple[str, int]] = []
+        responded4: set[Tuple[str, int]] = set()
+        responded6: set[Tuple[str, int]] = set()
         done_txs: set[bytes] = set()
         tx_ids: List[bytes] = []
+        workers_done = 0
+        total_workers = len(servers)
+        v4_done_at: Optional[float] = None
         cond = threading.Condition()
         deadline = time.monotonic() + timeout
 
-        def _make_cb(tx: bytes, srv: Tuple[str, int]) -> Callable[[Optional[Tuple[str, int]]], None]:
+        def _make_cb(tx: bytes, srv: Tuple[str, int], is_v6: bool) -> Callable[[Optional[Tuple[str, int]]], None]:
             def _cb(res: Optional[Tuple[str, int]]) -> None:
+                nonlocal v4_done_at
                 with cond:
                     done_txs.add(tx)
                     if res is not None:
-                        responded_servers.add(srv)
-                        mapped.append(res)
+                        if is_v6:
+                            if _is_global_ipv6(res[0]):
+                                responded6.add(srv)
+                                mapped6.append(res)
+                        else:
+                            responded4.add(srv)
+                            mapped4.append(res)
+                            if len(responded4) >= 2 and v4_done_at is None:
+                                v4_done_at = time.monotonic()
                     cond.notify_all()
             return _cb
 
-        for srv, target in targets:
-            if self._stop.is_set():
-                break
+        def _send_probe(srv: Tuple[str, int], target: Tuple[str, int], is_v6: bool) -> None:
+            sock = self.sock6 if is_v6 else self.sock4
+            if sock is None or self._stop.is_set():
+                return
             tx_id = os.urandom(12)
-            tx_ids.append(tx_id)
             req = build_stun_request(tx_id)
+            with cond:
+                tx_ids.append(tx_id)
             with self._lock:
-                self._stun_waiters[tx_id] = _make_cb(tx_id, srv)
+                self._stun_waiters[tx_id] = _make_cb(tx_id, srv, is_v6)
             try:
-                self.sock4.sendto(req, target)
+                sock.sendto(req, target)
             except OSError:
                 with self._lock:
                     self._stun_waiters.pop(tx_id, None)
                 with cond:
                     done_txs.add(tx_id)
+                    cond.notify_all()
 
-        expected_count = len(tx_ids)
-        if expected_count > 0:
+        def _probe_worker(srv: Tuple[str, int]) -> None:
+            nonlocal proxy_tun, workers_done
+            host, port = srv
+            try:
+                if not self._stop.is_set():
+                    try:
+                        infos4 = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+                    except OSError:
+                        infos4 = []
+                    if infos4:
+                        target4 = infos4[0][4][:2]
+                        try:
+                            if ipaddress.IPv4Address(target4[0]) in _FAKE_IP_NET:
+                                with cond:
+                                    proxy_tun = True
+                        except ValueError:
+                            pass
+                        _send_probe(srv, target4, False)
+
+                if self.sock6 is not None and not self._stop.is_set():
+                    try:
+                        infos6 = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_DGRAM)
+                    except OSError:
+                        infos6 = []
+                    if infos6:
+                        ip6 = infos6[0][4][0].split('%')[0]
+                        if _is_fake_ip_v6(ip6):
+                            with cond:
+                                proxy_tun = True
+                        elif _is_global_ipv6(ip6):
+                            _send_probe(srv, (ip6, port), True)
+            finally:
+                with cond:
+                    workers_done += 1
+                    cond.notify_all()
+
+        for srv in servers:
+            threading.Thread(target=_probe_worker, args=(srv,), name='landrop-stun', daemon=True).start()
+
+        if total_workers > 0:
             with cond:
-                while (
-                    not self._stop.is_set()
-                    and len(responded_servers) < 2
-                    and len(done_txs) < expected_count
-                ):
-                    rem = deadline - time.monotonic()
+                while not self._stop.is_set():
+                    now = time.monotonic()
+                    rem = deadline - now
                     if rem <= 0:
                         break
-                    cond.wait(timeout=min(rem, 0.2))
+                    all_done = workers_done >= total_workers and len(done_txs) >= len(tx_ids)
+                    v4_ready = len(responded4) >= 2
+                    v6_settled = len(responded6) >= 1 or (v4_done_at is not None and now >= v4_done_at + 0.4)
+                    if all_done or (v4_ready and v6_settled):
+                        break
+                    wait_for = min(rem, 0.2)
+                    if v4_ready and v4_done_at is not None:
+                        wait_for = min(wait_for, max(0.02, (v4_done_at + 0.4) - now))
+                    cond.wait(timeout=wait_for)
 
         with self._lock:
             for tx_id in tx_ids:
                 self._stun_waiters.pop(tx_id, None)
 
-        public_endpoints: List[str] = []
-        for ip, p in mapped:
+        public_v4: List[str] = []
+        for ip, p in mapped4:
             ep = format_endpoint(ip, p)
+            if ep not in public_v4:
+                public_v4.append(ep)
+        public_v6: List[str] = []
+        for ip, p in mapped6:
+            ep = format_endpoint(ip, p)
+            if ep not in public_v6:
+                public_v6.append(ep)
+        public_endpoints: List[str] = list(public_v4)
+        for ep in public_v6:
             if ep not in public_endpoints:
                 public_endpoints.append(ep)
 
         local_eps = gather_local_endpoints(self.port4, self.port6)
-        has_ipv6 = any(ep.startswith('[') for ep in local_eps)
+        has_ipv6 = bool(public_v6) or any(ep.startswith('[') for ep in local_eps)
         endpoints: List[str] = list(public_endpoints)
         for ep in local_eps:
             if ep not in endpoints:
                 endpoints.append(ep)
 
-        if len(mapped) >= 2:
-            nat_type = 'cone' if len(set(mapped)) == 1 else 'symmetric'
+        if len(mapped4) >= 2:
+            nat_type = 'cone' if len(set(mapped4)) == 1 else 'symmetric'
         elif has_ipv6:
             nat_type = 'ipv6'
         else:
@@ -738,8 +809,9 @@ class UdpP2PNode:
 
         return {
             'nat_type': nat_type,
-            'stun_ok': len(mapped) > 0,
+            'stun_ok': len(mapped4) > 0,
             'ipv6_ok': has_ipv6,
+            'ipv6_stun_ok': bool(public_v6),
             'proxy_tun': proxy_tun,
             'public_endpoints': public_endpoints,
             'endpoints': endpoints,

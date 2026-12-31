@@ -263,6 +263,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         engine.resumeNetworking()
         engine.rescanNow()
+        engine.wan.pingActiveSessions()
         engine.refreshSharedAsync()
         startTransferService()
         handler.removeCallbacks(ticker)

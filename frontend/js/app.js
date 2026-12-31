@@ -1087,14 +1087,13 @@ function renderWan() {
   }
   if ($("wanEndpointsHint")) {
     const pubs = w.public_endpoints || [];
-    let hint = pubs.length
-      ? `公网端点：${pubs.slice(0, 2).join(" / ")}`
-      : (w.ipv6_ok ? "已发现 IPv6 公网地址" : "");
-    if (w.proxy_tun) {
-      const tunWarn = "检测到代理 TUN（Fake-IP），可能影响跨网 UDP 打洞，建议关闭 TUN 或改用中继";
-      hint = hint ? `${hint} · ${tunWarn}` : tunWarn;
-    }
-    $("wanEndpointsHint").textContent = hint;
+    const parts = [];
+    if (pubs.length) parts.push(`公网端点：${pubs.slice(0, 2).join(" / ")}`);
+    if (w.ipv6_ok) parts.push("IPv6 已就绪");
+    else if (w.stun_ok) parts.push("当前无公网 IPv6");
+    if (w.proxy_tun) parts.push("检测到代理 TUN（Fake-IP），可能影响跨网 UDP 打洞，建议关闭 TUN 或改用中继");
+    if (w.punching) parts.push("正在双向 UDP 打洞中（最长 120 秒）…");
+    $("wanEndpointsHint").textContent = parts.join(" · ");
   }
   if ($("wanP2PMyTicket") && w.last_invite_ticket) {
     $("wanP2PMyTicket").textContent = w.last_invite_ticket;
@@ -1130,7 +1129,13 @@ function renderWan() {
   const sBox = $("wanSessionsList");
   if (sBox) {
     if (!sessions.length) {
-      sBox.innerHTML = `<div class="diag-detail">暂无活跃跨公网会话</div>`;
+      if (w.punching) {
+        sBox.innerHTML = `<div class="diag-detail">正在双向 UDP 打洞中（最长 120 秒）… 请确认双方已互贴口令。</div>`;
+      } else if (w.last_punch_error) {
+        sBox.innerHTML = `<div class="diag-detail" style="color:var(--danger)">${esc(w.last_punch_error)}</div>`;
+      } else {
+        sBox.innerHTML = `<div class="diag-detail">暂无活跃跨公网会话</div>`;
+      }
     } else {
       sBox.innerHTML = sessions.map(s => {
         const isP2p = s.transport === "p2p";
