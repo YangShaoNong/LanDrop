@@ -670,7 +670,15 @@ internal class WanEngine(
 
         fun close(notify: Boolean) {
             if (!closed.compareAndSet(false, true)) return
-            if (notify) runCatching { sendCtrl(JSONObject().put("type", "bye")) }
+            if (notify) {
+                for (attempt in 0..1) {
+                    val ok = runCatching { sendCtrl(JSONObject().put("type", "bye")) }.isSuccess
+                    if (!ok) break
+                    if (transport == "p2p" && attempt == 0) {
+                        runCatching { Thread.sleep(40L) }
+                    }
+                }
+            }
             channel.close()
             for ((latch, holder) in rpcWaiters.values) {
                 holder[0] = JSONObject().put("ok", false).put("status", 502).put("error", "会话已断开")

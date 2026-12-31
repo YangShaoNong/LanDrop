@@ -1173,5 +1173,77 @@ class TestLanDropEndToEnd(unittest.TestCase):
         ch_b.on_data_packet(tx_pkts[0])
         self.assertEqual(delivered, [b"m0", b"m1", b"m2", b"m3"])
 
+    def test_24_inbound_clipboard_burst_and_diag_logging(self):
+        mac_id = self.mac_cfg.device_id
+        win_id = self.win_cfg.device_id
+        http_json(f"{self.mac_url}/api/revoke", "POST", {"device_id": win_id})
+        http_json(f"{self.win_url}/api/revoke", "POST", {"device_id": mac_id})
+        self._pair()
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        mac_fp = self.mac_state.trust.identity.fingerprint
+        win_ident = self.win_state.trust.identity
+
+        def android_tls_req(method, path, body_bytes=None, signed=True):
+            conn = http.client.HTTPSConnection("127.0.0.1", self.mac_cfg.http_port, context=ctx, timeout=5)
+            try:
+                hdrs = {"Connection": "close"}
+                if signed:
+                    # Fetch fresh challenge nonce on a separate TLS socket like Android's SecureLink
+                    c_conn = http.client.HTTPSConnection("127.0.0.1", self.mac_cfg.http_port, context=ctx, timeout=5)
+                    try:
+                        c_conn.request("GET", "/api/challenge", headers={"Connection": "close"})
+                        with c_conn.getresponse() as c_resp:
+                            self.assertEqual(c_resp.status, 200)
+                            nonce = json.loads(c_resp.read())["nonce"]
+                    finally:
+                        c_conn.close()
+                    proof = transport.proof(mac_fp, win_id, nonce, method, path)
+                    hdrs.update({
+                        "X-LD-Id": win_id,
+                        "X-LD-Cert": win_ident.certificate,
+                        "X-LD-Nonce": nonce,
+                        "X-LD-Signature": win_ident.sign(proof),
+                    })
+                if body_bytes is not None:
+                    hdrs["Content-Type"] = "application/json; charset=utf-8"
+                    hdrs["Content-Length"] = str(len(body_bytes))
+                conn.request(method, path, body=body_bytes, headers=hdrs)
+                with conn.getresponse() as resp:
+                    raw = resp.read()
+                    return resp.status, json.loads(raw) if raw else None
+            finally:
+                conn.close()
+
+        # Simulate 40 rapid Android auth-check + clipboard bursts (exceeds 32-slot pool if sockets leaked)
+        sent_texts = set()
+        for i in range(40):
+            ac_code, ac_body = android_tls_req("GET", "/api/auth-check")
+            self.assertEqual(ac_code, 200)
+            self.assertTrue(ac_body["ok"])
+            txt = f"burst-msg-{i}"
+            sent_texts.add(txt)
+            payload = json.dumps({"text": txt, "sender": "Android", "direction": "received"}).encode("utf-8")
+            code, res = android_tls_req("POST", "/api/clipboard", payload)
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+
+        _, hist = http_json(f"{self.mac_url}/api/history")
+        received_burst = {
+            m["text"] for m in hist["messages"]
+            if m.get("direction") == "received" and m.get("peer_id") == win_id and m.get("text", "").startswith("burst-msg-")
+        }
+        self.assertEqual(received_burst, sent_texts)
+
+        # Unauthenticated inbound TLS POST must return 401 and record a peer diagnostic log entry
+        unauth_payload = json.dumps({"text": "unauth"}).encode("utf-8")
+        u_code, _ = android_tls_req("POST", "/api/clipboard", unauth_payload, signed=False)
+        self.assertEqual(u_code, 401)
+        _, diag = http_json(f"{self.mac_url}/api/diagnostics")
+        logs = diag["logs"]
+        self.assertTrue(any("401" in line and "/api/clipboard" in line for line in logs), f"Expected 401 diag log in {logs[:10]}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

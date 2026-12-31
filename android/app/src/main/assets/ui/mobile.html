@@ -825,7 +825,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta3"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta4"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -1542,10 +1542,21 @@
           const dir = m.direction === "sent" ? "me" : "peer";
           const peerTag = (dir === "me" ? "发给 " : "来自 ") + esc(m.peer || "未知设备");
           if (m.type === "text") {
+            const isErr = m.status === "error";
+            const isSending = m.status === "active";
+            const errHtml = isErr
+              ? `<div style="color:var(--danger);font-size:11.5px;margin-top:3px">${esc(m.error || "发送失败")}</div>`
+              : "";
+            const metaText = isErr
+              ? `${peerTag} · ${esc(m.timeLabel || "")} · 发送失败`
+              : isSending
+                ? `${peerTag} · 发送中…`
+                : `${peerTag} · ${esc(m.timeLabel || "")} · 点击气泡复制`;
             return `
               <div class="msg-row ${dir}">
                 <div class="bubble" data-copy-text="${esc(m.text)}">${esc(m.text)}</div>
-                <div class="msg-meta">${peerTag} · ${esc(m.timeLabel || "")} · 点击气泡复制</div>
+                ${errHtml}
+                <div class="msg-meta">${metaText}</div>
               </div>
             `;
           }

@@ -588,10 +588,13 @@ class _WanSession:
         if self.closed.is_set():
             return
         if notify:
-            try:
-                self.send_ctrl({'type': 'bye'})
-            except Exception:
-                pass
+            for attempt in range(2):
+                try:
+                    self.send_ctrl({'type': 'bye'})
+                except Exception:
+                    break
+                if self.transport == 'p2p' and attempt == 0:
+                    time.sleep(0.04)
         self.closed.set()
         self.channel.close()
         with self._rpc_lock:
@@ -1411,6 +1414,7 @@ class WanManager:
                     hs.cancelled.set()
                     self._pending.pop(sid, None)
         if sess:
+            self._state.diag_log.add('wan', f'disconnected WAN session {device_id[:8]}')
             sess.close(notify=notify)
         return {'ok': True, 'status': self.status()}
 

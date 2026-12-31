@@ -168,6 +168,7 @@ class LanDropHTTPServer(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         pool = self._pools[client_address[0] == '127.0.0.1']
         if not pool.acquire(blocking=False):
+            self.state.diag_log.add('server', f'rejected inbound connection from {client_address[0]}: pool full')
             self.shutdown_request(request)
             return
         try:
@@ -194,7 +195,10 @@ class LanDropHTTPServer(ThreadingHTTPServer):
                 return super().finish_request(request, client_address)
             with self.state.trust.identity.server_context.wrap_socket(request, server_side=True) as tls:
                 super().finish_request(tls, client_address)
-        except (ConnectionError, TimeoutError, ssl.SSLError):
+        except ssl.SSLError as exc:
+            self.state.diag_log.add('tls', f'inbound TLS error from {client_address[0]}: {exc}')
+            return
+        except (ConnectionError, TimeoutError):
             return
 
 class LanDropRequestHandler(BaseHTTPRequestHandler):
@@ -231,6 +235,8 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                 pass
             finally:
                 self.connection.settimeout(self.timeout)
+        if isinstance(self.connection, ssl.SSLSocket):
+            self.state.diag_log.add('peer', f'{self.command} {self.path} from {self.client_address[0]} -> {status}: {reason}')
         self._send_json({'error': reason}, status)
         return False
 
@@ -240,6 +246,8 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         if ('Transfer-Encoding' in self.headers or not length.isascii() or not length.isdecimal()
                 or len(length) > 19 or int(length) > 2**63-1 or (self.command == 'GET' and int(length))
                 or any(len(self.headers.get_all(k, [])) > 1 for k in ('Content-Length', 'Host', 'Origin', 'X-LanDrop-Local'))):
+            if isinstance(self.connection, ssl.SSLSocket):
+                self.state.diag_log.add('peer', f'{self.command} {path} from {self.client_address[0]} -> 400: invalid length/TE')
             self._send_json({'error': '无效的请求长度'}, 400)
             return False
         self.connection.settimeout(90)
@@ -279,6 +287,11 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+        if not self.close_connection:
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
 
     def _read_json(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length") or "0")
@@ -557,6 +570,12 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             if not started:
                 self._send_json({'error': 'File not found'}, 404)
             self.close_connection = True
+        finally:
+            if not self.close_connection:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -1019,6 +1038,8 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             text = body.get('text')
             if not isinstance(text, str) or not text.strip():
+                if isinstance(self.connection, ssl.SSLSocket):
+                    self.state.diag_log.add('peer', f'POST /api/clipboard from {self.client_address[0]} -> 400: empty text')
                 self._send_json({"ok": False, "error": "内容不能为空"}, 400)
                 return
             sender = str(body.get("sender") or self.client_address[0])
@@ -1036,4 +1057,6 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             msg = self.state.add_message(text=text, sender=sender, direction=direction, peer_id=peer_id, peer_name=peer_name)
             self._send_json({"ok": True, "message": msg})
         except Exception as e:
+            if isinstance(self.connection, ssl.SSLSocket):
+                self.state.diag_log.add('peer', f'POST /api/clipboard from {self.client_address[0]} -> 400: {e}')
             self._send_json({"ok": False, "error": str(e)}, 400)

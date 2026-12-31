@@ -485,8 +485,24 @@ class LanDropEngine private constructor(private val app: Context) {
         if (!host.matches(Regex("""(\d{1,3}\.){3}\d{1,3}"""))) return false
         val address = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
         // RouteInfo.hasGateway() was only made public in API 29.
-        return address.isSiteLocalAddress && links.routes.any {
+        if (address.isSiteLocalAddress && links.routes.any {
             !it.isDefaultRoute && it.gateway?.isAnyLocalAddress != false && it.matches(address)
+        }) return true
+        val target = address.address
+        if (!address.isSiteLocalAddress || target.size != 4) return false
+        return links.linkAddresses.any { la ->
+            val local = la.address
+            val prefix = la.prefixLength
+            if (local !is Inet4Address || prefix !in 1..30) return@any false
+            val lb = local.address
+            val full = prefix / 8
+            val rem = prefix % 8
+            for (i in 0 until full) if (lb[i] != target[i]) return@any false
+            if (rem > 0) {
+                val mask = (0xFF shl (8 - rem)) and 0xFF
+                if ((lb[full].toInt() and mask) != (target[full].toInt() and mask)) return@any false
+            }
+            true
         }
     }
 
@@ -583,8 +599,12 @@ class LanDropEngine private constructor(private val app: Context) {
             .sortedWith(compareBy<Peer> { it.deviceName.lowercase(Locale.ROOT) }.thenBy { it.deviceId })
     }
 
-    private fun chooseSelected(live: List<Peer>): Peer? =
+    private fun chooseSelected(live: List<Peer>): Peer? {
         live.firstOrNull { it.deviceId == selectedId && it.url == selectedUrl && it.fingerprint == selectedFingerprint }
+            ?.let { return it }
+        return live.firstOrNull { it.deviceId == selectedId && it.fingerprint == selectedFingerprint }
+            ?.also { selectedUrl = it.url }
+    }
 
     fun selectedPeer(): Peer? = synchronized(lock) { chooseSelected(livePeers()) }
 
@@ -871,6 +891,7 @@ class LanDropEngine private constructor(private val app: Context) {
             instanceFollowRedirects = false
             useCaches = false
             setRequestProperty("Accept-Encoding", "identity")
+            setRequestProperty("Connection", "close")
             synchronized(this@LanDropEngine) {
                 if (!started) throw IOException("后台传输已暂停")
                 outbound.add(this)
@@ -878,10 +899,10 @@ class LanDropEngine private constructor(private val app: Context) {
         }
     }
 
-    private fun release(conn: HttpsURLConnection, forceClose: Boolean = false) {
+    private fun release(conn: HttpsURLConnection, forceClose: Boolean = true) {
         outbound.remove(conn)
-        // Do NOT call conn.disconnect() on normal Keep-Alive completion so Android's
-        // HttpsURLConnection pool reuses the warm TLS 1.3 socket across chunks.
+        // SecureLink.configure() uses a fresh SSLContext per request, so sockets cannot
+        // be reused across calls; always disconnect to avoid holding peer worker slots.
         if (forceClose) {
             runCatching { conn.disconnect() }
         }
@@ -968,21 +989,23 @@ class LanDropEngine private constructor(private val app: Context) {
     }
 
     private fun postJson(peer: Peer, path: String, body: JSONObject): JSONObject {
+        val payload = body.toString().toByteArray(Charsets.UTF_8)
         val conn = authenticated(peer, "POST", path)
         conn.connectTimeout = 5000
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.readTimeout = 15000
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        conn.setFixedLengthStreamingMode(payload.size)
         try {
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode
             val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
             if (code == 401 || code == 403) throw AuthException(errorFromResponse(text, "请在对方设备核对指纹并信任本机"))
             if (code !in 200..299) throw IOException(errorFromResponse(text, "服务器返回 $code"))
             return JSONObject(text).also { if (it.opt("ok") != true) throw IOException("对方未确认接收") }
         } finally {
-            release(conn)
+            release(conn, forceClose = true)
         }
     }
 
@@ -1002,13 +1025,17 @@ class LanDropEngine private constructor(private val app: Context) {
                 try {
                     conn.connectTimeout = 3500
                     conn.readTimeout = 3500
-                    when (val code = conn.responseCode) {
+                    val code = conn.responseCode
+                    runCatching {
+                        readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream, 4096)
+                    }
+                    when (code) {
                         200 -> Unit
                         401, 403 -> throw AuthException("请在对方设备核对指纹并信任本机")
                         else -> throw IOException("服务器返回 $code")
                     }
                 } finally {
-                    release(conn)
+                    release(conn, forceClose = true)
                 }
             })
         }
@@ -1054,6 +1081,7 @@ class LanDropEngine private constructor(private val app: Context) {
         ctrl: TransferControl? = null,
         readTimeoutMs: Int = 15_000,
     ): Pair<Int, String> {
+        val payload = body.toString().toByteArray(Charsets.UTF_8)
         val conn = authenticated(peer, "POST", path)
         ctrl?.activeConn?.set(conn)
         conn.connectTimeout = 5000
@@ -1061,14 +1089,15 @@ class LanDropEngine private constructor(private val app: Context) {
         conn.doOutput = true
         conn.readTimeout = readTimeoutMs
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        conn.setFixedLengthStreamingMode(payload.size)
         return try {
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode
             val text = readStreamText(if (code in 200..299) conn.inputStream else conn.errorStream)
             Pair(code, text)
         } finally {
             ctrl?.activeConn?.compareAndSet(conn, null)
-            release(conn)
+            release(conn, forceClose = true)
         }
     }
 
