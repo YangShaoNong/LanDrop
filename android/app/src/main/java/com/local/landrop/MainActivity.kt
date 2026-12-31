@@ -906,7 +906,9 @@ class MainActivity : AppCompatActivity() {
                         logDiag("已发起 P2P 直连（stage=$stage）")
                         runOnUiThread {
                             pushStateToWeb()
-                            if (replyTicket.isNotBlank()) {
+                            if (stage == "already_connected") {
+                                emitEvent("toast", "已与对方建立 P2P 直连，无需再粘贴回复口令")
+                            } else if (replyTicket.isNotBlank()) {
                                 emitEvent("wanReply", "已生成回执口令，请发回给对方完成双向打洞", mapOf("ticket" to replyTicket))
                             } else {
                                 emitEvent("toast", "正在尝试 UDP 打洞直连…")

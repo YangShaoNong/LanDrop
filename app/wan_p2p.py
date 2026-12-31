@@ -44,10 +44,13 @@ RELAY_SLICE_MAX = 256 * 1024
 STUN_MAGIC_COOKIE = 0x2112A442
 STUN_SERVERS: Tuple[Tuple[str, int], ...] = (
     ('stun.miwifi.com', 3478),
-    ('stun.qq.com', 3478),
-    ('stun.cloudflare.com', 3478),
+    ('stun.chat.bilibili.com', 3478),
+    ('stun.syncthing.net', 3478),
     ('stun.l.google.com', 19302),
+    ('stun.cloudflare.com', 3478),
 )
+
+_FAKE_IP_NET = ipaddress.IPv4Network('198.18.0.0/15')
 
 TICKET_PREFIX = 'LDP2P-'
 WINDOW_SIZE = 64
@@ -339,18 +342,26 @@ def unpack_file_slice(body: bytes) -> Optional[Tuple[str, int, bytes]]:
     return uid_hex, offset, body[24:]
 
 
+def _is_usable_local_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+        return False
+    if addr in _FAKE_IP_NET:
+        return False
+    return True
+
+
 def gather_local_endpoints(port4: int, port6: int = 0) -> List[str]:
     eps: List[str] = []
     # Collect non-loopback private IPv4 for same-LAN/hairpin P2P fallback
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
-            try:
-                addr = ipaddress.IPv4Address(ip)
-            except ValueError:
-                continue
-            if not addr.is_loopback and not addr.is_link_local and not addr.is_unspecified:
-                ep = format_endpoint(str(addr), port4)
+            if _is_usable_local_ipv4(ip):
+                ep = format_endpoint(ip, port4)
                 if ep not in eps:
                     eps.append(ep)
     except OSError:
@@ -359,9 +370,8 @@ def gather_local_endpoints(port4: int, port6: int = 0) -> List[str]:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(('10.255.255.255', 1))
             ip = s.getsockname()[0]
-            addr = ipaddress.IPv4Address(ip)
-            if not addr.is_loopback and not addr.is_link_local:
-                ep = format_endpoint(str(addr), port4)
+            if _is_usable_local_ipv4(ip):
+                ep = format_endpoint(ip, port4)
                 if ep not in eps:
                     eps.insert(0, ep)
     except OSError:
@@ -550,7 +560,7 @@ class UdpP2PNode:
         self._on_session_packet = on_session_packet
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._stun_waiters: Dict[bytes, Tuple[threading.Event, List[Optional[Tuple[str, int]]]]] = {}
+        self._stun_waiters: Dict[bytes, Callable[[Optional[Tuple[str, int]]], None]] = {}
 
         self.sock4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock4.bind(('0.0.0.0', 0))
@@ -615,11 +625,9 @@ class UdpP2PNode:
             if len(packet) >= 20 and packet[0] == 0x01 and packet[1] == 0x01:
                 tx_id = packet[8:20]
                 with self._lock:
-                    waiter = self._stun_waiters.get(tx_id)
+                    waiter = self._stun_waiters.pop(tx_id, None)
                 if waiter is not None:
-                    ev, holder = waiter
-                    holder[0] = parse_stun_response(packet, tx_id)
-                    ev.set()
+                    waiter(parse_stun_response(packet, tx_id))
                     continue
             if len(packet) < 3 or packet[:2] != MAGIC:
                 continue
@@ -638,8 +646,9 @@ class UdpP2PNode:
                 except Exception:
                     pass
 
-    def probe_stun(self, servers: Tuple[Tuple[str, int], ...] = STUN_SERVERS, timeout: float = 1.5) -> Dict[str, Any]:
-        mapped: List[Tuple[str, int]] = []
+    def probe_stun(self, servers: Tuple[Tuple[str, int], ...] = STUN_SERVERS, timeout: float = 2.0) -> Dict[str, Any]:
+        proxy_tun = False
+        targets: List[Tuple[Tuple[str, int], Tuple[str, int]]] = []
         for host, port in servers:
             if self._stop.is_set():
                 break
@@ -650,44 +659,80 @@ class UdpP2PNode:
                 target = infos[0][4][:2]
             except OSError:
                 continue
+            try:
+                if ipaddress.IPv4Address(target[0]) in _FAKE_IP_NET:
+                    proxy_tun = True
+            except ValueError:
+                pass
+            targets.append(((host, port), target))
+
+        mapped: List[Tuple[str, int]] = []
+        responded_servers: set[Tuple[str, int]] = set()
+        done_txs: set[bytes] = set()
+        tx_ids: List[bytes] = []
+        cond = threading.Condition()
+        deadline = time.monotonic() + timeout
+
+        def _make_cb(tx: bytes, srv: Tuple[str, int]) -> Callable[[Optional[Tuple[str, int]]], None]:
+            def _cb(res: Optional[Tuple[str, int]]) -> None:
+                with cond:
+                    done_txs.add(tx)
+                    if res is not None:
+                        responded_servers.add(srv)
+                        mapped.append(res)
+                    cond.notify_all()
+            return _cb
+
+        for srv, target in targets:
+            if self._stop.is_set():
+                break
             tx_id = os.urandom(12)
+            tx_ids.append(tx_id)
             req = build_stun_request(tx_id)
-            ev = threading.Event()
-            holder: List[Optional[Tuple[str, int]]] = [None]
             with self._lock:
-                self._stun_waiters[tx_id] = (ev, holder)
+                self._stun_waiters[tx_id] = _make_cb(tx_id, srv)
             try:
                 self.sock4.sendto(req, target)
-                if ev.wait(timeout=timeout) and holder[0] is not None:
-                    res = holder[0]
-                    if res not in mapped:
-                        mapped.append(res)
             except OSError:
-                pass
-            finally:
                 with self._lock:
                     self._stun_waiters.pop(tx_id, None)
-            if len(mapped) >= 2:
-                break
+                with cond:
+                    done_txs.add(tx_id)
+
+        expected_count = len(tx_ids)
+        if expected_count > 0:
+            with cond:
+                while (
+                    not self._stop.is_set()
+                    and len(responded_servers) < 2
+                    and len(done_txs) < expected_count
+                ):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    cond.wait(timeout=min(rem, 0.2))
+
+        with self._lock:
+            for tx_id in tx_ids:
+                self._stun_waiters.pop(tx_id, None)
+
+        public_endpoints: List[str] = []
+        for ip, p in mapped:
+            ep = format_endpoint(ip, p)
+            if ep not in public_endpoints:
+                public_endpoints.append(ep)
 
         local_eps = gather_local_endpoints(self.port4, self.port6)
         has_ipv6 = any(ep.startswith('[') for ep in local_eps)
-        endpoints: List[str] = []
-        for ip, p in mapped:
-            ep = format_endpoint(ip, p)
-            if ep not in endpoints:
-                endpoints.append(ep)
+        endpoints: List[str] = list(public_endpoints)
         for ep in local_eps:
             if ep not in endpoints:
                 endpoints.append(ep)
 
         if len(mapped) >= 2:
-            ports = {p for _, p in mapped}
-            nat_type = 'cone' if len(ports) == 1 else 'symmetric'
+            nat_type = 'cone' if len(set(mapped)) == 1 else 'symmetric'
         elif has_ipv6:
             nat_type = 'ipv6'
-        elif len(mapped) == 1:
-            nat_type = 'unknown'
         else:
             nat_type = 'unknown'
 
@@ -695,7 +740,8 @@ class UdpP2PNode:
             'nat_type': nat_type,
             'stun_ok': len(mapped) > 0,
             'ipv6_ok': has_ipv6,
-            'public_endpoints': [format_endpoint(ip, p) for ip, p in mapped],
+            'proxy_tun': proxy_tun,
+            'public_endpoints': public_endpoints,
             'endpoints': endpoints,
             'port4': self.port4,
             'port6': self.port6,

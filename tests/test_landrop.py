@@ -1245,5 +1245,89 @@ class TestLanDropEndToEnd(unittest.TestCase):
         logs = diag["logs"]
         self.assertTrue(any("401" in line and "/api/clipboard" in line for line in logs), f"Expected 401 diag log in {logs[:10]}")
 
+    def test_25_wan_p2p_reply_after_connect_and_keepalive_timeout(self):
+        from app import wan_p2p as p2p
+
+        self.assertFalse(p2p._is_usable_local_ipv4("198.18.0.1"))
+        self.assertTrue(p2p._is_usable_local_ipv4("192.168.137.130"))
+
+        mac_id = self.mac_cfg.device_id
+        win_id = self.win_cfg.device_id
+        mac_fp = self.mac_state.trust.identity.fingerprint
+        win_fp = self.win_state.trust.identity.fingerprint
+        http_json(f"{self.mac_url}/api/revoke", "POST", {"device_id": win_id})
+        http_json(f"{self.win_url}/api/revoke", "POST", {"device_id": mac_id})
+
+        mac_port = self.mac_state.wan._ensure_udp().port4
+        win_port = self.win_state.wan._ensure_udp().port4
+        try:
+            inv = self.mac_state.wan.create_p2p_invite(run_stun=False)
+            self.assertTrue(inv["ok"])
+            reply = self.win_state.wan.connect_p2p_ticket(
+                inv["ticket"],
+                run_stun=False,
+                extra_endpoints=[f"127.0.0.1:{mac_port}"],
+            )
+            self.assertEqual(reply["stage"], "reply")
+            self.assertTrue(reply["reply_ticket"].startswith("LDP2P-"))
+
+            deadline = time.monotonic() + 6.0
+            mac_peer = win_peer = None
+            while time.monotonic() < deadline:
+                mac_peer = self.mac_state.wan.get_peer(win_id)
+                win_peer = self.win_state.wan.get_peer(mac_id)
+                if mac_peer and win_peer and mac_peer["wan_transport"] == "p2p" and win_peer["wan_transport"] == "p2p":
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(mac_peer)
+            self.assertIsNotNone(win_peer)
+            self.assertEqual(mac_peer["wan_transport"], "p2p")
+            self.assertEqual(win_peer["wan_transport"], "p2p")
+
+            http_json(
+                f"{self.mac_url}/api/trust", "POST",
+                {"device_id": win_id, "url": f"wan://{win_id}", "fingerprint": win_fp},
+            )
+            http_json(
+                f"{self.win_url}/api/trust", "POST",
+                {"device_id": mac_id, "url": f"wan://{mac_id}", "fingerprint": mac_fp},
+            )
+
+            prev_reply = self.mac_state.wan.status()["last_reply_ticket"]
+            dup = self.mac_state.wan.connect_p2p_ticket(
+                reply["reply_ticket"],
+                run_stun=False,
+                extra_endpoints=[f"127.0.0.1:{win_port}"],
+            )
+            self.assertEqual(dup["stage"], "already_connected")
+            self.assertEqual(dup["reply_ticket"], "")
+            self.assertEqual(dup["status"]["last_reply_ticket"], prev_reply)
+
+            wan_hdrs = {
+                "X-LD-Target": win_id,
+                "X-LD-Url": f"wan://{win_id}",
+                "X-LD-Expected": win_fp,
+            }
+            code, res = http_json(f"{self.mac_url}/api/relay/clipboard", "POST", {"text": "p2p-after-late-reply"}, wan_hdrs)
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            win_msgs = http_json(f"{self.win_url}/api/history")[1]["messages"]
+            self.assertTrue(any(m.get("text") == "p2p-after-late-reply" and m.get("peer_id") == mac_id for m in win_msgs))
+
+            # Simulate dead link beyond 18s keepalive timeout
+            mac_sess = self.mac_state.wan._sessions_by_peer[win_id]
+            mac_sess.last_rx_at -= 25.0
+            self.mac_state.wan._tick_once(send_ping=True)
+            self.assertIsNone(self.mac_state.wan.get_peer(win_id))
+            self.assertTrue(mac_sess.closed.is_set())
+            _, diag = http_json(f"{self.mac_url}/api/diagnostics")
+            self.assertTrue(
+                any("P2P keepalive timeout" in line for line in diag["logs"]),
+                f"Expected keepalive timeout log in {diag['logs'][:10]}",
+            )
+        finally:
+            self.mac_state.wan.disconnect(win_id, notify=False)
+            self.win_state.wan.disconnect(mac_id, notify=False)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

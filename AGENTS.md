@@ -26,7 +26,8 @@
 - `3.0.3-alpha2` / `3.0.3-beta2`：优化桌面端（macOS / Windows）对话与设备列表逻辑——已信任设备默认常驻侧边栏（离线可见，支持侧边栏与设置页一键取消固定/重新固定，状态持久化于后端 `config.json`）、全链路为聊天与文件传输写入 `peer_id` 严格按设备隔离对话、未选设备不默认混显、新增未读消息角标、修复 Android 系统图标大小写匹配。
 - `3.0.3-alpha3` / `3.0.3-beta3`：三端同步落地跨公网传输 `LanDrop-WAN-v2`——零服务器 `LDP2P-...` 口令 UDP 打洞直连（STUN + IPv6 + ECDH + ECDSA + SACK 可靠 UDP）、短口令 `LD-XXXX-XXXX` 信令与可自建 HTTPS 密文中继自动兜底（`X-Relay-Token` 可选鉴权 + Dockerfile/Caddy 部署指南）。
 - `3.0.3-alpha4` / `3.0.3-beta4`：修复局域网手机→Mac 收不到消息问题——Android 端每请求显式 `Connection: close`、释放即断开 socket、`probeTrust` 排空响应体、JSON POST 显式 `setFixedLengthStreamingMode`、修复 `Wifi.onLink` 子网掩码兜底与 LAN/WAN 切换保留选中设备、消息气泡显示发送中/失败原因；Mac/桌面端响应后恢复 12s 空闲超时并记录入站连接池满/TLS 错误/401/403/400 诊断日志；P2P `bye` 双发减少残留会话。
-- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha5` / `3.0.3-beta5`** 起算。
+- `3.0.3-alpha5` / `3.0.3-beta5`：修复跨公网 P2P 直连“已连接仍等待对方确认超时”问题——已建连会话收到延迟回复口令时直接复用（返回 `already_connected`、不覆盖密钥/不生成假回执）、新增 18s P2P 心跳超时淘汰与 6s 候选地址探测漫游、STUN 改为并行探测并按 `(IP, port)` 判别圆锥/对称 NAT、过滤并告警代理 TUN Fake-IP（`198.18.0.0/15`）。
+- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha6` / `3.0.3-beta6`** 起算。
 
 ## 2. 打包产物存放规范
 

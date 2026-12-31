@@ -1087,16 +1087,26 @@ function renderWan() {
   }
   if ($("wanEndpointsHint")) {
     const pubs = w.public_endpoints || [];
-    $("wanEndpointsHint").textContent = pubs.length
+    let hint = pubs.length
       ? `公网端点：${pubs.slice(0, 2).join(" / ")}`
       : (w.ipv6_ok ? "已发现 IPv6 公网地址" : "");
+    if (w.proxy_tun) {
+      const tunWarn = "检测到代理 TUN（Fake-IP），可能影响跨网 UDP 打洞，建议关闭 TUN 或改用中继";
+      hint = hint ? `${hint} · ${tunWarn}` : tunWarn;
+    }
+    $("wanEndpointsHint").textContent = hint;
   }
   if ($("wanP2PMyTicket") && w.last_invite_ticket) {
     $("wanP2PMyTicket").textContent = w.last_invite_ticket;
   }
-  if ($("wanP2PReplyWrap") && $("wanP2PReplyTicket") && w.last_reply_ticket) {
-    $("wanP2PReplyWrap").style.display = "";
-    $("wanP2PReplyTicket").textContent = w.last_reply_ticket;
+  if ($("wanP2PReplyWrap") && $("wanP2PReplyTicket")) {
+    if (w.last_reply_ticket) {
+      $("wanP2PReplyWrap").style.display = "";
+      $("wanP2PReplyTicket").textContent = w.last_reply_ticket;
+    } else {
+      $("wanP2PReplyWrap").style.display = "none";
+      $("wanP2PReplyTicket").textContent = "";
+    }
   }
 
   const badge = $("wanNodeStatus");
@@ -1767,7 +1777,9 @@ function bindEvents() {
       renderPeers();
       renderHeader();
       renderWan();
-      if (res.reply_ticket) {
+      if (res.stage === "already_connected") {
+        toast("已与对方建立 P2P 直连，无需再粘贴回复口令");
+      } else if (res.reply_ticket) {
         if (navigator.clipboard) await navigator.clipboard.writeText(res.reply_ticket).catch(() => {});
         toast("已开始打洞！若双方均在 NAT 后，请将回复口令发回对方（已自动复制）");
       } else {

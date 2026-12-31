@@ -45,6 +45,8 @@ ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 WAN_PARTIAL_DIR_NAME = '.landrop-wan-partial'
 WAN_CHUNK_SIZE = 256 * 1024  # 256 KiB logical chunk size
 DEFAULT_P2P_TIMEOUT_S = 3.5
+P2P_KEEPALIVE_TIMEOUT_S = 18.0
+P2P_PROBE_CANDIDATES_AFTER_S = 6.0
 
 
 def _gen_code() -> str:
@@ -198,6 +200,8 @@ class _WanSession:
         relay_room: str = '',
         relay_url: str = '',
         relay_token: str = '',
+        local_pub_b64u: str = '',
+        candidate_addrs: Optional[List[Tuple[str, int]]] = None,
     ) -> None:
         self.manager = manager
         self.session_id = session_id
@@ -214,8 +218,15 @@ class _WanSession:
         self.relay_room = relay_room
         self.relay_url = relay_url
         self.relay_token = relay_token
+        self.local_pub_b64u = local_pub_b64u
+        self._candidates_lock = threading.Lock()
+        self.candidate_addrs: List[Tuple[str, int]] = []
+        if candidate_addrs:
+            self.add_candidates(candidate_addrs)
         self.connected_at = time.time()
-        self.last_seen = time.monotonic()
+        now_mono = time.monotonic()
+        self.last_seen = now_mono
+        self.last_rx_at = now_mono
         self.rtt_ms = 0
         self.closed = threading.Event()
 
@@ -233,6 +244,24 @@ class _WanSession:
             send_raw=self._send_udp_raw,
             on_deliver=self._on_deliver,
         )
+
+    def add_candidates(self, addrs: List[Tuple[str, int]]) -> List[Tuple[str, int]]:
+        added: List[Tuple[str, int]] = []
+        with self._candidates_lock:
+            for addr in addrs:
+                if addr not in self.candidate_addrs and len(self.candidate_addrs) < 12:
+                    self.candidate_addrs.append(addr)
+                    added.append(addr)
+        return added
+
+    def snapshot_candidates(self) -> List[Tuple[str, int]]:
+        with self._candidates_lock:
+            return list(self.candidate_addrs)
+
+    def mark_rx(self) -> None:
+        now = time.monotonic()
+        self.last_seen = now
+        self.last_rx_at = now
 
     def _send_udp_raw(self, pkt: bytes) -> None:
         if self.remote_addr and self.manager._udp:
@@ -323,7 +352,7 @@ class _WanSession:
         try:
             self.send_ctrl(payload)
             if not ev.wait(timeout=timeout):
-                raise TimeoutError('等待对方确认超时')
+                raise TimeoutError('等待对方确认超时（P2P 链路无响应，可能受对称 NAT、代理 TUN 或网络切换影响）')
             resp = holder[0] or {'ok': False, 'error': '无响应'}
             if resp.get('ok') is False:
                 status = int(resp.get('status') or 400)
@@ -656,11 +685,13 @@ class WanManager:
             'nat_type': 'unknown',
             'stun_ok': False,
             'ipv6_ok': False,
+            'proxy_tun': False,
             'public_endpoints': [],
             'endpoints': [],
             'port4': 0,
             'port6': 0,
         }
+        self._nat_probed_at: float = 0.0
         self._udp: Optional[p2p.UdpP2PNode] = None
         self._pending: Dict[str, _PendingHandshake] = {}
         self._sessions_by_sid: Dict[bytes, _WanSession] = {}
@@ -694,24 +725,49 @@ class WanManager:
                 t.start()
             return self._udp
 
+    def _tick_once(self, now: Optional[float] = None, send_ping: bool = True) -> None:
+        if now is None:
+            now = time.monotonic()
+        with self._lock:
+            sessions = list(self._sessions_by_peer.values())
+        expired: List[_WanSession] = []
+        for sess in sessions:
+            if sess.closed.is_set() or sess.transport != 'p2p':
+                continue
+            if now - sess.last_rx_at >= P2P_KEEPALIVE_TIMEOUT_S:
+                expired.append(sess)
+                continue
+            sess.channel.tick()
+            if send_ping and self._udp:
+                ts_ms = int(time.time() * 1000)
+                pkt = p2p.pack_ping(p2p.TYPE_PING, sess.sid_bytes, ts_ms)
+                if sess.remote_addr:
+                    self._udp.send_to(pkt, sess.remote_addr, is_v6=sess.remote_is_v6)
+                if now - sess.last_rx_at >= P2P_PROBE_CANDIDATES_AFTER_S:
+                    for cand in sess.snapshot_candidates()[:6]:
+                        if cand != sess.remote_addr:
+                            self._udp.send_to(pkt, cand)
+        if expired:
+            with self._lock:
+                actually_expired: List[_WanSession] = []
+                for sess in expired:
+                    if self._sessions_by_peer.get(sess.peer_id) is sess:
+                        self._sessions_by_peer.pop(sess.peer_id, None)
+                    if self._sessions_by_sid.get(sess.sid_bytes) is sess:
+                        self._sessions_by_sid.pop(sess.sid_bytes, None)
+                    actually_expired.append(sess)
+            for sess in actually_expired:
+                self._state.diag_log.add('wan', f'P2P keepalive timeout for {sess.peer_id[:8]}; closed stale session')
+                sess.close(notify=False)
+
     def _tick_loop(self) -> None:
         last_ping = time.monotonic()
         while not self._stop.is_set():
             time.sleep(0.025)
             now = time.monotonic()
-            with self._lock:
-                sessions = list(self._sessions_by_peer.values())
-            for sess in sessions:
-                if sess.closed.is_set():
-                    continue
-                if sess.transport == 'p2p':
-                    sess.channel.tick()
-                    if now - last_ping >= p2p.PING_INTERVAL_S and sess.remote_addr:
-                        ts_ms = int(time.time() * 1000)
-                        pkt = p2p.pack_ping(p2p.TYPE_PING, sess.sid_bytes, ts_ms)
-                        if self._udp:
-                            self._udp.send_to(pkt, sess.remote_addr, is_v6=sess.remote_is_v6)
-            if now - last_ping >= p2p.PING_INTERVAL_S:
+            do_ping = (now - last_ping) >= p2p.PING_INTERVAL_S
+            self._tick_once(now=now, send_ping=do_ping)
+            if do_ping:
                 last_ping = now
 
     def stop(self) -> None:
@@ -731,12 +787,13 @@ class WanManager:
         if udp:
             udp.stop()
 
-    def probe_network(self, servers: Optional[Tuple[Tuple[str, int], ...]] = None, timeout: float = 1.5) -> Dict[str, Any]:
+    def probe_network(self, servers: Optional[Tuple[Tuple[str, int], ...]] = None, timeout: float = 2.0) -> Dict[str, Any]:
         udp = self._ensure_udp()
         info = udp.probe_stun(servers=servers or p2p.STUN_SERVERS, timeout=timeout)
         with self._lock:
             self._nat_info = info
-        self._state.diag_log.add('wan', f"STUN probe nat={info['nat_type']} stun_ok={info['stun_ok']} ipv6={info['ipv6_ok']}")
+            self._nat_probed_at = time.monotonic()
+        self._state.diag_log.add('wan', f"STUN probe nat={info['nat_type']} stun_ok={info['stun_ok']} ipv6={info['ipv6_ok']} proxy_tun={bool(info.get('proxy_tun'))}")
         return self.status()
 
     def _current_endpoints(self, udp: p2p.UdpP2PNode) -> List[str]:
@@ -778,12 +835,18 @@ class WanManager:
 
     def create_p2p_invite(self, run_stun: bool = True) -> Dict[str, Any]:
         udp = self._ensure_udp()
+        now_mono = time.monotonic()
         with self._lock:
-            need_probe = run_stun and not self._nat_info.get('stun_ok') and not self._nat_info.get('ipv6_ok')
+            need_probe = run_stun and (
+                not self._nat_info.get('stun_ok')
+                or not self._nat_info.get('public_endpoints')
+                or (now_mono - self._nat_probed_at) > 60.0
+            )
         if need_probe:
-            info = udp.probe_stun(timeout=1.2)
+            info = udp.probe_stun(timeout=2.0)
             with self._lock:
                 self._nat_info = info
+                self._nat_probed_at = time.monotonic()
         eps = self._current_endpoints(udp)
         with self._lock:
             nat_type = self._nat_info.get('nat_type', 'unknown')
@@ -816,7 +879,31 @@ class WanManager:
             if t and t not in parsed_eps:
                 parsed_eps.append(t)
 
+        sid_bytes = p2p.sid_to_bytes(session_id)
         udp = self._ensure_udp()
+        with self._lock:
+            active_sess = self._sessions_by_sid.get(sid_bytes)
+        if (
+            active_sess is not None
+            and not active_sess.closed.is_set()
+            and active_sess.peer_id == peer_id
+            and active_sess.peer_fp == data['f'].lower()
+        ):
+            added_eps = active_sess.add_candidates(parsed_eps)
+            if active_sess.transport == 'p2p' and added_eps:
+                ts_ms = int(time.time() * 1000)
+                pkt = p2p.pack_ping(p2p.TYPE_PING, active_sess.sid_bytes, ts_ms)
+                for addr in added_eps:
+                    udp.send_to(pkt, addr)
+            self._state.diag_log.add('wan', f'ignored duplicate P2P ticket for active session {session_id[:8]}')
+            return {
+                'ok': True,
+                'stage': 'already_connected',
+                'session_id': session_id,
+                'peer_id': peer_id,
+                'reply_ticket': '',
+                'status': self.status(),
+            }
         with self._lock:
             existing = self._pending.get(session_id)
         if existing is not None:
@@ -841,9 +928,10 @@ class WanManager:
         with self._lock:
             need_probe = run_stun and not self._nat_info.get('stun_ok') and not self._nat_info.get('ipv6_ok')
         if need_probe:
-            info = udp.probe_stun(timeout=1.2)
+            info = udp.probe_stun(timeout=2.0)
             with self._lock:
                 self._nat_info = info
+                self._nat_probed_at = time.monotonic()
         eps = self._current_endpoints(udp)
         with self._lock:
             nat_type = self._nat_info.get('nat_type', 'unknown')
@@ -958,7 +1046,8 @@ class WanManager:
                     existing_sess.remote_addr = addr
                     existing_sess.remote_is_v6 = is_v6
                     existing_sess.transport = 'p2p'
-                    existing_sess.last_seen = time.monotonic()
+                    existing_sess.mark_rx()
+                    existing_sess.add_candidates([addr] + hs.peer_endpoints)
                 else:
                     sess = _WanSession(
                         manager=self,
@@ -975,6 +1064,8 @@ class WanManager:
                         relay_room=hs.relay_room,
                         relay_url=hs.relay_url,
                         relay_token=hs.relay_token,
+                        local_pub_b64u=hs.pub_b64u,
+                        candidate_addrs=hs.peer_endpoints,
                     )
                     self._install_session_locked(sess)
                     hs.connected.set()
@@ -986,11 +1077,17 @@ class WanManager:
                 self._udp.send_to(reply_pkt, addr, is_v6=is_v6)
         elif existing_sess is not None and existing_sess.session_id == sid:
             # Late PUNCH_SYN upgrade (e.g., after relay fallback succeeded first)
+            reply_pkt = None
             with self._lock:
                 existing_sess.remote_addr = addr
                 existing_sess.remote_is_v6 = is_v6
                 existing_sess.transport = 'p2p'
-                existing_sess.last_seen = time.monotonic()
+                existing_sess.mark_rx()
+                if mtype == p2p.TYPE_PUNCH_SYN and existing_sess.local_pub_b64u:
+                    reply_pkt = self._build_punch_packet(p2p.TYPE_PUNCH_ACK, sid, existing_sess.local_pub_b64u)
+            existing_sess.add_candidates([addr])
+            if reply_pkt is not None and self._udp:
+                self._udp.send_to(reply_pkt, addr, is_v6=is_v6)
 
     def _on_session_packet(self, sid_bytes: bytes, pkt: bytes, addr: Tuple[str, int], is_v6: bool) -> None:
         with self._lock:
@@ -1003,19 +1100,31 @@ class WanManager:
                 sess.remote_addr = addr
                 sess.remote_is_v6 = is_v6
                 sess.transport = 'p2p'
+                sess.mark_rx()
+                sess.add_candidates([addr])
         elif mtype == p2p.TYPE_ENC_ACK:
-            sess.channel.on_ack_packet(pkt)
+            if sess.channel.on_ack_packet(pkt):
+                sess.remote_addr = addr
+                sess.remote_is_v6 = is_v6
+                sess.transport = 'p2p'
+                sess.mark_rx()
         elif mtype == p2p.TYPE_PING:
             parsed = p2p.unpack_ping(pkt)
             if parsed and self._udp:
+                if addr == sess.remote_addr:
+                    sess.mark_rx()
                 self._udp.send_to(p2p.pack_ping(p2p.TYPE_PONG, sid_bytes, parsed[2]), addr, is_v6=is_v6)
         elif mtype == p2p.TYPE_PONG:
             parsed = p2p.unpack_ping(pkt)
             if parsed:
+                sess.mark_rx()
+                if addr == sess.remote_addr or addr in sess.snapshot_candidates():
+                    sess.remote_addr = addr
+                    sess.remote_is_v6 = is_v6
+                    sess.transport = 'p2p'
                 rtt = max(1, int(time.time() * 1000) - parsed[2])
                 if 0 < rtt < 60000:
                     sess.rtt_ms = rtt
-                    sess.last_seen = time.monotonic()
 
     # ---------------- Short-code Relay Signaling + Auto P2P Fallback ----------------
     def refresh_code(self) -> Dict[str, Any]:
@@ -1437,6 +1546,7 @@ class WanManager:
                 'nat_type': self._nat_info.get('nat_type', 'unknown'),
                 'stun_ok': bool(self._nat_info.get('stun_ok')),
                 'ipv6_ok': bool(self._nat_info.get('ipv6_ok')),
+                'proxy_tun': bool(self._nat_info.get('proxy_tun')),
                 'public_endpoints': list(self._nat_info.get('public_endpoints') or []),
                 'endpoints': list(self._nat_info.get('endpoints') or []),
                 'last_invite_ticket': self._last_invite_ticket,
