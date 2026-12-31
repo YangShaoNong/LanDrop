@@ -17,6 +17,7 @@ if not defined BASE goto :badpython
   --collect-submodules app --collect-all cryptography ^
   --hidden-import webview.platforms.edgechromium --hidden-import webview.platforms.winforms ^
   --add-data "app\web\index.html;app\web" ^
+  --add-data "frontend;frontend" ^
   --add-data "assets\landrop_1024.png;assets" ^
   --add-data "assets\landrop.ico;assets" ^
   "windows\windows_gui.py" || goto :failed

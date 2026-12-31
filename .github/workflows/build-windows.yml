@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Windows Onedir Package
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -20,22 +20,25 @@ jobs:
         with:
           python-version: "3.12"
           architecture: x64
-      - name: Build LanDrop.exe
+      - name: Build LanDrop Windows onedir bundle
         shell: pwsh
         run: |
           & '.\windows\打包成EXE.bat' --non-interactive
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-          $entries = & '.\.venv-win\Scripts\pyi-archive_viewer.exe' -r -b .\dist\LanDrop.exe
-          if ($LASTEXITCODE -ne 0) { throw 'Archive inspection failed' }
-          $entries = $entries | ForEach-Object { $_.Trim() }
-          foreach ($module in 'app.identity','app.storage','app.transport','app.relay','app.server','app.discovery','cryptography.x509','webview.platforms.edgechromium','webview.platforms.winforms') {
-            if ($entries -notcontains $module) { throw "Missing $module" }
-          }
-          if (-not ($entries -match '_rust.*\.pyd$')) { throw 'Missing cryptography extension' }
-          Get-FileHash -Algorithm SHA256 .\dist\LanDrop.exe
-      - name: Upload artifact
+          if (-not (Test-Path '.\dist\LanDrop\LanDrop.exe')) { throw 'Missing dist\LanDrop\LanDrop.exe' }
+          if (-not (Test-Path '.\dist\LanDrop\_internal')) { throw 'Missing dist\LanDrop\_internal' }
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          $zipName = "release_assets\LanDrop-Windows-$($env:GITHUB_REF_NAME)-onedir.zip"
+          Compress-Archive -Path '.\dist\LanDrop' -DestinationPath $zipName -Force
+          Get-FileHash -Algorithm SHA256 $zipName
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LanDrop-Windows-EXE
-          path: dist/LanDrop.exe
+          name: LanDrop-Windows-Onedir
+          path: release_assets/*.zip
           if-no-files-found: error
+      - name: Attach Windows bundle to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*.zip

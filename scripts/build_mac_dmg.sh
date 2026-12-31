@@ -25,9 +25,9 @@ swiftc \
 
 echo "[2/4] 写入应用资源与 Info.plist..."
 BACKEND="$APP/Contents/Resources/backend"
-mkdir -p "$BACKEND/app/web" "$BACKEND/assets"
+mkdir -p "$BACKEND/app/web" "$BACKEND/assets" "$BACKEND/frontend/styles" "$BACKEND/frontend/js"
 # Ship only runtime files, never caches, backups, test identities or local settings.
-for src in "$ROOT/landrop.py" "$ROOT/app/"*.py "$ROOT/app/web/index.html" "$ROOT/assets/landrop_1024.png" "$ROOT/assets/LanDrop.icns"; do
+for src in "$ROOT/landrop.py" "$ROOT/app/"*.py "$ROOT/app/web/index.html" "$ROOT/assets/landrop_1024.png" "$ROOT/assets/LanDrop.icns" "$ROOT/frontend/"*.html "$ROOT/frontend/styles/"*.css "$ROOT/frontend/js/"*.js; do
   [[ -f "$src" && ! -L "$src" ]] || { echo "资源缺失或为符号链接：$src" >&2; exit 1; }
   dest="$BACKEND/${src#"$ROOT/"}"
   if [[ "$src" == "$ROOT/assets/LanDrop.icns" ]]; then dest="$APP/Contents/Resources/LanDrop.icns"; fi
@@ -52,9 +52,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.3.0</string>
+  <string>3.0.0</string>
   <key>CFBundleVersion</key>
-  <string>11</string>
+  <string>12</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>

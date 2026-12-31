@@ -112,7 +112,7 @@ def server_ready(port: int) -> bool:
             if response.status == 200:
                 info = json.loads(response.read(65536))
                 return (isinstance(info, dict) and info.get('http_port') == port
-                        and info.get('version') == '2.3.0' and bool(info.get('device_id'))
+                        and info.get('version') == '3.0.0' and bool(info.get('device_id'))
                         and info.get('pid') == os.getpid() and bool(info.get('fingerprint')))
         except (OSError, HTTPException, ValueError):
             pass
@@ -278,7 +278,7 @@ def run(directory: Path) -> int:
                 return 1
             log(directory, 'server-ready')
             discovery.start()
-            return show_ui(f'http://127.0.0.1:{server.server_port}/', directory)
+            return show_ui(f'http://127.0.0.1:{server.server_port}/v3/', directory)
         finally:
             discovery.stop()
             server.shutdown()

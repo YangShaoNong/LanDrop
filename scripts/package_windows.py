@@ -21,7 +21,7 @@ REQUIRED = (
 
 def sources(root: Path) -> list[Path]:
     files = {Path(name) for name in REQUIRED}
-    for folder in ('app', 'windows'):
+    for folder in ('app', 'windows', 'frontend'):
         for path in (root / folder).rglob('*'):
             rel = path.relative_to(root)
             if any(p.startswith('.') or p in {'__pycache__', 'node_modules', 'build', 'dist'}
@@ -30,6 +30,9 @@ def sources(root: Path) -> list[Path]:
             suffix = path.suffix.lower()
             if folder == 'windows':
                 if suffix in {'.bat', '.cmd', '.vbs', '.py', '.ps1', '.spec', '.manifest'}:
+                    files.add(rel)
+            elif folder == 'frontend':
+                if suffix in {'.html', '.js', '.css', '.svg', '.png', '.webp'}:
                     files.add(rel)
             elif suffix == '.py' or (rel.parts[:2] == ('app', 'web') and
                                      suffix in {'.html', '.js', '.css', '.svg', '.png', '.webmanifest'}):
