@@ -1,28 +1,22 @@
-# LanDrop v3.0.0
+# LanDrop v3.0.1
 
-**LanDrop** 是一款纯本地优先、跨平台（macOS / Windows / Android）的端到端加密文件快传工具。无需注册账号，支持局域网高速直传、Windows 移动热点双向探测、分块断点续传以及跨公网零知识密文中继。
+本次更新重点完成了 **Android 端全新液态玻璃 UI 全面落地**，并为 **Mac / Windows / Android 三端诊断中心新增“单项警告忽略”开关**，同时补齐了 Android 正式 Release 签名配置支持。
 
 ---
 
-## 本次核心更新（v3.0.0）
+## 本次更新内容（v3.0.1）
 
-### 1. 全新前后端分离架构 & 液态玻璃 UI
-- **扁平液态玻璃设计**：重构桌面端与手机端界面，采用通透液态玻璃悬浮岛、统一线性 SVG 图标与高对比度文字，支持浅色 / 深色 / 跟随系统三态主题。
-- **个性化背景与纯 CPU 软解模式**：内置 5 套精选渐变壁纸并支持上传本地图片、调节玻璃浓度与模糊度；支持自动检测显卡驱动并一键切换 **纯 CPU 软解兼容模式**（零 GPU 依赖），老旧显卡或无驱动环境也能流畅打开。
-- **macOS 访达（Finder）风格共享箱**：支持图标网格 / 列表视图、目录面包屑导航、文件名搜索，以及**自定义多共享目录**管理。
-- **内置应用内诊断中心**：图形窗口独立于后端服务，即使后端离线、端口冲突或权限受限，界面依然正常打开并在应用内给出明确排查指引，支持一键复制脱敏诊断报告。
+### 1. Android 端全新液态玻璃 UI（三端视觉彻底统一）
+- `MainActivity.kt` 升级为系统原生 WebView 托管全新液态玻璃前端，并通过 `AndroidBridge` 直连原生 `LanDropEngine`（TLS 1.3、分块断点续传、热点双向探测、系统文件与目录选择器全部保持原生能力）。
+- 新增顶部下拉设备切换抽屉 + 底部 4 栏悬浮液态玻璃 Tab（`传输 / 设备 / 共享箱 / 个性与诊断`）。
+- 支持 4 套预设壁纸 + 上传本地图片、浅色 / 深色 / 跟随系统三态主题切换、GPU 液态玻璃 / 纯 CPU 软解切换，以及玻璃模糊度实时调节。
 
-### 2. 传输引擎升级（三端统一）
-- **分块断点续传**：默认 2 MiB 分块传输，中断或暂停后自动跳过已传分块续传。
-- **双重完整性校验**：每块独立 SHA-256 校验（损坏仅重传单块），合并完成后再次整文件 SHA-256 校验。
-- **队列控制与策略**：支持暂停 / 继续 / 取消（自动清理远端临时文件）、单块指数退避自动重试、实时速度与剩余时间（ETA）预测、接收端磁盘空间预检（507 拦截），以及同名文件策略（自动重命名 / 跳过已有 / 覆盖同名）。
+### 2. 三端诊断中心新增「忽略警告」开关
+- Mac、Windows、Android 三端诊断中心中，每一条 `警告 (warn)` 项均支持单独点击 **「忽略此提醒 / 恢复提醒」**（本地持久化）。
+- 当用户主动不想使用某项功能（例如不配置跨公网中继节点）时，忽略该提醒后将不再触发顶部黄色横幅或异常徽章；真正的严重错误（`error`）不可忽略，确保故障不被掩盖。
 
-### 3. 跨公网免配置互传
-- 新增一次性跨网连接码（`LD-XXXX-XXXX`）与 **AES-256-GCM 端到端加密** 中继引擎，附带零第三方依赖的独立轻量密文中继服务端（`relay_server/relay_server.py`），支持自由替换中继地址，中继节点无法解密任何用户数据。
-
-### 4. Windows 启动加固 & Tauri 2 原生壳
-- 同步 Windows `--onedir` 目录版与受限目录自动回退修复，增加 `icacls` 低完整性标签检测、拆分 `startup.log` 故障阶段并将冷启动超时放宽至 30s。
-- 新增 **Tauri 2（Rust）原生桌面壳**（`src-tauri/`）与 GitHub Actions 双平台自动编译工作流，彻底摆脱 `.NET / pythonnet` 依赖。
+### 3. Android Release 签名配置就绪
+- `android/app/build.gradle.kts` 升级至 `versionCode = 13 / 3.0.1`，新增标准 `release` Keystore 签名配置（支持本地 `android/keystore.properties` 或 CI 环境变量，私钥永不入库）。
 
 ---
 
@@ -30,14 +24,12 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS | `LanDrop-macOS-3.0.0.dmg` | 原生 Swift + WKWebView（内置 v3 液态玻璃界面） |
-| Android | `LanDrop-Android-3.0.0.apk` | Android 10+（APK 覆盖安装不丢配对记录） |
-| Windows | `LanDrop-Windows-3.0.0-交接包.zip` | 含完整源码、校验文件与 `onedir` 打包指导（或下载云端编好的 `onedir.zip` / Tauri 安装包） |
+| macOS | `LanDrop-macOS-3.0.1.dmg` | 原生 Swift + WKWebView（内置 v3 液态玻璃界面 + 诊断忽略开关） |
+| Android | `LanDrop-Android-3.0.1.apk` | 全新液态玻璃 UI（覆盖安装保留原有配对记录） |
+| Windows | `LanDrop-Windows-3.0.1-source-kit.zip` | 含完整源码、校验文件与 `onedir` 打包指导 |
 
 ```text
-6f426cffae0417d869cc18a4335a216235c4401a80ae0c0f02b69b3f011613fc  LanDrop-macOS-3.0.0.dmg
-84fc00be011d3a51d7ae4be72e05b486c4aecb63d88cb6de66102888b9c39e11  LanDrop-Android-3.0.0.apk
-3d9f20e5596ef56b1e378400ebe4ae0248276c4101c4e3d228be4a1b578e7d47  LanDrop-Windows-3.0.0-交接包.zip
+416e725bd875d64e813dda562e95183ea035f7f0e6a52084be8d2f9f85348735  LanDrop-macOS-3.0.1.dmg
+af619fd7e25eaba87011fe01f667ca6e323c2966cf7d232771fe3f5fd42b7622  LanDrop-Android-3.0.1.apk
+7d13ab1892cf322e1ea292c677525e5f216f2b120c53d6f1b1166e68fff4b031  LanDrop-Windows-3.0.1-source-kit.zip
 ```
-
-> **兼容性提示**：v3.0.0 与 2.2.x / 2.3.x 加密协议互通，无需重新配对；不兼容 2.1.x 及更早明文 PIN 版本。

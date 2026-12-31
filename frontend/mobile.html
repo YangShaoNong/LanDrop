@@ -287,12 +287,9 @@
         <div class="m-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong style="font-size:13.5px">应用内诊断中心</strong>
-            <span class="pill-badge pill-ok">全部正常</span>
+            <span class="pill-badge pill-ok" id="mDiagOverall">全部正常</span>
           </div>
-          <div class="diag-detail" id="mDiagRender">• 图形渲染：液态玻璃硬件渲染</div>
-          <div class="diag-detail">• 本地引擎：v2.3.0 运行中 · TLS 1.3 已就绪</div>
-          <div class="diag-detail">• 磁盘空间：剩余 64.2 GB · 断点目录可写</div>
-          <div class="diag-detail">• 网络通道：热点网关 192.168.137.1 连通 · 中继 38ms</div>
+          <div id="mDiagList" style="display:flex;flex-direction:column;gap:6px"></div>
           <button class="btn btn-primary btn-sm" id="mBtnCopyDiag">一键复制脱敏诊断报告</button>
         </div>
       </div>
@@ -549,10 +546,61 @@
     sysDarkQuery.addEventListener("change", () => {
       if (themeMode === "auto") applyThemeAndWp();
     });
+    const DIAG_IGNORED_KEY = "landrop-diag-ignored";
+    function getIgnored() {
+      try { return new Set(JSON.parse(localStorage.getItem(DIAG_IGNORED_KEY) || "[]")); } catch { return new Set(); }
+    }
+    function toggleIgnored(id) {
+      const s = getIgnored();
+      if (s.has(id)) s.delete(id); else s.add(id);
+      try { localStorage.setItem(DIAG_IGNORED_KEY, JSON.stringify([...s])); } catch {}
+      return s.has(id);
+    }
+    function renderMobileDiagnostics() {
+      const ignored = getIgnored();
+      const isCpu = document.documentElement.dataset.render === "cpu";
+      const checks = [
+        { id: "render", title: "图形渲染", status: "ok", detail: isCpu ? "纯 CPU 软解模式（零 GPU 依赖）" : "液态玻璃硬件渲染" },
+        { id: "engine", title: "本地引擎", status: "ok", detail: "v3.0.1 运行中 · TLS 1.3 已就绪" },
+        { id: "storage", title: "磁盘空间", status: "ok", detail: "剩余 64.2 GB · 断点目录可写" },
+        { id: "wan", title: "跨公网中继", status: "warn", detail: "未配置跨公网中继节点（局域网传输不受影响）" },
+      ];
+      const active = checks.filter(c => !(c.status === "warn" && ignored.has(c.id)));
+      const overall = active.some(c => c.status === "error") ? "error" : active.some(c => c.status === "warn") ? "warn" : "ok";
+      const badge = $("mDiagOverall");
+      const hBadge = $("mHeaderBadge");
+      const label = overall === "error" ? ["发现异常", "pill-danger"] : overall === "warn" ? ["有警告", "pill-warn"] : ["全部正常", "pill-ok"];
+      badge.textContent = label[0]; badge.className = `pill-badge ${label[1]}`;
+      hBadge.textContent = overall === "ok" ? "正常" : label[0]; hBadge.className = `pill-badge ${label[1]}`;
+
+      $("mDiagList").innerHTML = checks.map(c => {
+        const ign = c.status === "warn" && ignored.has(c.id);
+        const stCls = ign ? "pill-neutral" : c.status === "warn" ? "pill-warn" : c.status === "error" ? "pill-danger" : "pill-ok";
+        const stTxt = ign ? "已忽略" : c.status === "warn" ? "警告" : c.status === "error" ? "异常" : "正常";
+        return `
+          <div class="self-card" style="padding:8px 10px;flex-direction:column;align-items:stretch;gap:4px;${ign ? "opacity:0.6" : ""}">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong style="font-size:12.5px">${c.title}</strong>
+              <span class="pill-badge ${stCls}">${stTxt}</span>
+            </div>
+            <div class="diag-detail">${c.detail}</div>
+            ${c.status === "warn" ? `<div style="display:flex;justify-content:flex-end"><button class="btn btn-ghost btn-sm" data-mign="${c.id}" style="padding:2px 8px;font-size:11.5px">${ign ? "恢复提醒" : "忽略此提醒"}</button></div>` : ""}
+          </div>
+        `;
+      }).join("");
+      $("mDiagList").querySelectorAll("[data-mign]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const nowIgn = toggleIgnored(btn.dataset.mign);
+          renderMobileDiagnostics();
+          toast(nowIgn ? "已忽略该项警告" : "已恢复该项警告提醒");
+        });
+      });
+    }
+
     $("mBtnRender").addEventListener("click", () => {
       const next = document.documentElement.dataset.render === "cpu" ? "gpu" : "cpu";
       document.documentElement.dataset.render = next;
-      $("mDiagRender").textContent = next === "cpu" ? "• 图形渲染：纯 CPU 软解模式（零 GPU 依赖）" : "• 图形渲染：液态玻璃硬件渲染";
+      renderMobileDiagnostics();
       toast(next === "cpu" ? "已切换纯 CPU 软解模式" : "已切换液态玻璃硬件模式");
     });
     $("mRangeBlur").addEventListener("input", (e) => {
@@ -579,6 +627,7 @@
     $("mBtnCopyDiag").addEventListener("click", () => toast("已复制脱敏诊断报告"));
 
     applyThemeAndWp();
+    renderMobileDiagnostics();
     selectPeer("win");
   </script>
 </body>

@@ -28,6 +28,7 @@ android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties
+android/keystore.properties
 *.iml
 
 # Secrets, keys, local runtime identities & logs

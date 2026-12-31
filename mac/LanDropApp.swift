@@ -174,7 +174,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
             guard let self = self else { return }
             if let http = response as? HTTPURLResponse, http.statusCode == 200,
                let data = data, let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               http.url == healthURL, info["version"] as? String == "3.0.0", info["device_id"] != nil,
+               http.url == healthURL, info["version"] as? String == "3.0.1", info["device_id"] != nil,
                info["http_port"] as? Int == self.port, self.backendProcess?.isRunning == true,
                info["pid"] as? Int32 == self.backendProcess?.processIdentifier {
                 DispatchQueue.main.async {

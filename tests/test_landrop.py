@@ -498,7 +498,7 @@ class TestLanDropEndToEnd(unittest.TestCase):
     def test_14_resumable_chunked_resume_and_retry(self):
         # Pair Mac <-> Win and verify /api/info advertises 2.3.0 resumable_upload
         _, info = http_json(f"{self.win_url}/api/info")
-        self.assertEqual(info["version"], "3.0.0")
+        self.assertEqual(info["version"], "3.0.1")
         self.assertTrue(info["resumable_upload"])
         self.assertEqual(info["chunk_size"], 2 * 1024 * 1024)
 

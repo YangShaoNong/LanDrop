@@ -1,7 +1,28 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val keystoreProps = Properties().apply {
+    val propsFile = rootProject.file("keystore.properties")
+    if (propsFile.isFile) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String? =
+    keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
+
+val releaseStorePath = signingProp("storeFile", "LANDROP_KEYSTORE_PATH")
+val releaseStorePassword = signingProp("storePassword", "LANDROP_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingProp("keyAlias", "LANDROP_KEY_ALIAS")
+val releaseKeyPassword = signingProp("keyPassword", "LANDROP_KEY_PASSWORD")
+val releaseStoreFile = releaseStorePath?.let { rootProject.file(it) }
+val hasReleaseKeystore = releaseStoreFile != null && releaseStoreFile.isFile &&
+    !releaseStorePassword.isNullOrBlank() && !releaseKeyAlias.isNullOrBlank() && !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.local.landrop"
@@ -11,13 +32,29 @@ android {
         applicationId = "com.local.landrop"
         minSdk = 29
         targetSdk = 35
-        versionCode = 12
-        versionName = "3.0.0"
+        versionCode = 13
+        versionName = "3.0.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            if (hasReleaseKeystore) {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

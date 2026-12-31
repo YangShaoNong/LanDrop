@@ -112,7 +112,7 @@ def server_ready(port: int) -> bool:
             if response.status == 200:
                 info = json.loads(response.read(65536))
                 return (isinstance(info, dict) and info.get('http_port') == port
-                        and info.get('version') == '3.0.0' and bool(info.get('device_id'))
+                        and info.get('version') == '3.0.1' and bool(info.get('device_id'))
                         and info.get('pid') == os.getpid() and bool(info.get('fingerprint')))
         except (OSError, HTTPException, ValueError):
             pass

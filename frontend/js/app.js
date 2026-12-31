@@ -887,6 +887,8 @@ async function refreshDiagnostics() {
     appBanner: $("appBanner"),
     bannerTitle: $("bannerTitle"),
     bannerMsg: $("bannerMsg"),
+  }, (_id, nowIgnored) => {
+    toast(nowIgnored ? "已忽略该项警告（可随时恢复提醒）" : "已恢复该项警告提醒");
   });
 }
 

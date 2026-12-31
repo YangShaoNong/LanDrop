@@ -1,0 +1,137 @@
+/* LanDrop 3.0 Design Tokens — Adaptive Flat Liquid Glass + Harmonized CPU Mode */
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  /* Tunable Glass Parameters */
+  --glass-blur: 18px;
+  --glass-alpha: 0.22;
+  --bg-scrim-alpha: 0.06;
+
+  /* Wallpaper-matched CPU mode surface tokens (overridden dynamically per wallpaper!) */
+  --cpu-sidebar: rgba(255, 255, 255, 0.72);
+  --cpu-surface: rgba(255, 255, 255, 0.66);
+  --cpu-surface-2: rgba(255, 255, 255, 0.50);
+  --cpu-surface-hover: rgba(255, 255, 255, 0.82);
+
+  /* Light Palette */
+  --bg-app: #dbeafe;
+  --bg-wallpaper: radial-gradient(circle at 20% 25%, #bfdbfe 0%, transparent 52%),
+                  radial-gradient(circle at 80% 75%, #ddd6fe 0%, transparent 50%),
+                  linear-gradient(135deg, #eff6ff 0%, #e0e7ff 100%);
+  --bg-scrim: rgba(255, 255, 255, var(--bg-scrim-alpha));
+
+  --bg-sidebar: rgba(255, 255, 255, calc(var(--glass-alpha) + 0.12));
+  --bg-surface: rgba(255, 255, 255, var(--glass-alpha));
+  --bg-surface-solid: rgba(255, 255, 255, 0.92);
+  --bg-surface-2: rgba(255, 255, 255, calc(var(--glass-alpha) + 0.08));
+  --bg-surface-hover: rgba(255, 255, 255, calc(var(--glass-alpha) + 0.24));
+  --bg-elevated: rgba(255, 255, 255, calc(var(--glass-alpha) + 0.10));
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-tertiary: #475569;
+  --text-inverse: #ffffff;
+
+  --border-subtle: rgba(255, 255, 255, 0.54);
+  --border-strong: rgba(255, 255, 255, 0.84);
+  --glass-rim: inset 0 1.5px 0 rgba(255, 255, 255, 0.86),
+               inset 1px 0 0 rgba(255, 255, 255, 0.48),
+               inset 0 -1px 0 rgba(255, 255, 255, 0.34),
+               inset -1px 0 0 rgba(255, 255, 255, 0.24),
+               0 4px 20px rgba(15, 23, 42, 0.06);
+  --glass-edge-glint: linear-gradient(135deg, rgba(255, 255, 255, 0.38) 0%, rgba(255, 255, 255, 0.06) 30%, transparent 62%, rgba(255, 255, 255, 0.22) 100%);
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.15);
+  --accent-ring: rgba(37, 99, 235, 0.35);
+
+  --ok: #047857;
+  --ok-soft: rgba(16, 185, 129, 0.22);
+  --warn: #b45309;
+  --warn-soft: rgba(245, 158, 11, 0.22);
+  --danger: #b91c1c;
+  --danger-soft: rgba(239, 68, 68, 0.20);
+  --wan: #6d28d9;
+  --wan-soft: rgba(124, 58, 237, 0.18);
+
+  /* Theme-harmonized Light Liquid Glass Bubbles (overridden per wallpaper in JS) */
+  --bubble-me: rgba(59, 130, 246, 0.22);
+  --bubble-me-border: rgba(96, 165, 250, 0.56);
+  --bubble-me-text: #0f2557;
+  --bubble-me-sub: #1e3a7a;
+  --bubble-peer: rgba(255, 255, 255, 0.44);
+  --bubble-peer-border: rgba(255, 255, 255, 0.78);
+  --bubble-peer-text: #0b1220;
+  --bubble-peer-sub: #273449;
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 22px;
+  --radius-pill: 999px;
+
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --sidebar-w: 274px;
+}
+
+:root[data-theme="dark"] {
+  --cpu-sidebar: rgba(16, 36, 56, 0.68);
+  --cpu-surface: rgba(16, 38, 58, 0.60);
+  --cpu-surface-2: rgba(255, 255, 255, 0.09);
+  --cpu-surface-hover: rgba(255, 255, 255, 0.16);
+
+  --bg-app: #0d1f2d;
+  --bg-wallpaper: radial-gradient(circle at 18% 22%, rgba(56, 189, 248, 0.30) 0%, transparent 48%),
+                  radial-gradient(circle at 82% 20%, rgba(99, 102, 241, 0.26) 0%, transparent 46%),
+                  radial-gradient(circle at 72% 84%, rgba(20, 184, 166, 0.22) 0%, transparent 50%),
+                  linear-gradient(135deg, #0d2233 0%, #133146 52%, #0c1b29 100%);
+  --bg-scrim: rgba(6, 14, 24, var(--bg-scrim-alpha));
+
+  --bg-sidebar: rgba(14, 34, 52, calc(var(--glass-alpha) + 0.10));
+  --bg-surface: rgba(14, 36, 54, var(--glass-alpha));
+  --bg-surface-solid: rgba(18, 36, 52, 0.94);
+  --bg-surface-2: rgba(255, 255, 255, 0.08);
+  --bg-surface-hover: rgba(255, 255, 255, 0.15);
+  --bg-elevated: rgba(14, 36, 54, calc(var(--glass-alpha) + 0.10));
+
+  --text-primary: #ffffff;
+  --text-secondary: rgba(244, 249, 255, 0.90);
+  --text-tertiary: rgba(226, 239, 252, 0.76);
+  --text-inverse: #ffffff;
+
+  --border-subtle: rgba(255, 255, 255, 0.28);
+  --border-strong: rgba(255, 255, 255, 0.52);
+  --glass-rim: inset 0 1.5px 0 rgba(255, 255, 255, 0.56),
+               inset 1px 0 0 rgba(255, 255, 255, 0.28),
+               inset 0 -1px 0 rgba(255, 255, 255, 0.20),
+               inset -1px 0 0 rgba(255, 255, 255, 0.14),
+               0 6px 24px rgba(0, 0, 0, 0.18);
+  --glass-edge-glint: linear-gradient(135deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.03) 30%, transparent 62%, rgba(255, 255, 255, 0.14) 100%);
+
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.30);
+  --accent-ring: rgba(147, 197, 253, 0.52);
+
+  --ok: #a7f3d0;
+  --ok-soft: rgba(16, 185, 129, 0.34);
+  --warn: #fef08a;
+  --warn-soft: rgba(245, 158, 11, 0.34);
+  --danger: #fecaca;
+  --danger-soft: rgba(239, 68, 68, 0.36);
+  --wan: #ede9fe;
+  --wan-soft: rgba(139, 92, 246, 0.34);
+
+  /* Theme-harmonized Dark Liquid Glass Bubbles */
+  --bubble-me: rgba(56, 189, 248, 0.24);
+  --bubble-me-border: rgba(125, 211, 252, 0.52);
+  --bubble-me-text: #ffffff;
+  --bubble-me-sub: rgba(235, 247, 255, 0.90);
+  --bubble-peer: rgba(14, 30, 52, 0.42);
+  --bubble-peer-border: rgba(255, 255, 255, 0.30);
+  --bubble-peer-text: #ffffff;
+  --bubble-peer-sub: rgba(232, 243, 255, 0.86);
+}
