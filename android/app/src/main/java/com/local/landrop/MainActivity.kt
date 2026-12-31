@@ -51,7 +51,7 @@ class MainActivity : AppCompatActivity() {
     private val appVersion: String by lazy {
         runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.2-beta6"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.2-beta7"
     }
 
     private lateinit var engine: LanDropEngine

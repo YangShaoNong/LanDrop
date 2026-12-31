@@ -899,13 +899,15 @@
       window.addEventListener("resize", () => moveTabLens(false));
       requestAnimationFrame(() => moveTabLens(false));
 
-      /* ---- Full-area horizontal swipe to switch tabs (ViewPager-style) ---- */
+      /* ---- Full-area horizontal swipe to switch tabs (ViewPager-style, high sensitivity) ---- */
       (function initTabSwipe() {
         const container = document.getElementById("mobileShell") || document.getElementById("phoneFrame");
         if (!container) return;
+        const scroller = document.getElementById("phoneContent") || document.querySelector(".phone-content");
         const order = ["transfer", "devices", "shared", "diag"];
         const excludedSelector = "input, select, textarea, [contenteditable='true'], .slider-row, .phone-composer, .phone-tabbar, .phone-status, .m-sheet-backdrop, .modal-backdrop";
-        let sx = 0, sy = 0, st = 0, tracking = false, axis = null;
+        let sx = 0, sy = 0, st = 0, startScrollTop = 0, tracking = false, axis = null;
+        let samples = [], peakNegDx = 0, peakPosDx = 0;
         let activeTarget = null, lastEvent = null, lensDragged = false, lastSwipeAt = 0;
 
         function isReducedMotion() {
@@ -944,11 +946,11 @@
           let nextX = baseX;
           if (targetIdx >= 0 && targetIdx < tabs.length) {
             const targetTab = tabs[targetIdx];
-            const maxDrag = Math.max(160, (container.clientWidth || 360) * 0.55);
-            const progress = Math.min(1, absX / maxDrag) * 0.65;
+            const maxDrag = Math.max(96, (container.clientWidth || 360) * 0.28);
+            const progress = Math.min(1, absX / maxDrag) * 0.82;
             nextX = baseX + (targetTab.offsetLeft - baseX) * progress;
           } else {
-            nextX = baseX + Math.tanh(absX / 90) * 8 * dir;
+            nextX = baseX + Math.tanh(absX / 70) * 9 * dir;
           }
           lens.classList.add("no-anim");
           lens.classList.remove("moving");
@@ -974,6 +976,7 @@
           detachTarget();
           tracking = false;
           axis = null;
+          samples = [];
           restoreLens(true);
         }
 
@@ -981,6 +984,9 @@
           detachTarget();
           tracking = false;
           axis = null;
+          samples = [];
+          peakNegDx = 0;
+          peakPosDx = 0;
           restoreLens(false);
           if (!e.touches || e.touches.length !== 1) return;
           if (document.querySelector(".modal-backdrop.show, .m-sheet-backdrop.show")) return;
@@ -994,12 +1000,14 @@
           const rect = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
           const vw = window.innerWidth || 0;
           if (rect && vw > 0) {
-            if (rect.left <= 2 && touch.clientX < 16) return;
-            if (vw - rect.right <= 2 && touch.clientX > vw - 16) return;
+            if (rect.left <= 2 && touch.clientX < 12) return;
+            if (vw - rect.right <= 2 && touch.clientX > vw - 12) return;
           }
           sx = touch.clientX;
           sy = touch.clientY;
           st = Date.now();
+          startScrollTop = scroller ? scroller.scrollTop : 0;
+          samples = [{ x: sx, t: st }];
           tracking = true;
           if (target && target !== container && target.addEventListener) {
             activeTarget = target;
@@ -1017,20 +1025,42 @@
             cancelTracking();
             return;
           }
-          const dx = e.touches[0].clientX - sx;
-          const dy = e.touches[0].clientY - sy;
+          const curX = e.touches[0].clientX;
+          const curY = e.touches[0].clientY;
+          const now = Date.now();
+          const dx = curX - sx;
+          const dy = curY - sy;
           const absX = Math.abs(dx);
           const absY = Math.abs(dy);
+          if (dx < 0 && dx < peakNegDx) peakNegDx = dx;
+          if (dx > 0 && dx > peakPosDx) peakPosDx = dx;
+          samples.push({ x: curX, t: now });
+          while (samples.length > 2 && now - samples[1].t > 120) {
+            samples.shift();
+          }
           if (axis === null) {
-            if (!e.cancelable) {
+            const scrolledY = scroller ? Math.abs(scroller.scrollTop - startScrollTop) : 0;
+            if (scrolledY >= 6) {
               axis = "y";
               return;
             }
-            if (Math.max(absX, absY) < 10) return;
-            if (absX > absY * 1.2) {
-              axis = "x";
-            } else {
+            if (!e.cancelable && (scrolledY >= 2 || absY >= absX)) {
               axis = "y";
+              return;
+            }
+            if (absX >= 8 && absX >= absY * 1.05) {
+              axis = "x";
+            } else if (absY >= 12 && absY > absX * 1.25) {
+              axis = "y";
+              return;
+            } else if (Math.max(absX, absY) >= 22) {
+              if (absX > absY) {
+                axis = "x";
+              } else {
+                axis = "y";
+                return;
+              }
+            } else {
               return;
             }
           }
@@ -1054,36 +1084,70 @@
           if (!tracking || !e.changedTouches || !e.changedTouches.length) {
             tracking = false;
             axis = null;
+            samples = [];
             restoreLens(true);
             return;
           }
           const wasX = axis === "x";
           const wasY = axis === "y";
+          const endSamples = samples;
           tracking = false;
           axis = null;
+          samples = [];
           if (wasY) return;
 
-          const dx = e.changedTouches[0].clientX - sx;
-          const dy = e.changedTouches[0].clientY - sy;
+          const now = Date.now();
+          const endX = e.changedTouches[0].clientX;
+          const endY = e.changedTouches[0].clientY;
+          const dx = endX - sx;
+          const dy = endY - sy;
           const absX = Math.abs(dx);
           const absY = Math.abs(dy);
-          const dt = Math.max(1, Date.now() - st);
-          const velocity = absX / dt;
+          const dt = Math.max(1, now - st);
+          const scrolledY = scroller ? Math.abs(scroller.scrollTop - startScrollTop) : 0;
+
+          let ref = endSamples[0] || { x: sx, t: st };
+          for (let i = 0; i < endSamples.length; i++) {
+            if (now - endSamples[i].t <= 110 && endSamples[i].t < now) {
+              ref = endSamples[i];
+              break;
+            }
+          }
+          const recentDx = endX - ref.x;
+          const recentDt = Math.max(1, now - ref.t);
+          let recentV = (recentDx * dx >= 0) ? (Math.abs(recentDx) / recentDt) : 0;
+          for (let i = 1; i < endSamples.length; i++) {
+            const p0 = endSamples[i - 1];
+            const p1 = endSamples[i];
+            if (now - p1.t <= 110) {
+              const sdx = p1.x - p0.x;
+              const sdt = Math.max(1, p1.t - p0.t);
+              if (sdx * dx > 0 && p1.t - p0.t <= 110) {
+                const sv = Math.abs(sdx) / sdt;
+                if (sv > recentV) recentV = sv;
+              }
+            }
+          }
+          const reversed = (recentDx * dx < 0 && Math.abs(recentDx) >= 12)
+            || (dx < 0 && dx - peakNegDx >= 12)
+            || (dx > 0 && peakPosDx - dx >= 12);
 
           if (wasX) {
-            lastSwipeAt = Date.now();
+            lastSwipeAt = now;
           }
 
-          const shouldSwitch = wasX
-            ? ((absX >= 44 && dt <= 1200) || (absX >= 26 && dt <= 260 && velocity >= 0.30)) && absX > absY
-            : (absX >= 36 && absX > absY * 1.4 && dt <= 300);
+          const shouldSwitch = !reversed && absX > absY && scrolledY < 10 && (
+            wasX
+              ? (absX >= 28 || (absX >= 18 && recentV >= 0.22 && (recentDx * dx >= 0)))
+              : (absX >= 22 && absX > absY * 1.15 && dt <= 350)
+          );
 
           if (shouldSwitch) {
             const cur = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
             const idx = order.indexOf(cur);
             const next = dx < 0 ? idx + 1 : idx - 1;
             if (idx >= 0 && next >= 0 && next < order.length) {
-              lastSwipeAt = Date.now();
+              lastSwipeAt = now;
               if (lensDragged) {
                 lensDragged = false;
                 const bar = document.querySelector(".phone-tabbar");
