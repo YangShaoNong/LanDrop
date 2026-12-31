@@ -662,7 +662,9 @@ button { cursor: pointer; border: none; background: transparent; }
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   padding: 10px 12px;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  line-height: 1.65;
   user-select: text;
 }
 
@@ -688,12 +690,23 @@ button { cursor: pointer; border: none; background: transparent; }
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   display: none;
-  place-items: center;
+  align-items: center;
+  justify-content: center;
   z-index: 50;
-  padding: 20px;
+  padding: 16px;
 }
-.modal-backdrop.show { display: grid; }
-.modal-card { width: 460px; max-width: 100%; border-radius: var(--radius-xl); padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+.modal-backdrop.show { display: flex; }
+.modal-card {
+  width: min(460px, calc(100vw - 32px));
+  max-width: 100%;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  border-radius: var(--radius-xl);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
 
 /* Toast */
 .toast {
