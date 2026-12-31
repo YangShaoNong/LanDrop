@@ -26,8 +26,11 @@ class FileStore(private val context: Context) {
     companion object {
         // Public folder shown in the phone's Files app: Internal storage > Download > LanDrop.
         const val RECEIVE_DIR = "Download/LanDrop"
+        const val DEFAULT_SHARED_LABEL = "应用内默认共享箱"
         private const val PREF_RECEIVE_TREE = "receive_tree_uri"
         private const val PREF_RECEIVE_LABEL = "receive_tree_label"
+        private const val PREF_SHARED_TREE = "shared_tree_uri"
+        private const val PREF_SHARED_LABEL = "shared_tree_label"
         private const val TEMP_DOC_KEY = "pending_saf_"
         private val publishLock = Any()
     }
@@ -157,20 +160,26 @@ class FileStore(private val context: Context) {
                 ?.use { it.moveToFirst() } ?: false
         }.getOrDefault(false)
         if (!accessible) throw IOException("无法读取所选文件夹，请重新选择")
-        val label = describeReceiveTree(uri, treeId)
+        val label = describeTree(uri, treeId)
         val old = prefs.getString(PREF_RECEIVE_TREE, null)
         prefs.edit()
             .putString(PREF_RECEIVE_TREE, uri.toString())
             .putString(PREF_RECEIVE_LABEL, label)
             .apply()
-        if (!old.isNullOrBlank() && old != uri.toString()) releaseTreePermission(old)
+        if (!old.isNullOrBlank() && old != uri.toString()) releaseTreePermissionIfUnused(old)
         return label
     }
 
     fun resetCustomReceiveDir() {
         val old = prefs.getString(PREF_RECEIVE_TREE, null)
         prefs.edit().remove(PREF_RECEIVE_TREE).remove(PREF_RECEIVE_LABEL).apply()
-        if (!old.isNullOrBlank()) releaseTreePermission(old)
+        if (!old.isNullOrBlank()) releaseTreePermissionIfUnused(old)
+    }
+
+    private fun releaseTreePermissionIfUnused(raw: String) {
+        val inReceive = prefs.getString(PREF_RECEIVE_TREE, null) == raw
+        val inShared = prefs.getString(PREF_SHARED_TREE, null) == raw
+        if (!inReceive && !inShared) releaseTreePermission(raw)
     }
 
     private fun releaseTreePermission(raw: String) {
@@ -182,7 +191,7 @@ class FileStore(private val context: Context) {
         }
     }
 
-    private fun describeReceiveTree(uri: Uri, treeId: String): String {
+    private fun describeTree(uri: Uri, treeId: String): String {
         val volume = treeId.substringBefore(':', "")
         val rel = treeId.substringAfter(':', "").trim('/')
         val volumeLabel = when {
@@ -418,11 +427,12 @@ class FileStore(private val context: Context) {
         mimeType: String,
         stageFile: File,
         policy: String,
+        dirLabel: String = "自定义接收位置",
     ): PublishResult {
         var parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
         for (dir in dirs) {
             val children = treeChildren(treeUri, parent)
-                ?: throw IOException("无法读取自定义接收位置，请重新选择文件夹或恢复默认")
+                ?: throw IOException("无法读取${dirLabel}，请重新选择文件夹或恢复默认")
             val existing = children.firstOrNull {
                 it.mime == DocumentsContract.Document.MIME_TYPE_DIR && it.name == dir
             }
@@ -436,11 +446,11 @@ class FileStore(private val context: Context) {
                         DocumentsContract.Document.MIME_TYPE_DIR,
                         dir,
                     )
-                }.getOrNull() ?: throw IOException("无法在自定义接收位置创建子文件夹")
+                }.getOrNull() ?: throw IOException("无法在${dirLabel}创建子文件夹")
             }
         }
         synchronized(publishLock) {
-            val initialChildren = treeChildren(treeUri, parent) ?: throw IOException("无法读取接收目录")
+            val initialChildren = treeChildren(treeUri, parent) ?: throw IOException("无法读取${dirLabel}")
             val existingFile = initialChildren.firstOrNull {
                 it.mime != DocumentsContract.Document.MIME_TYPE_DIR &&
                     it.name.equals(requestedName, ignoreCase = true)
@@ -452,7 +462,7 @@ class FileStore(private val context: Context) {
             val tempName = "landrop-${UUID.randomUUID()}.part"
             val key = TEMP_DOC_KEY + tempName
             val created = DocumentsContract.createDocument(resolver, parent, mimeType, tempName)
-                ?: throw IOException("无法写入自定义接收位置，请重新选择文件夹或恢复默认")
+                ?: throw IOException("无法写入${dirLabel}，请重新选择文件夹或恢复默认")
             if (!prefs.edit().putString(key, created.toString()).commit()) {
                 discardDocument(created, key)
                 throw IOException("无法记录临时文件")
@@ -464,7 +474,7 @@ class FileStore(private val context: Context) {
                         outs.flush()
                     }
                 }
-                val children = treeChildren(treeUri, parent) ?: throw IOException("无法读取接收目录")
+                val children = treeChildren(treeUri, parent) ?: throw IOException("无法读取${dirLabel}")
                 val targetName = if (policy == "overwrite") {
                     val toDelete = children.filter {
                         it.mime != DocumentsContract.Document.MIME_TYPE_DIR &&
@@ -486,7 +496,7 @@ class FileStore(private val context: Context) {
                     availableName(requestedName) { it.lowercase(Locale.ROOT) in names }
                 }
                 val finalUri = DocumentsContract.renameDocument(resolver, created, targetName)
-                    ?: throw IOException("该文件夹不支持重命名，请恢复默认接收目录")
+                    ?: throw IOException("${dirLabel}不支持重命名，请恢复默认目录")
                 prefs.edit().remove(key).apply()
                 return PublishResult(skipped = false, saved = Saved(displayName(finalUri), uri = finalUri.toString()))
             } catch (e: Exception) {
@@ -703,10 +713,140 @@ class FileStore(private val context: Context) {
     }
 
     // ---------- shared box ----------
+    class SharedEntry(val name: String, val file: File? = null, val uri: Uri? = null)
+
+    private data class TreeChildMeta(
+        val documentId: String,
+        val name: String,
+        val mime: String,
+        val size: Long,
+        val mtime: Long,
+    )
+
+    private fun treeChildrenWithMeta(treeUri: Uri, parentDocument: Uri): List<TreeChildMeta>? {
+        val parentId = DocumentsContract.getDocumentId(parentDocument)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        val out = ArrayList<TreeChildMeta>()
+        val cursor = resolver.query(childrenUri, columns, null, null, null) ?: return null
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                val name = c.getString(1) ?: ""
+                val mime = c.getString(2) ?: ""
+                val size = if (c.isNull(3)) 0L else c.getLong(3)
+                val mtime = if (c.isNull(4)) 0L else c.getLong(4)
+                out.add(TreeChildMeta(id, name, mime, size, mtime))
+            }
+        }
+        return out
+    }
+
+    fun hasCustomSharedDir(): Boolean =
+        !prefs.getString(PREF_SHARED_TREE, null).isNullOrBlank()
+
+    fun sharedDirLabel(): String =
+        if (hasCustomSharedDir()) prefs.getString(PREF_SHARED_LABEL, null)?.takeIf { it.isNotBlank() } ?: "自定义文件夹"
+        else DEFAULT_SHARED_LABEL
+
+    private fun customSharedTree(): Uri? =
+        prefs.getString(PREF_SHARED_TREE, null)?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+
+    fun setCustomSharedDir(uri: Uri): String {
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: throw IOException("所选文件夹无效，请重新选择")
+        val rwGranted = runCatching {
+            resolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+            true
+        }.getOrDefault(false)
+        if (!rwGranted) {
+            runCatching {
+                resolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }.getOrElse { throw IOException("无法获得该文件夹的访问权限，请重新选择") }
+        }
+        val rootDocument = DocumentsContract.buildDocumentUriUsingTree(uri, treeId)
+        val accessible = runCatching {
+            resolver.query(rootDocument, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
+                ?.use { it.moveToFirst() } ?: false
+        }.getOrDefault(false)
+        if (!accessible) throw IOException("无法读取所选文件夹，请重新选择")
+        val label = describeTree(uri, treeId)
+        val old = prefs.getString(PREF_SHARED_TREE, null)
+        prefs.edit()
+            .putString(PREF_SHARED_TREE, uri.toString())
+            .putString(PREF_SHARED_LABEL, label)
+            .apply()
+        if (!old.isNullOrBlank() && old != uri.toString()) releaseTreePermissionIfUnused(old)
+        return label
+    }
+
+    fun resetCustomSharedDir() {
+        val old = prefs.getString(PREF_SHARED_TREE, null)
+        prefs.edit().remove(PREF_SHARED_TREE).remove(PREF_SHARED_LABEL).apply()
+        if (!old.isNullOrBlank()) releaseTreePermissionIfUnused(old)
+    }
+
+    fun openSharedPfd(uri: Uri) = resolver.openFileDescriptor(uri, "r")
+
+    fun openSharedStream(uri: Uri) = resolver.openInputStream(uri)
+
     val sharedDir: File
         get() = File(context.filesDir, "shared").apply { if (!exists()) mkdirs() }
 
+    private fun walkSharedTree(
+        treeUri: Uri,
+        parentDoc: Uri,
+        prefix: String,
+        depth: Int,
+        visited: HashSet<String>,
+        out: ArrayList<SharedFile>,
+    ) {
+        if (out.size >= 500 || depth > 4) return
+        val parentId = runCatching { DocumentsContract.getDocumentId(parentDoc) }.getOrNull() ?: return
+        if (!visited.add(parentId)) return
+        val children = runCatching { treeChildrenWithMeta(treeUri, parentDoc) }.getOrNull() ?: return
+        for (item in children) {
+            if (out.size >= 500) break
+            val name = item.name
+            if (name.isBlank() || name == "." || name == ".." || '/' in name || '\\' in name || '\u0000' in name) continue
+            if (name.startsWith("landrop-") && name.endsWith(".part")) continue
+            val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+            if (item.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                if (depth < 4) {
+                    val subDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.documentId)
+                    walkSharedTree(treeUri, subDoc, rel, depth + 1, visited, out)
+                }
+            } else {
+                out += SharedFile(name, rel, item.size.coerceAtLeast(0L), item.mtime)
+            }
+        }
+    }
+
     fun listShared(): List<SharedFile> {
+        val treeUri = customSharedTree()
+        if (treeUri != null) {
+            return runCatching {
+                val out = ArrayList<SharedFile>()
+                val rootDoc = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri),
+                )
+                walkSharedTree(treeUri, rootDoc, "", 1, HashSet(), out)
+                out.sortedWith(compareByDescending<SharedFile> { it.mtime }.thenBy { it.name })
+            }.getOrDefault(emptyList())
+        }
         val root = sharedDir.canonicalFile
         val out = ArrayList<SharedFile>()
         for (f in root.walkTopDown().maxDepth(4).onEnter { it.canonicalFile == it }) {
@@ -732,7 +872,44 @@ class FileStore(private val context: Context) {
         return candidate.takeIf { it.isFile }
     }
 
+    fun findSharedEntry(relPath: String): SharedEntry? {
+        val parts = relPath.replace('\\', '/').split('/')
+        if (parts.isEmpty() || parts.size > 4 || parts.any { it.isBlank() || it == "." || it == ".." || '\u0000' in it }) {
+            return null
+        }
+        val treeUri = customSharedTree()
+        if (treeUri == null) {
+            return findShared(relPath)?.let { SharedEntry(it.name, file = it) }
+        }
+        return runCatching {
+            var parent = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri),
+            )
+            for (dir in parts.dropLast(1)) {
+                val children = treeChildren(treeUri, parent) ?: return@runCatching null
+                val sub = children.firstOrNull {
+                    it.mime == DocumentsContract.Document.MIME_TYPE_DIR && it.name == dir
+                } ?: return@runCatching null
+                parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, sub.documentId)
+            }
+            val fileName = parts.last()
+            val children = treeChildren(treeUri, parent) ?: return@runCatching null
+            val match = children.firstOrNull {
+                it.mime != DocumentsContract.Document.MIME_TYPE_DIR && it.name == fileName
+            } ?: return@runCatching null
+            SharedEntry(
+                name = match.name,
+                uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, match.documentId),
+            )
+        }.getOrNull()
+    }
+
     fun deleteShared(relPath: String): Boolean = synchronized(publishLock) {
+        if (customSharedTree() != null) {
+            val uri = findSharedEntry(relPath)?.uri ?: return false
+            return runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
+        }
         val f = findShared(relPath) ?: return false
         runCatching { f.delete() }.getOrDefault(false)
     }
@@ -747,6 +924,19 @@ class FileStore(private val context: Context) {
             val input = resolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
             val copied = input.use { ins -> tmp.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) } }
             if (expected >= 0 && copied != expected) throw IOException("文件读取不完整，请重新导入")
+            val treeUri = customSharedTree()
+            if (treeUri != null) {
+                val res = publishStagedInTree(
+                    treeUri,
+                    emptyList(),
+                    original,
+                    mimeOfUri(uri, original),
+                    tmp,
+                    "rename",
+                    dirLabel = "自定义共享箱",
+                )
+                return SharedFile(res.saved.name, res.saved.name, copied, System.currentTimeMillis())
+            }
             val f = publishFile(tmp, sharedDir, original)
             return SharedFile(f.name, f.name, copied, f.lastModified())
         } finally {

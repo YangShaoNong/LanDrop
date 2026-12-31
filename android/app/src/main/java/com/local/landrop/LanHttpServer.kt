@@ -147,11 +147,11 @@ class LanHttpServer(private val engine: LanDropEngine, private val port: Int) {
             if (method == "GET" && path == "/api/shared/download") {
                 val query = parseQuery(target.substringAfter('?', ""))
                 val rel = query["path"] ?: query["rel_path"] ?: ""
-                val file = engine.fileStore.findShared(rel)
-                if (file == null) {
+                val entry = engine.fileStore.findSharedEntry(rel)
+                if (entry == null) {
                     writeJson(out, 404, errorJson("共享文件不存在")); return
                 }
-                sendFile(out, file); return
+                sendSharedEntry(out, entry); return
             }
             if (method == "POST" && path == "/api/upload") {
                 if (headers["expect"]?.contains("100-continue", ignoreCase = true) == true) {
@@ -273,6 +273,73 @@ class LanHttpServer(private val engine: LanDropEngine, private val port: Int) {
         out.flush()
     }
 
+    private fun writeDownloadHeaders(out: OutputStream, name: String, length: Long, sha256: String) {
+        val mime = runCatching {
+            java.net.URLConnection.guessContentTypeFromName(name)
+        }.getOrNull() ?: "application/octet-stream"
+        val head = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: $mime\r\n" +
+            "Content-Length: $length\r\n" +
+            "X-Content-SHA256: $sha256\r\n" +
+            "Content-Disposition: attachment; filename*=UTF-8''${java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: close\r\n" + "\r\n"
+        out.write(head.toByteArray(Charsets.ISO_8859_1))
+    }
+
+    private fun sendSharedEntry(out: OutputStream, entry: FileStore.SharedEntry) {
+        if (entry.file != null) {
+            sendFile(out, entry.file)
+            return
+        }
+        val uri = entry.uri ?: throw IOException("共享文件不可用")
+        var headersSent = false
+        val pfdHandled = runCatching {
+            val pfd = engine.fileStore.openSharedPfd(uri) ?: return@runCatching false
+            pfd.use {
+                java.io.FileInputStream(it.fileDescriptor).use { input ->
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        digest.update(buffer, 0, n)
+                    }
+                    val length = input.channel.position()
+                    input.channel.position(0L)
+                    headersSent = true
+                    writeDownloadHeaders(out, entry.name, length, digest.digest().toHexStringLower())
+                    input.copyTo(out, 128 * 1024)
+                    out.flush()
+                    true
+                }
+            }
+        }.getOrElse { exc ->
+            if (headersSent) throw exc
+            false
+        }
+        if (pfdHandled) return
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        var length = 0L
+        val first = engine.fileStore.openSharedStream(uri) ?: throw IOException("无法读取共享文件")
+        first.use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+                length += n
+            }
+        }
+        val second = engine.fileStore.openSharedStream(uri) ?: throw IOException("无法读取共享文件")
+        second.use { input ->
+            writeDownloadHeaders(out, entry.name, length, digest.digest().toHexStringLower())
+            input.copyTo(out, 128 * 1024)
+            out.flush()
+        }
+    }
+
     // Read twice through one descriptor: a concurrent delete/re-import must not
     // replace the bytes between computing the digest and sending the response.
     private fun sendFile(out: OutputStream, file: java.io.File) = file.inputStream().use { input ->
@@ -285,17 +352,7 @@ class LanHttpServer(private val engine: LanDropEngine, private val port: Int) {
         }
         val length = input.channel.position()
         input.channel.position(0L)
-        val mime = runCatching {
-            java.net.URLConnection.guessContentTypeFromName(file.name)
-        }.getOrNull() ?: "application/octet-stream"
-        val head = "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: $mime\r\n" +
-            "Content-Length: $length\r\n" +
-            "X-Content-SHA256: ${digest.digest().toHexStringLower()}\r\n" +
-            "Content-Disposition: attachment; filename*=UTF-8''${java.net.URLEncoder.encode(file.name, "UTF-8").replace("+", "%20")}\r\n" +
-            "Cache-Control: no-store\r\n" +
-            "Connection: close\r\n" + "\r\n"
-        out.write(head.toByteArray(Charsets.ISO_8859_1))
+        writeDownloadHeaders(out, file.name, length, digest.digest().toHexStringLower())
         input.copyTo(out, 128 * 1024)
         out.flush()
     }

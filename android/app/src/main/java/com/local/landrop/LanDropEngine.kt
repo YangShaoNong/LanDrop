@@ -657,6 +657,10 @@ class LanDropEngine private constructor(private val app: Context) {
 
     fun refreshShared() = refreshSharedCache()
 
+    fun refreshSharedAsync() {
+        executor.execute { refreshSharedCache() }
+    }
+
     fun importToShared(uris: List<Uri>, callback: (Int, String?) -> Unit) {
         executor.execute {
             var ok = 0
@@ -1629,7 +1633,7 @@ class LanDropEngine private constructor(private val app: Context) {
                     .put("size", f.size).put("size_text", f.sizeText).put("mtime", f.mtime)
             )
         }
-        return JSONObject().put("shared_dir", "我的共享箱").put("files", arr)
+        return JSONObject().put("shared_dir", fileStore.sharedDirLabel()).put("files", arr)
     }
 
     fun historyJson(): JSONObject {

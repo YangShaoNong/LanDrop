@@ -51,7 +51,7 @@ class MainActivity : AppCompatActivity() {
     private val appVersion: String by lazy {
         runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.2-beta7"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.2-beta8"
     }
 
     private lateinit var engine: LanDropEngine
@@ -121,6 +121,19 @@ class MainActivity : AppCompatActivity() {
             val label = engine.fileStore.setCustomReceiveDir(uri)
             logDiag("接收目录已变更为：$label")
             emitEvent("toast", "接收位置已改为 $label")
+            pushStateToWeb()
+        } catch (e: Exception) {
+            emitEvent("toast", "无法使用所选文件夹：${friendly(e)}")
+        }
+    }
+
+    private val sharedDirPickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val label = engine.fileStore.setCustomSharedDir(uri)
+            logDiag("共享箱目录已变更为：$label")
+            emitEvent("toast", "共享箱位置已改为 $label")
+            engine.refreshSharedAsync()
             pushStateToWeb()
         } catch (e: Exception) {
             emitEvent("toast", "无法使用所选文件夹：${friendly(e)}")
@@ -250,6 +263,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         engine.resumeNetworking()
         engine.rescanNow()
+        engine.refreshSharedAsync()
         startTransferService()
         handler.removeCallbacks(ticker)
         handler.post(ticker)
@@ -419,6 +433,8 @@ class MainActivity : AppCompatActivity() {
             .put("selectedPeerId", s.selectedPeerId ?: "")
             .put("receiveDirLabel", engine.fileStore.receiveDirLabel())
             .put("hasCustomReceiveDir", engine.fileStore.hasCustomReceiveDir())
+            .put("sharedDirLabel", engine.fileStore.sharedDirLabel())
+            .put("hasCustomSharedDir", engine.fileStore.hasCustomSharedDir())
             .put("conflictPolicy", engine.conflictPolicy())
             .put("peers", peersArr)
             .put("trusted", trustedArr)
@@ -755,6 +771,27 @@ class MainActivity : AppCompatActivity() {
                 emitEvent("toast", "已恢复默认接收目录")
                 pushStateToWeb()
             }
+        }
+
+        @JavascriptInterface
+        fun pickSharedDir() {
+            runOnUiThread { sharedDirPickerLauncher.launch(null) }
+        }
+
+        @JavascriptInterface
+        fun resetSharedDir() {
+            engine.fileStore.resetCustomSharedDir()
+            logDiag("共享箱目录已恢复默认应用内目录")
+            engine.refreshSharedAsync()
+            runOnUiThread {
+                emitEvent("toast", "已恢复默认共享箱目录")
+                pushStateToWeb()
+            }
+        }
+
+        @JavascriptInterface
+        fun refreshShared() {
+            engine.refreshSharedAsync()
         }
 
         @JavascriptInterface

@@ -84,17 +84,24 @@
     }
     .peer-picker-btn:hover { background: var(--bg-surface-hover); }
     .phone-content {
+      position: relative;
       flex: 1;
       min-height: 0;
-      overflow-x: hidden;
-      overflow-y: auto;
-      padding: 4px 12px 10px;
-      display: flex;
+      overflow: hidden;
+    }
+    .m-view {
+      position: absolute;
+      inset: 0;
+      display: none;
       flex-direction: column;
       gap: 10px;
+      padding: 4px 12px 10px;
+      overflow-x: hidden;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
     }
-    .m-view { display: none; flex-direction: column; gap: 10px; flex: 1; }
-    .m-view.active { display: flex; }
+    .m-view.active { display: flex; z-index: 1; }
+    .m-view.m-peek { display: flex; z-index: 2; pointer-events: none; }
     .phone-composer {
       margin: 0 12px 8px;
       padding: 8px 10px;
@@ -235,9 +242,21 @@
 
     /* Animate leaf cards/bubbles directly with pure transform only (never opacity/transform
        on .m-view or .msg-row) so no Backdrop Root is created and backdrop-filter never flickers. */
-    .m-card, .phone-composer, .file-card, .bubble {
+    .m-card, .phone-composer, .file-card, .bubble, .empty-state-card, .msg-meta {
       transform: translate3d(0, 0, 0);
       backface-visibility: hidden;
+    }
+    .m-view.m-dragging > :not(.msg-row),
+    .m-view.m-dragging > .msg-row > * {
+      transform: translate3d(var(--view-x, 0px), 0, 0);
+      transition: none !important;
+      animation: none !important;
+    }
+    .m-view.m-settling > :not(.msg-row),
+    .m-view.m-settling > .msg-row > * {
+      transform: translate3d(var(--view-x, 0px), 0, 0);
+      transition: transform var(--settle-ms, 240ms) cubic-bezier(.22, 1, .36, 1);
+      animation: none !important;
     }
     .m-view.m-enter-fwd > :not(.msg-row),
     .m-view.m-enter-fwd > .msg-row > * {
@@ -271,6 +290,7 @@
 
     @media (prefers-reduced-motion: reduce) {
       .m-tab-lens, .m-tab > span:first-child { transition: none; }
+      .m-view.m-settling > :not(.msg-row), .m-view.m-settling > .msg-row > * { transition: none; }
       .m-tab-lens.moving, .m-view.m-enter-fwd, .m-view.m-enter-back,
       .m-view.m-enter-fwd > *, .m-view.m-enter-back > *, .phone-composer.m-composer-in { animation: none; }
     }
@@ -345,6 +365,16 @@
           </div>
           <div style="font-size:12px;color:var(--text-secondary)" id="mSharedPath">Windows 台式机 › 共享箱</div>
           <div id="mSharedItems" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+        <div class="m-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13.5px">本机共享箱目录</strong>
+            <span class="pill-badge pill-neutral" id="mSharedCustomBadge">默认</span>
+          </div>
+          <div class="fp-box" id="mSharedDirText" style="font-size:12px">应用内默认共享箱</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-secondary btn-sm" id="mBtnPickSharedDir" type="button">更改共享箱目录</button>
+          </div>
         </div>
       </div>
 
@@ -522,11 +552,12 @@
     }
 
     function switchTab(name) {
+        if (window.__mFinalizeSwipe) window.__mFinalizeSwipe();
         const order = ["transfer", "devices", "shared", "diag"];
         const prev = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
-        const scroller = document.getElementById("phoneContent") || document.querySelector(".phone-content");
         window.__mScroll = window.__mScroll || {};
-        if (scroller && prev !== name) window.__mScroll[prev] = scroller.scrollTop;
+        const prevView = document.getElementById(`mview-${prev}`);
+        if (prevView && prev !== name) window.__mScroll[prev] = prevView.scrollTop;
         if (typeof activeTab !== "undefined") activeTab = name;
         window.__mActiveTab = name;
         document.querySelectorAll(".m-tab").forEach(t => t.classList.toggle("active", t.dataset.mtab === name));
@@ -536,7 +567,9 @@
         document.querySelectorAll(".m-view").forEach(v => {
           const on = v.id === `mview-${name}`;
           v.classList.toggle("active", on);
-          v.classList.remove("m-enter-fwd", "m-enter-back");
+          v.classList.remove("m-enter-fwd", "m-enter-back", "m-dragging", "m-settling", "m-peek");
+          v.style.removeProperty("--view-x");
+          v.style.removeProperty("--settle-ms");
           if (on && prev !== name) {
             Array.from(v.children).forEach((c, i) => c.style.setProperty("--stagger", i));
             void v.offsetWidth;
@@ -556,9 +589,10 @@
           composer.classList.remove("m-composer-in");
           if (showComposer && wasHidden) { void composer.offsetWidth; composer.classList.add("m-composer-in"); }
         }
-        if (scroller && prev !== name) {
+        const nextView = document.getElementById(`mview-${name}`);
+        if (nextView && prev !== name) {
           const saved = window.__mScroll[name];
-          scroller.scrollTop = saved != null ? saved : (name === "transfer" ? scroller.scrollHeight : 0);
+          nextView.scrollTop = saved != null ? saved : (name === "transfer" ? nextView.scrollHeight : 0);
         }
         moveTabLens(prev !== name);
     }
@@ -595,16 +629,26 @@
       window.addEventListener("resize", () => moveTabLens(false));
       requestAnimationFrame(() => moveTabLens(false));
 
-      /* ---- Full-area horizontal swipe to switch tabs (ViewPager-style, high sensitivity) ---- */
+      /* ---- Full-area interactive two-page horizontal swipe (ViewPager-style) ---- */
       (function initTabSwipe() {
         const container = document.getElementById("mobileShell") || document.getElementById("phoneFrame");
         if (!container) return;
-        const scroller = document.getElementById("phoneContent") || document.querySelector(".phone-content");
+        const phoneContent = document.getElementById("phoneContent") || document.querySelector(".phone-content");
         const order = ["transfer", "devices", "shared", "diag"];
         const excludedSelector = "input, select, textarea, [contenteditable='true'], .slider-row, .phone-composer, .phone-tabbar, .phone-status, .m-sheet-backdrop, .modal-backdrop";
-        let sx = 0, sy = 0, st = 0, startScrollTop = 0, tracking = false, axis = null;
+        let sx = 0, sy = 0, st = 0, lockX = 0, startScrollTop = 0, tracking = false, axis = null;
         let samples = [], peakNegDx = 0, peakPosDx = 0;
         let activeTarget = null, lastEvent = null, lensDragged = false, lastSwipeAt = 0;
+        let curView = null, peekView = null, peekIdx = -1, lastProgress = 0, lastDragDir = 0, draggingVisual = false;
+        let settleTimer = null, settleCommitTab = null, settleGen = 0;
+
+        function getCurTab() {
+          return (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
+        }
+
+        function getCurIdx() {
+          return order.indexOf(getCurTab());
+        }
 
         function isReducedMotion() {
           return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
@@ -623,31 +667,44 @@
           return false;
         }
 
-        function updateLensPreview(dx) {
-          if (isReducedMotion()) return;
+        function clearViewDragStyles(v) {
+          if (!v) return;
+          v.classList.remove("m-dragging", "m-settling", "m-peek");
+          v.style.removeProperty("--view-x");
+          v.style.removeProperty("--settle-ms");
+        }
+
+        function finalizeSettle() {
+          if (settleTimer !== null) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          settleGen++;
+          const views = document.querySelectorAll ? document.querySelectorAll(".m-view") : [];
+          for (let i = 0; i < views.length; i++) {
+            clearViewDragStyles(views[i]);
+          }
+          if (settleCommitTab) {
+            const commitName = settleCommitTab;
+            settleCommitTab = null;
+            for (let i = 0; i < views.length; i++) {
+              views[i].classList.toggle("active", views[i].id === "mview-" + commitName);
+            }
+          }
+          curView = null;
+          peekView = null;
+          peekIdx = -1;
+          draggingVisual = false;
+          lastProgress = 0;
+          lastDragDir = 0;
+        }
+        window.__mFinalizeSwipe = finalizeSettle;
+
+        function setLensPreviewX(nextX) {
           const bar = document.querySelector(".phone-tabbar");
           if (!bar) return;
           const lens = bar.querySelector(".m-tab-lens");
           if (!lens) return;
-          const cur = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
-          const idx = order.indexOf(cur);
-          if (idx < 0) return;
-          const tabs = bar.querySelectorAll(".m-tab");
-          const curTab = tabs[idx];
-          if (!curTab) return;
-          const dir = dx < 0 ? 1 : -1;
-          const absX = Math.abs(dx);
-          const targetIdx = idx + dir;
-          const baseX = curTab.offsetLeft;
-          let nextX = baseX;
-          if (targetIdx >= 0 && targetIdx < tabs.length) {
-            const targetTab = tabs[targetIdx];
-            const maxDrag = Math.max(96, (container.clientWidth || 360) * 0.28);
-            const progress = Math.min(1, absX / maxDrag) * 0.82;
-            nextX = baseX + (targetTab.offsetLeft - baseX) * progress;
-          } else {
-            nextX = baseX + Math.tanh(absX / 70) * 9 * dir;
-          }
           lens.classList.add("no-anim");
           lens.classList.remove("moving");
           lens.style.setProperty("--lens-x", nextX + "px");
@@ -658,6 +715,168 @@
           if (!lensDragged) return;
           lensDragged = false;
           moveTabLens(animate);
+        }
+
+        function ensurePeekView(targetIdx) {
+          if (targetIdx === peekIdx) return;
+          if (peekView) {
+            clearViewDragStyles(peekView);
+            peekView = null;
+            peekIdx = -1;
+          }
+          if (targetIdx >= 0 && targetIdx < order.length) {
+            const targetName = order[targetIdx];
+            const el = document.getElementById("mview-" + targetName);
+            if (el) {
+              el.classList.remove("m-enter-fwd", "m-enter-back", "m-settling");
+              el.classList.add("m-peek", "m-dragging");
+              const saved = window.__mScroll && window.__mScroll[targetName];
+              el.scrollTop = saved != null ? saved : (targetName === "transfer" ? (el.scrollHeight || 0) : 0);
+              if (targetName === "shared" && typeof sharedSource !== "undefined" && sharedSource === "peer" && typeof requestPeerSharedIfNeeded === "function") {
+                requestPeerSharedIfNeeded(false);
+              }
+              peekView = el;
+              peekIdx = targetIdx;
+            }
+          }
+        }
+
+        function updateDragVisual(curX) {
+          if (isReducedMotion()) return;
+          const bar = document.querySelector(".phone-tabbar");
+          const tabs = bar ? bar.querySelectorAll(".m-tab") : null;
+          const curIdx = getCurIdx();
+          if (curIdx < 0) return;
+          const pageW = (phoneContent && phoneContent.clientWidth) || container.clientWidth || 390;
+          const dragDx = curX - lockX;
+          const rawDx = curX - sx;
+          const dir = dragDx === 0 ? (rawDx === 0 ? (lastDragDir || 1) : (rawDx < 0 ? 1 : -1)) : (dragDx < 0 ? 1 : -1);
+          const targetIdx = curIdx + dir;
+          const curTab = tabs && tabs[curIdx];
+
+          if (curView) {
+            curView.classList.remove("m-enter-fwd", "m-enter-back", "m-settling");
+            curView.classList.add("m-dragging");
+            draggingVisual = true;
+          }
+
+          if (targetIdx >= 0 && targetIdx < order.length) {
+            ensurePeekView(targetIdx);
+            const u = Math.min(1, Math.abs(dragDx) / pageW);
+            const progress = (1.22 * u) / (1 + 0.22 * u);
+            lastProgress = progress;
+            lastDragDir = dir;
+            const outX = -dir * progress * pageW;
+            const inX = dir * (1 - progress) * pageW;
+            if (curView) curView.style.setProperty("--view-x", outX.toFixed(1) + "px");
+            if (peekView) peekView.style.setProperty("--view-x", inX.toFixed(1) + "px");
+            if (curTab && tabs[targetIdx]) {
+              const baseX = curTab.offsetLeft;
+              setLensPreviewX(baseX + (tabs[targetIdx].offsetLeft - baseX) * progress);
+            }
+          } else {
+            ensurePeekView(-1);
+            const maxPull = Math.min(72, pageW * 0.18);
+            const rubber = maxPull * Math.tanh(Math.abs(dragDx) / (pageW * 0.45));
+            lastProgress = 0;
+            lastDragDir = dir;
+            if (curView) curView.style.setProperty("--view-x", (-dir * rubber).toFixed(1) + "px");
+            if (curTab) {
+              setLensPreviewX(curTab.offsetLeft + Math.tanh(Math.abs(dragDx) / 70) * 9 * dir);
+            }
+          }
+        }
+
+        function settleViews(commit, targetIdx, recentV) {
+          const pageW = (phoneContent && phoneContent.clientWidth) || container.clientWidth || 390;
+          const rem = commit ? Math.max(0.12, 1 - lastProgress) : Math.max(0.12, lastProgress || 0.25);
+          const settleMs = isReducedMotion() ? 0 : Math.round(Math.max(170, Math.min(300, 150 + rem * 150 - Math.min(60, (recentV || 0) * 45))));
+
+          if (commit) {
+            const prevName = getCurTab();
+            const fromIdx = getCurIdx();
+            const nextName = order[targetIdx];
+            const dir = targetIdx > fromIdx ? 1 : -1;
+            ensurePeekView(targetIdx);
+            window.__mScroll = window.__mScroll || {};
+            if (curView) window.__mScroll[prevName] = curView.scrollTop;
+            if (typeof activeTab !== "undefined") activeTab = nextName;
+            window.__mActiveTab = nextName;
+            const tabEls = document.querySelectorAll ? document.querySelectorAll(".m-tab") : [];
+            for (let i = 0; i < tabEls.length; i++) {
+              tabEls[i].classList.toggle("active", tabEls[i].dataset && tabEls[i].dataset.mtab === nextName);
+            }
+            const composer = document.getElementById("mComposer");
+            const showComposer = nextName === "transfer";
+            if (composer) {
+              const wasHidden = composer.style.display === "none";
+              composer.style.display = showComposer ? "flex" : "none";
+              composer.classList.remove("m-composer-in");
+              if (showComposer && wasHidden) {
+                void composer.offsetWidth;
+                composer.classList.add("m-composer-in");
+              }
+            }
+            const ae = document.activeElement;
+            if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT") && ae.blur) {
+              ae.blur();
+            }
+            if (nextName === "shared" && typeof sharedSource !== "undefined" && sharedSource === "peer" && typeof requestPeerSharedIfNeeded === "function") {
+              requestPeerSharedIfNeeded(false);
+            }
+            if (lensDragged) {
+              lensDragged = false;
+              const bar = document.querySelector(".phone-tabbar");
+              const lens = bar && bar.querySelector(".m-tab-lens");
+              if (lens) {
+                lens.classList.remove("no-anim");
+                void lens.offsetWidth;
+              }
+            }
+            moveTabLens(true);
+            if (settleMs === 0 || !curView || !peekView) {
+              settleCommitTab = nextName;
+              finalizeSettle();
+              return;
+            }
+            curView.classList.remove("m-dragging");
+            peekView.classList.remove("m-dragging");
+            curView.classList.add("m-settling");
+            peekView.classList.add("m-settling");
+            curView.style.setProperty("--settle-ms", settleMs + "ms");
+            peekView.style.setProperty("--settle-ms", settleMs + "ms");
+            void curView.offsetWidth;
+            curView.style.setProperty("--view-x", (-dir * pageW).toFixed(1) + "px");
+            peekView.style.setProperty("--view-x", "0px");
+            settleCommitTab = nextName;
+            const gen = ++settleGen;
+            settleTimer = setTimeout(() => {
+              if (settleGen === gen) finalizeSettle();
+            }, settleMs + 35);
+          } else {
+            restoreLens(true);
+            if (!draggingVisual || settleMs === 0 || !curView) {
+              finalizeSettle();
+              return;
+            }
+            const dir = lastDragDir || 1;
+            curView.classList.remove("m-dragging");
+            curView.classList.add("m-settling");
+            curView.style.setProperty("--settle-ms", settleMs + "ms");
+            if (peekView) {
+              peekView.classList.remove("m-dragging");
+              peekView.classList.add("m-settling");
+              peekView.style.setProperty("--settle-ms", settleMs + "ms");
+            }
+            void curView.offsetWidth;
+            curView.style.setProperty("--view-x", "0px");
+            if (peekView) peekView.style.setProperty("--view-x", (dir * pageW).toFixed(1) + "px");
+            settleCommitTab = null;
+            const gen = ++settleGen;
+            settleTimer = setTimeout(() => {
+              if (settleGen === gen) finalizeSettle();
+            }, settleMs + 35);
+          }
         }
 
         function detachTarget() {
@@ -673,11 +892,18 @@
           tracking = false;
           axis = null;
           samples = [];
-          restoreLens(true);
+          if (draggingVisual) {
+            settleViews(false, -1, 0);
+          } else {
+            restoreLens(true);
+          }
         }
 
         function onStart(e) {
           detachTarget();
+          if (settleTimer !== null || draggingVisual) {
+            finalizeSettle();
+          }
           tracking = false;
           axis = null;
           samples = [];
@@ -701,8 +927,13 @@
           }
           sx = touch.clientX;
           sy = touch.clientY;
+          lockX = sx;
           st = Date.now();
-          startScrollTop = scroller ? scroller.scrollTop : 0;
+          const curName = getCurTab();
+          curView = document.getElementById("mview-" + curName);
+          startScrollTop = curView ? curView.scrollTop : 0;
+          window.__mScroll = window.__mScroll || {};
+          window.__mScroll[curName] = startScrollTop;
           samples = [{ x: sx, t: st }];
           tracking = true;
           if (target && target !== container && target.addEventListener) {
@@ -735,7 +966,7 @@
             samples.shift();
           }
           if (axis === null) {
-            const scrolledY = scroller ? Math.abs(scroller.scrollTop - startScrollTop) : 0;
+            const scrolledY = curView ? Math.abs(curView.scrollTop - startScrollTop) : 0;
             if (scrolledY >= 6) {
               axis = "y";
               return;
@@ -746,12 +977,14 @@
             }
             if (absX >= 8 && absX >= absY * 1.05) {
               axis = "x";
+              lockX = curX;
             } else if (absY >= 12 && absY > absX * 1.25) {
               axis = "y";
               return;
             } else if (Math.max(absX, absY) >= 22) {
               if (absX > absY) {
                 axis = "x";
+                lockX = curX;
               } else {
                 axis = "y";
                 return;
@@ -762,7 +995,7 @@
           }
           if (axis === "x") {
             if (e.cancelable) e.preventDefault();
-            updateLensPreview(dx);
+            updateDragVisual(curX);
           }
         }
 
@@ -781,7 +1014,8 @@
             tracking = false;
             axis = null;
             samples = [];
-            restoreLens(true);
+            if (draggingVisual) settleViews(false, -1, 0);
+            else restoreLens(true);
             return;
           }
           const wasX = axis === "x";
@@ -790,7 +1024,10 @@
           tracking = false;
           axis = null;
           samples = [];
-          if (wasY) return;
+          if (wasY) {
+            curView = null;
+            return;
+          }
 
           const now = Date.now();
           const endX = e.changedTouches[0].clientX;
@@ -800,7 +1037,7 @@
           const absX = Math.abs(dx);
           const absY = Math.abs(dy);
           const dt = Math.max(1, now - st);
-          const scrolledY = scroller ? Math.abs(scroller.scrollTop - startScrollTop) : 0;
+          const scrolledY = curView ? Math.abs(curView.scrollTop - startScrollTop) : 0;
 
           let ref = endSamples[0] || { x: sx, t: st };
           for (let i = 0; i < endSamples.length; i++) {
@@ -824,9 +1061,11 @@
               }
             }
           }
-          const reversed = (recentDx * dx < 0 && Math.abs(recentDx) >= 12)
-            || (dx < 0 && dx - peakNegDx >= 12)
-            || (dx > 0 && peakPosDx - dx >= 12);
+          const reversed = (draggingVisual && lastProgress >= 0.50)
+            ? (recentDx * dx < 0 && (Math.abs(recentDx) / recentDt) >= 0.30)
+            : ((recentDx * dx < 0 && Math.abs(recentDx) >= 12)
+              || (dx < 0 && dx - peakNegDx >= 12)
+              || (dx > 0 && peakPosDx - dx >= 12));
 
           if (wasX) {
             lastSwipeAt = now;
@@ -834,16 +1073,22 @@
 
           const shouldSwitch = !reversed && absX > absY && scrolledY < 10 && (
             wasX
-              ? (absX >= 28 || (absX >= 18 && recentV >= 0.22 && (recentDx * dx >= 0)))
+              ? (lastProgress >= 0.50 || absX >= 28 || (absX >= 18 && recentV >= 0.22 && (recentDx * dx >= 0)))
               : (absX >= 22 && absX > absY * 1.15 && dt <= 350)
           );
 
           if (shouldSwitch) {
-            const cur = (typeof activeTab !== "undefined" && activeTab) || window.__mActiveTab || "transfer";
-            const idx = order.indexOf(cur);
-            const next = dx < 0 ? idx + 1 : idx - 1;
-            if (idx >= 0 && next >= 0 && next < order.length) {
+            const idx = getCurIdx();
+            const dir = (draggingVisual && Math.abs(endX - lockX) >= 6)
+              ? (endX < lockX ? 1 : -1)
+              : (dx < 0 ? 1 : -1);
+            const targetIdx = idx + dir;
+            if (idx >= 0 && targetIdx >= 0 && targetIdx < order.length) {
               lastSwipeAt = now;
+              if (draggingVisual && !isReducedMotion()) {
+                settleViews(true, targetIdx, recentV);
+                return;
+              }
               if (lensDragged) {
                 lensDragged = false;
                 const bar = document.querySelector(".phone-tabbar");
@@ -857,11 +1102,16 @@
               if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT") && ae.blur) {
                 ae.blur();
               }
-              switchTab(order[next]);
+              switchTab(order[targetIdx]);
               return;
             }
           }
-          restoreLens(true);
+          if (draggingVisual) {
+            settleViews(false, -1, recentV);
+          } else {
+            curView = null;
+            restoreLens(true);
+          }
         }
 
         container.addEventListener("touchstart", onStart, { passive: true });
@@ -1058,6 +1308,7 @@
       renderChat();
     });
     $("mBtnRefreshPeers").addEventListener("click", () => toast("已重新扫描局域网与热点设备"));
+    $("mBtnPickSharedDir").addEventListener("click", () => toast("预览模式：真机上将打开系统文件夹选择器"));
     $("mBtnWanConnect").addEventListener("click", () => toast("正在通过 P2P 打洞连接远端设备…"));
     $("mBtnCopyDiag").addEventListener("click", () => toast("已复制脱敏诊断报告"));
 
