@@ -1457,5 +1457,196 @@ class TestLanDropEndToEnd(unittest.TestCase):
             self.mac_state.wan.disconnect(win_id, notify=False)
             self.win_state.wan.disconnect(mac_id, notify=False)
 
+    def test_27_virtual_lan_and_https_tunnel_bidirectional(self):
+        from app import discovery
+        from app.tunnel import TUNNEL_OUTBOX_DIR, parse_tunnel_link
+
+        # 1. Scheme B: CGNAT virtual LAN range allowed; Clash Fake-IP blocked
+        self.assertEqual(discovery._endpoint("100.85.12.34:8765", 8765), ("100.85.12.34", 8765))
+        self.assertIsNone(discovery._endpoint("198.18.0.1:8765", 8765))
+
+        mac_id = self.mac_cfg.device_id
+        win_id = self.win_cfg.device_id
+        mac_fp = self.mac_state.trust.identity.fingerprint
+        win_fp = self.win_state.trust.identity.fingerprint
+
+        # 2. Tunnel link parsing & cleartext rejection
+        base, fp = parse_tunnel_link(
+            f"landrop://connect?u={urllib.parse.quote('https://demo.trycloudflare.com', safe='')}&f={mac_fp}"
+        )
+        self.assertEqual((base, fp), ("https://demo.trycloudflare.com", mac_fp))
+        base2, fp2 = parse_tunnel_link(f"https://demo.trycloudflare.com/#ld={mac_fp}")
+        self.assertEqual((base2, fp2), ("https://demo.trycloudflare.com", mac_fp))
+        base3, fp3 = parse_tunnel_link("https://demo.trycloudflare.com")
+        self.assertEqual((base3, fp3), ("https://demo.trycloudflare.com", ""))
+        with self.assertRaises(ValueError):
+            parse_tunnel_link("http://evil.example.com")
+
+        http_json(f"{self.mac_url}/api/revoke", "POST", {"device_id": win_id})
+        http_json(f"{self.win_url}/api/revoke", "POST", {"device_id": mac_id})
+
+        test_ctx = ssl.create_default_context()
+        test_ctx.check_hostname = False
+        test_ctx.verify_mode = ssl.CERT_NONE
+        mac_port = self.mac_cfg.http_port
+        self.win_state.tunnel._test_ssl_context = test_ctx
+
+        try:
+            # 3. Local control plane must NEVER be exposed over TLS / tunnel (even with X-LanDrop-Local)
+            opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=test_ctx))
+            for blocked_path in ("/api/local-config", "/v3/"):
+                req = urllib.request.Request(
+                    f"https://127.0.0.1:{mac_port}{blocked_path}",
+                    headers={"X-LanDrop-Local": "1"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    opener.open(req, timeout=5.0)
+                self.assertEqual(err.exception.code, 403)
+                err.exception.close()
+
+            # 4. Connect Win -> Mac via Scheme D HTTPS tunnel deep link
+            link = f"landrop://connect?u={urllib.parse.quote(f'https://127.0.0.1:{mac_port}', safe='')}&f={mac_fp}"
+            conn_res = self.win_state.tunnel.connect_remote(link)
+            self.assertTrue(conn_res["ok"])
+
+            _, win_peers = http_json(f"{self.win_url}/api/peers")
+            _, mac_peers = http_json(f"{self.mac_url}/api/peers")
+            win_seen_mac = next((p for p in win_peers["peers"] if p["device_id"] == mac_id), None)
+            mac_seen_win = next((p for p in mac_peers["peers"] if p["device_id"] == win_id), None)
+            self.assertIsNotNone(win_seen_mac)
+            self.assertIsNotNone(mac_seen_win)
+            self.assertEqual(win_seen_mac["url"], f"tunnel://{mac_id}")
+            self.assertEqual(mac_seen_win["url"], f"tunnel://{win_id}")
+
+            win_to_mac_hdrs = {
+                "X-LD-Target": mac_id,
+                "X-LD-Url": f"tunnel://{mac_id}",
+                "X-LD-Expected": mac_fp,
+            }
+            mac_to_win_hdrs = {
+                "X-LD-Target": win_id,
+                "X-LD-Url": f"tunnel://{win_id}",
+                "X-LD-Expected": win_fp,
+            }
+
+            # 5. Untrusted peer must be rejected with 403
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                http_json(f"{self.win_url}/api/relay/clipboard", "POST", {"text": "blocked"}, win_to_mac_hdrs)
+            self.assertEqual(err.exception.code, 403)
+            err.exception.close()
+
+            # 6. Mutually trust both peers over tunnel://
+            _, wt = http_json(
+                f"{self.win_url}/api/trust", "POST",
+                {"device_id": mac_id, "url": f"tunnel://{mac_id}", "fingerprint": mac_fp},
+            )
+            _, mt = http_json(
+                f"{self.mac_url}/api/trust", "POST",
+                {"device_id": win_id, "url": f"tunnel://{win_id}", "fingerprint": win_fp},
+            )
+            self.assertTrue(wt["trusted"])
+            self.assertTrue(mt["trusted"])
+
+            # 7. Client (Win) -> Host (Mac): auth-check, chat, 600 KiB multi-chunk upload, shared pull
+            ac_code, ac_res = http_json(f"{self.win_url}/api/relay/auth-check", "GET", None, win_to_mac_hdrs)
+            self.assertEqual(ac_code, 200)
+            self.assertTrue(ac_res["ok"])
+
+            code, sent = http_json(
+                f"{self.win_url}/api/relay/clipboard", "POST",
+                {"text": "tunnel-client-to-host"}, win_to_mac_hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(sent["ok"])
+            mac_msgs = http_json(f"{self.mac_url}/api/history")[1]["messages"]
+            self.assertTrue(any(m.get("text") == "tunnel-client-to-host" and m.get("peer_id") == win_id for m in mac_msgs))
+
+            chunk_size = 256 * 1024
+            payload_up = os.urandom(600 * 1024)
+            sha_up = hashlib.sha256(payload_up).hexdigest()
+            _, init_up = http_json(
+                f"{self.win_url}/api/relay/upload-init", "POST",
+                {"rel_path": "tun_up.bin", "size": len(payload_up), "sha256": sha_up, "chunk_size": chunk_size, "conflict": "overwrite"},
+                win_to_mac_hdrs,
+            )
+            self.assertTrue(init_up["ok"])
+            for idx, off in enumerate(range(0, len(payload_up), chunk_size)):
+                part = payload_up[off:off + chunk_size]
+                up_hdrs = {
+                    **win_to_mac_hdrs,
+                    "X-LanDrop-Local": "1",
+                    "X-Upload-Id": init_up["upload_id"],
+                    "X-Chunk-Index": str(idx),
+                    "X-Chunk-SHA256": hashlib.sha256(part).hexdigest(),
+                    "Content-Type": "application/octet-stream",
+                }
+                req = urllib.request.Request(f"{self.win_url}/api/relay/upload-chunk", data=part, headers=up_hdrs)
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.assertTrue(json.load(resp)["ok"])
+            _, done_up = http_json(
+                f"{self.win_url}/api/relay/upload-complete", "POST",
+                {"upload_id": init_up["upload_id"]}, win_to_mac_hdrs,
+            )
+            self.assertTrue(done_up["ok"])
+            self.assertEqual(done_up["sha256"], sha_up)
+            self.assertEqual((Path(self.mac_cfg.download_dir) / "tun_up.bin").read_bytes(), payload_up)
+
+            shared_data = b"tunnel-shared-box-content-2026"
+            shared_file = Path(self.mac_cfg.shared_dir) / "tun_shared.txt"
+            shared_file.write_bytes(shared_data)
+            _, shared_list = http_json(f"{self.win_url}/api/relay/shared", "GET", None, win_to_mac_hdrs)
+            self.assertTrue(any(item.get("rel_path") == "tun_shared.txt" for item in shared_list.get("files", [])))
+            _, pulled = http_json(
+                f"{self.win_url}/api/relay/pull-shared", "POST",
+                {"rel_path": "tun_shared.txt"}, win_to_mac_hdrs,
+            )
+            self.assertTrue(pulled["ok"])
+            self.assertEqual((Path(self.win_cfg.download_dir) / "tun_shared.txt").read_bytes(), shared_data)
+
+            # 8. Host (Mac) -> Client (Win): chat via poll/ACK + 600 KiB multi-chunk file offer/pull
+            code, sent2 = http_json(
+                f"{self.mac_url}/api/relay/clipboard", "POST",
+                {"text": "tunnel-host-to-client"}, mac_to_win_hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(sent2["ok"])
+            win_msgs = http_json(f"{self.win_url}/api/history")[1]["messages"]
+            self.assertTrue(any(m.get("text") == "tunnel-host-to-client" and m.get("peer_id") == mac_id for m in win_msgs))
+
+            payload_dn = os.urandom(600 * 1024)
+            sha_dn = hashlib.sha256(payload_dn).hexdigest()
+            _, init_dn = http_json(
+                f"{self.mac_url}/api/relay/upload-init", "POST",
+                {"rel_path": "tun_dn.bin", "size": len(payload_dn), "sha256": sha_dn, "chunk_size": chunk_size, "conflict": "overwrite"},
+                mac_to_win_hdrs,
+            )
+            self.assertTrue(init_dn["ok"])
+            for idx, off in enumerate(range(0, len(payload_dn), chunk_size)):
+                part = payload_dn[off:off + chunk_size]
+                up_hdrs = {
+                    **mac_to_win_hdrs,
+                    "X-LanDrop-Local": "1",
+                    "X-Upload-Id": init_dn["upload_id"],
+                    "X-Chunk-Index": str(idx),
+                    "X-Chunk-SHA256": hashlib.sha256(part).hexdigest(),
+                    "Content-Type": "application/octet-stream",
+                }
+                req = urllib.request.Request(f"{self.mac_url}/api/relay/upload-chunk", data=part, headers=up_hdrs)
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.assertTrue(json.load(resp)["ok"])
+            _, done_dn = http_json(
+                f"{self.mac_url}/api/relay/upload-complete", "POST",
+                {"upload_id": init_dn["upload_id"]}, mac_to_win_hdrs,
+            )
+            self.assertTrue(done_dn["ok"])
+            self.assertEqual(done_dn["sha256"], sha_dn)
+            self.assertEqual((Path(self.win_cfg.download_dir) / "tun_dn.bin").read_bytes(), payload_dn)
+            outbox_dir = Path(self.mac_cfg.download_dir) / TUNNEL_OUTBOX_DIR
+            self.assertFalse(any(outbox_dir.iterdir()) if outbox_dir.is_dir() else False)
+        finally:
+            self.win_state.tunnel.disconnect(mac_id)
+            self.mac_state.tunnel.handle_bye(win_id)
+            self.win_state.tunnel._test_ssl_context = None
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

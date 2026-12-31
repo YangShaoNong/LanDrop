@@ -151,35 +151,36 @@ def collect_diagnostics(state: Any) -> Dict[str, Any]:
         **({} if online_count > 0 else {'fix': '可点击左侧刷新按钮重新扫描，或切换至「跨公网互传」使用连接码直连。'}),
     })
 
-    # 6. WAN Relay / P2P
-    if getattr(state, 'wan', None) is not None:
-        wan_st = state.wan.status()
-        active_sessions = [s for s in wan_st.get('sessions', []) if s.get('transport') in ('p2p', 'relay')]
-        p2p_ready = bool(wan_st.get('stun_ok') or wan_st.get('ipv6_ok'))
-        relay_ok = bool(wan_st.get('relay_ok'))
-        if active_sessions:
-            detail = f"已连接 {len(active_sessions)} 个跨公网加密会话（{'P2P 直连' if any(s.get('transport') == 'p2p' for s in active_sessions) else '密文中继'}）。"
-            st_level = 'ok'
-            fix = ''
-        elif relay_ok:
+    # 6. Cross-network (HTTPS Tunnel / Virtual LAN / Legacy WAN)
+    tun_mgr = getattr(state, 'tunnel', None)
+    wan_mgr = getattr(state, 'wan', None)
+    if tun_mgr is not None or wan_mgr is not None:
+        tun_st = tun_mgr.status() if tun_mgr is not None else {}
+        wan_st = wan_mgr.status() if wan_mgr is not None else {}
+        tun_sessions = tun_st.get('sessions') or []
+        vlan_ips = tun_st.get('virtual_lan_ips') or []
+        active_wan = [s for s in wan_st.get('sessions', []) if s.get('transport') in ('p2p', 'relay')]
+        st_level = 'ok'
+        fix = ''
+        if tun_sessions:
+            detail = f"已通过 HTTPS 隧道连接 {len(tun_sessions)} 台跨网设备（兼容 Clash TUN 与代理）。"
+        elif tun_st.get('tunnel_state') == 'running':
+            detail = 'HTTPS 隧道已就绪，手机扫码或粘贴链接即可一步直连（兼容 TUN 与代理）。'
+        elif vlan_ips:
+            detail = f"已检测到虚拟局域网地址（{', '.join(vlan_ips[:2])}），可直接作为局域网常驻设备互传。"
+        elif active_wan:
+            detail = f"已连接 {len(active_wan)} 个跨公网加密会话。"
+        elif wan_st.get('relay_ok'):
             detail = f"中继节点已连通（{wan_st.get('latency_ms', 0)} ms），端到端加密通道就绪。"
-            st_level = 'ok'
-            fix = ''
         elif wan_st.get('proxy_tun'):
-            detail = f"检测到代理 TUN（Fake-IP）可能干扰跨公网 UDP 打洞（NAT: {wan_st.get('nat_type', 'unknown')}）。"
             st_level = 'warn'
-            fix = '跨公网 P2P 打洞时建议暂时关闭 Clash/代理的 TUN 模式，或在「跨公网互传」配置 HTTPS 密文中继。'
-        elif p2p_ready:
-            detail = f"零服务器 P2P 直连就绪（NAT: {wan_st.get('nat_type', 'unknown')}{' · IPv6 可用' if wan_st.get('ipv6_ok') else ''}），可直接交换 LDP2P 口令。"
-            st_level = 'ok'
-            fix = ''
+            detail = '检测到代理 TUN（Fake-IP）：旧 UDP 打洞会受干扰，建议改用一键 HTTPS 隧道（兼容 TUN）或添加虚拟局域网 IP。'
+            fix = '请在「跨网直连」开启 HTTPS 隧道，或配置 Tailscale / EasyTier 虚拟内网地址。'
         else:
-            detail = '尚未探测 STUN/IPv6 或连接中继节点（局域网传输不受影响）。'
-            st_level = 'warn'
-            fix = '可在「跨公网互传」页面探测网络并生成零服务器 P2P 直连口令，或配置可选密文中继。'
+            detail = '跨网通道待命：可在「跨网直连」一键开启 HTTPS 隧道或添加 Tailscale / EasyTier 虚拟内网 IP。'
         checks.append({
             'id': 'wan',
-            'title': '跨公网 P2P / 密文中继',
+            'title': '跨网连接（HTTPS 隧道 / 虚拟局域网）',
             'status': st_level,
             'detail': detail,
             **({'fix': fix} if fix else {}),

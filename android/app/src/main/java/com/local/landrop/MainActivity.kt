@@ -445,6 +445,9 @@ class MainActivity : AppCompatActivity() {
             .put("timeline", timelineArr)
             .put("shared", sharedArr)
             .put("wan", engine.wan.statusJson())
+            .put("tunnel", engine.tunnel.statusJson())
+            .put("virtualLanIps", JSONArray().apply { engine.virtualLanIps().forEach { put(it) } })
+            .put("manualPeers", JSONArray().apply { engine.manualPeersList().forEach { put(it) } })
             .put("diagnostics", buildDiagnosticsJson(s))
             .toString()
     }
@@ -517,30 +520,21 @@ class MainActivity : AppCompatActivity() {
                 .put("fix", if (notifGranted) "" else "可在系统设置中开启 LanDrop 通知权限；若仅前台使用可忽略此提醒。")
         )
 
-        // 5. WAN P2P / Relay readiness
-        val wan = engine.wan.statusJson()
-        val wanStunOk = wan.optBoolean("stunOk", false)
-        val wanIpv6Ok = wan.optBoolean("ipv6Ok", false)
-        val wanRelayOk = wan.optBoolean("relayOk", false)
-        val wanSessions = wan.optJSONArray("sessions")?.length() ?: 0
-        val wanReady = wanStunOk || wanIpv6Ok || wanRelayOk || wanSessions > 0
-        val wanDetail = buildString {
-            if (wanSessions > 0) append("活跃会话 $wanSessions 个 · ")
-            append(if (wanStunOk) "STUN 就绪" else "STUN 未探测")
-            if (wanIpv6Ok) append(" · 公网 IPv6 可用")
-            if (wanRelayOk) append(" · 中继已连通")
+        // 5. Cross-network (HTTPS Tunnel / Virtual LAN)
+        val tunCount = engine.tunnel.statusJson().length()
+        val vlanIps = engine.virtualLanIps()
+        val wanDetail = when {
+            tunCount > 0 -> "已通过 HTTPS 隧道连接 $tunCount 台跨网设备（兼容代理 VPN）"
+            vlanIps.isNotEmpty() -> "检测到虚拟局域网地址（${vlanIps.joinToString("、")}），可直接作为局域网设备互传"
+            else -> "跨网通道待命：在「设备」页粘贴电脑端 HTTPS 隧道链接或添加虚拟内网 IP 即可连接"
         }
         checks.put(
             JSONObject()
                 .put("id", "wan")
-                .put("title", "跨公网 P2P / 密文中继")
-                .put("status", if (wanReady) "ok" else "warn")
+                .put("title", "跨网连接（HTTPS 隧道 / 虚拟局域网）")
+                .put("status", "ok")
                 .put("detail", wanDetail)
-                .put(
-                    "fix",
-                    if (wanReady) ""
-                    else "如需跨公网直传，可在「设备」页点击「探测网络」生成 LDP2P 直连口令，或配置 HTTPS 中继节点；仅局域网使用可忽略此提醒。"
-                )
+                .put("fix", "")
         )
 
         val logsArr = JSONArray()
@@ -983,6 +977,68 @@ class MainActivity : AppCompatActivity() {
                 emitEvent("toast", "已断开跨公网连接")
             }
         }
+
+        @JavascriptInterface
+        fun connectTunnel(rawLink: String) {
+            connectTunnelFromUi(rawLink)
+        }
+
+        @JavascriptInterface
+        fun pasteAndConnectTunnel() {
+            runOnUiThread {
+                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()?.trim().orEmpty()
+                if (text.isBlank()) {
+                    emitEvent("toast", "剪贴板为空，请先复制电脑端的 HTTPS 隧道链接")
+                    return@runOnUiThread
+                }
+                connectTunnelFromUi(text)
+            }
+        }
+
+        @JavascriptInterface
+        fun disconnectTunnel(deviceId: String) {
+            engine.tunnel.disconnect(deviceId)
+            logDiag("已断开 HTTPS 隧道：$deviceId")
+            runOnUiThread {
+                pushStateToWeb()
+                emitEvent("toast", "已断开 HTTPS 隧道连接")
+            }
+        }
+
+        @JavascriptInterface
+        fun removeManualPeer(addr: String) {
+            engine.removeManualPeer(addr)
+            runOnUiThread {
+                pushStateToWeb()
+                emitEvent("toast", "已移除地址：$addr")
+            }
+        }
+    }
+
+    private fun connectTunnelFromUi(rawLink: String) {
+        emitEvent("toast", "正在校验设备签名并连接 HTTPS 隧道…")
+        Thread({
+            runCatching { engine.tunnel.connect(rawLink) }
+                .onSuccess { res ->
+                    val name = res.optString("deviceName", "远程设备")
+                    val pid = res.optString("deviceId", "")
+                    logDiag("已通过 HTTPS 隧道连接：$name")
+                    runOnUiThread {
+                        pushStateToWeb()
+                        val peer = engine.uiState().peers.firstOrNull { it.deviceId == pid }
+                        if (peer != null && !engine.isTrusted(peer)) {
+                            emitEvent("openTrust", "", mapOf("deviceId" to pid))
+                        } else {
+                            emitEvent("toast", "已连接「$name」（HTTPS 隧道）")
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    logDiag("HTTPS 隧道连接失败：${friendly(err)}")
+                    emitEvent("toast", "隧道连接失败：${friendly(err)}")
+                }
+        }, "landrop-tunnel-connect").start()
     }
 
     private fun pushPeerShared(peerId: String, files: List<SharedFile>, error: String) {
@@ -1077,6 +1133,13 @@ class MainActivity : AppCompatActivity() {
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action ?: return
+        if (action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            if (data != null && data.scheme.equals("landrop", ignoreCase = true)) {
+                connectTunnelFromUi(data.toString())
+            }
+            return
+        }
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
         val uris = ArrayList<Uri>()
         if (action == Intent.ACTION_SEND) {
@@ -1101,6 +1164,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        if (uris.isEmpty() && !text.isNullOrBlank()) {
+            val trimmed = text.trim()
+            if (trimmed.startsWith("landrop://", ignoreCase = true) ||
+                (trimmed.startsWith("https://", ignoreCase = true) && trimmed.contains("#ld=", ignoreCase = true))
+            ) {
+                connectTunnelFromUi(trimmed)
+                return
+            }
+        }
         if (uris.isEmpty() && text.isNullOrBlank()) return
         window.decorView.post { showShareTargets(uris, text) }
     }
@@ -1133,10 +1205,10 @@ class MainActivity : AppCompatActivity() {
         }
         val labels = peers.map {
             val status = if (engine.isTrusted(it)) "本机已信任" else "需核对指纹"
-            val addr = if (it.source == "wan") {
-                if (it.wanTransport == "p2p") "P2P 直连" else "密文中继"
-            } else {
-                "${it.ip}:${it.port}"
+            val addr = when (it.source) {
+                "tunnel" -> "HTTPS 隧道"
+                "wan" -> if (it.wanTransport == "p2p") "P2P 直连" else "密文中继"
+                else -> "${it.ip}:${it.port}"
             }
             "${osIconFor(it.os)}  ${it.deviceName}\n$addr · $status"
         }.toTypedArray()

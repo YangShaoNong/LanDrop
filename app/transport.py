@@ -33,6 +33,45 @@ def proof(server, client, nonce, method, path):
     return '\n'.join(('LanDrop/2.2', server, client, nonce, method, path.partition('?')[0]))
 
 
+def tunnel_info_transcript(client_nonce: str, device_id: str, fingerprint: str) -> str:
+    return f'LanDrop-Tunnel-Info|{client_nonce}|{device_id}|{fingerprint}'
+
+
+def tunnel_challenge_transcript(client_nonce: str, server_nonce: str, fingerprint: str) -> str:
+    return f'LanDrop-Tunnel-Challenge|{client_nonce}|{server_nonce}|{fingerprint}'
+
+
+def tunnel_hello_transcript(nonce: str, server_fp: str, client_id: str) -> str:
+    return f'LanDrop-Tunnel-Hello|{nonce}|{server_fp}|{client_id}'
+
+
+def public_ssl_context() -> ssl.SSLContext:
+    """Create a verifying HTTPS SSLContext, falling back to system CA bundles on macOS Python."""
+    ctx = ssl.create_default_context()
+    if ctx.cert_store_stats().get('x509_ca', 0) > 0:
+        return ctx
+    candidates = []
+    try:
+        import certifi  # type: ignore
+        candidates.append(certifi.where())
+    except Exception:
+        pass
+    candidates.extend([
+        '/etc/ssl/cert.pem',
+        '/etc/ssl/certs/ca-certificates.crt',
+        '/etc/pki/tls/certs/ca-bundle.crt',
+    ])
+    for path in candidates:
+        if path and Path(path).is_file():
+            try:
+                ctx.load_verify_locations(cafile=path)
+                if ctx.cert_store_stats().get('x509_ca', 0) > 0:
+                    return ctx
+            except OSError:
+                continue
+    return ctx
+
+
 class Trust:
     def __init__(self, identity: Identity, directory: Path | None):
         self.identity = identity
@@ -98,6 +137,12 @@ class Trust:
                 self.nonces.pop(first)
             self.nonces[nonce] = now + 60
         return nonce
+
+    def consume_nonce(self, nonce: str) -> bool:
+        if not HEX.fullmatch(nonce or ''):
+            return False
+        with self.lock:
+            return self.nonces.pop(nonce, 0) > time.monotonic()
 
     def authenticate(self, headers, method, path):
         client = headers.get('X-LD-Id', '')

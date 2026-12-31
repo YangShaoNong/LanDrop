@@ -14,7 +14,14 @@ from . import __version__, config as config_module, relay
 from .diagnostics import DiagnosticLog, collect_diagnostics
 from .identity import Identity
 from .resumable import ResumableError, ResumableStore
-from .transport import Trust, HEX, ID
+from .transport import (
+    Trust,
+    HEX,
+    ID,
+    tunnel_challenge_transcript,
+    tunnel_info_transcript,
+)
+from .tunnel import TunnelManager, _is_valid_client_nonce
 from .wan import WanManager
 import threading
 import time
@@ -63,6 +70,7 @@ class TransferState:
         self.counter = 0
         self.settings_lock = threading.Lock()
         self.wan = WanManager(self)
+        self.tunnel = TunnelManager(self)
         self.diag_log.add('backend', f'TransferState initialized (v{__version__}, port={config.http_port})')
 
     def next_id(self) -> int:
@@ -162,7 +170,7 @@ class LanDropHTTPServer(ThreadingHTTPServer):
         state: TransferState,
     ) -> None:
         self.state = state
-        self._pools = {True: threading.BoundedSemaphore(24), False: threading.BoundedSemaphore(32)}
+        self._pools = {True: threading.BoundedSemaphore(48), False: threading.BoundedSemaphore(32)}
         super().__init__(server_address, handler_cls)
 
     def process_request(self, request, client_address):
@@ -210,6 +218,7 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         "/api/info", "/api/auth-check", "/api/shared", "/api/shared/download",
         "/api/upload", "/api/upload/init", "/api/upload/chunk",
         "/api/upload/complete", "/api/upload/cancel", "/api/clipboard",
+        "/api/tunnel/poll", "/api/tunnel/ack", "/api/tunnel/file", "/api/tunnel/bye",
     })
 
     def _local(self):
@@ -255,6 +264,8 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             # Allow HTTP/1.1 Keep-Alive reuse for authenticated peer transfers;
             # errors/rejects still force close_connection = True in _send_json.
             if self.command == 'GET' and path in ('/api/info', '/api/challenge'):
+                return True
+            if self.command == 'POST' and path == '/api/tunnel/hello':
                 return True
             if path in self.peer_routes and self.command in ('GET', 'POST'):
                 self.sender = self.state.trust.authenticate(self.headers, self.command, path)
@@ -403,7 +414,14 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/challenge':
-            self._send_json(dict(nonce=self.state.trust.issue(), fingerprint=self.state.trust.identity.fingerprint))
+            nonce = self.state.trust.issue()
+            ident = self.state.trust.identity
+            payload = dict(nonce=nonce, fingerprint=ident.fingerprint)
+            c_nonce = query.get('c', [''])[0].strip().lower()
+            if _is_valid_client_nonce(c_nonce):
+                payload['certificate'] = ident.certificate
+                payload['server_sig'] = ident.sign(tunnel_challenge_transcript(c_nonce, nonce, ident.fingerprint))
+            self._send_json(payload)
             return
         if path in ('/api/relay/auth-check', '/api/relay/shared'):
             return relay.dispatch(self, path)
@@ -430,6 +448,12 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
                 fingerprint=self.state.trust.identity.fingerprint,
                 version=__version__,
             )
+            if path == '/api/info':
+                c_nonce = (query.get('nonce', [''])[0] or self.headers.get('X-LD-Client-Nonce', '')).strip().lower()
+                if _is_valid_client_nonce(c_nonce):
+                    ident = self.state.trust.identity
+                    info['certificate'] = ident.certificate
+                    info['server_sig'] = ident.sign(tunnel_info_transcript(c_nonce, cfg.device_id, ident.fingerprint))
             self._send_json(info)
             return
 
@@ -443,6 +467,42 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/wan/status":
             self._send_json(self.state.wan.status())
+            return
+
+        if path == "/api/tunnel/status":
+            self._send_json(self.state.tunnel.status())
+            return
+
+        if path == "/api/tunnel/poll":
+            if not self.sender:
+                self._send_json({"error": "仅限已配对隧道设备访问"}, 401)
+                return
+            try:
+                wait_s = float(query.get("wait", ["20"])[0])
+            except ValueError:
+                wait_s = 20.0
+            self._send_json(self.state.tunnel.handle_poll(str(self.sender["device_id"]), wait_s=wait_s))
+            return
+
+        if path == "/api/tunnel/file":
+            if not self.sender:
+                self._send_json({"error": "仅限已配对隧道设备访问"}, 401)
+                return
+            try:
+                job_id = str(query.get("job_id", [""])[0])
+                offset = int(query.get("offset", ["0"])[0])
+                length = int(query.get("length", ["0"])[0])
+                data = self.state.tunnel.handle_file_slice(str(self.sender["device_id"]), job_id, offset, length)
+            except Exception as exc:
+                status = getattr(exc, "status", None)
+                self._send_json({"ok": False, "error": str(exc)}, status if isinstance(status, int) else 400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
             return
 
         if path == "/api/shared-roots":
@@ -503,8 +563,11 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/peers":
             lan_peers = self.state.discovery.list_peers()
             lan_online_ids = {p["device_id"] for p in lan_peers if p.get("online", True)}
-            wan_peers = [p for p in self.state.wan.list_peers() if p["device_id"] not in lan_online_ids]
-            merged = [p for p in lan_peers if p["device_id"] not in {w["device_id"] for w in wan_peers}] + wan_peers
+            tunnel_peers = [p for p in self.state.tunnel.list_peers() if p["device_id"] not in lan_online_ids]
+            taken_ids = lan_online_ids | {p["device_id"] for p in tunnel_peers}
+            wan_peers = [p for p in self.state.wan.list_peers() if p["device_id"] not in taken_ids]
+            overlay_ids = {p["device_id"] for p in tunnel_peers} | {p["device_id"] for p in wan_peers}
+            merged = [p for p in lan_peers if p["device_id"] not in overlay_ids] + tunnel_peers + wan_peers
             self._send_json({"peers": merged})
             return
 
@@ -667,6 +730,68 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json()
                 self._send_json(self.state.wan.disconnect(str(body.get("device_id") or "")))
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/tunnel/hello":
+            try:
+                self._send_json(self.state.tunnel.handle_hello(self._read_json()))
+            except Exception as e:
+                status = getattr(e, "status", None)
+                self._send_json({"ok": False, "error": str(e)}, status if isinstance(status, int) else 400)
+            return
+
+        if path == "/api/tunnel/ack":
+            if not self.sender:
+                self._send_json({"error": "仅限已配对隧道设备访问"}, 401)
+                return
+            try:
+                self._send_json(self.state.tunnel.handle_ack(str(self.sender["device_id"]), self._read_json()))
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/tunnel/bye":
+            if not self.sender:
+                self._send_json({"error": "仅限已配对隧道设备访问"}, 401)
+                return
+            self.state.tunnel.handle_bye(str(self.sender["device_id"]))
+            self._send_json({"ok": True})
+            return
+
+        if path == "/api/tunnel/start":
+            try:
+                self._send_json(self.state.tunnel.start_host_tunnel())
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/tunnel/stop":
+            self._send_json(self.state.tunnel.stop_host_tunnel())
+            return
+
+        if path == "/api/tunnel/custom":
+            try:
+                body = self._read_json()
+                self._send_json(self.state.tunnel.set_custom_url(str(body.get("custom_url") or "")))
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
+        if path == "/api/tunnel/connect":
+            try:
+                body = self._read_json()
+                self._send_json(self.state.tunnel.connect_remote(str(body.get("url") or body.get("link") or "")))
+            except Exception as e:
+                status = getattr(e, "status", None)
+                self._send_json({"ok": False, "error": str(e)}, status if isinstance(status, int) else 400)
+            return
+
+        if path == "/api/tunnel/disconnect":
+            try:
+                body = self._read_json()
+                self._send_json(self.state.tunnel.disconnect(str(body.get("device_id") or "")))
             except Exception as e:
                 self._send_json({"ok": False, "error": str(e)}, 400)
             return

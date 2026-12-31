@@ -28,7 +28,8 @@
 - `3.0.3-alpha4` / `3.0.3-beta4`：修复局域网手机→Mac 收不到消息问题——Android 端每请求显式 `Connection: close`、释放即断开 socket、`probeTrust` 排空响应体、JSON POST 显式 `setFixedLengthStreamingMode`、修复 `Wifi.onLink` 子网掩码兜底与 LAN/WAN 切换保留选中设备、消息气泡显示发送中/失败原因；Mac/桌面端响应后恢复 12s 空闲超时并记录入站连接池满/TLS 错误/401/403/400 诊断日志；P2P `bye` 双发减少残留会话。
 - `3.0.3-alpha5` / `3.0.3-beta5`：修复跨公网 P2P 直连“已连接仍等待对方确认超时”问题——已建连会话收到延迟回复口令时直接复用（返回 `already_connected`、不覆盖密钥/不生成假回执）、新增 18s P2P 心跳超时淘汰与 6s 候选地址探测漫游、STUN 改为并行探测并按 `(IP, port)` 判别圆锥/对称 NAT、过滤并告警代理 TUN Fake-IP（`198.18.0.0/15`）。
 - `3.0.3-alpha6` / `3.0.3-beta6`：修复 Android IPv6 优先网络下 STUN 全丢公网 IPv4、替换失效 STUN 节点并改为并行双栈探测（支持 IPv6 `XOR-MAPPED-ADDRESS` 与 macOS 内核路由探测 IPv6、过滤 TUN/ULA/IPv4-mapped）、手动打洞超时延长至 120s 并暴露 `punching`/`last_punch_error`、心跳超时放宽至 30s 并支持加密 `ping` 双向漫游确认、诊断中心对 `proxy_tun` 标黄告警。
-- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha7` / `3.0.3-beta7`** 起算。
+- `3.0.3-alpha7` / `3.0.3-beta7`：用 **方案 D（可插拔 HTTPS 隧道 + 二维码/短链一步双向直连）** 与 **方案 B（Tailscale/EasyTier 等 `100.64.0.0/10` 虚拟局域网直连）** 覆盖原 UDP P2P 跨网交互——桌面端支持一键启动 `cloudflared`（`--protocol http2` 兼容 Clash TUN）或自定义外部 HTTPS 隧道地址并自动生成零依赖 SVG 二维码与分享链接；三端支持虚拟局域网 IP 识别与 Clash TUN/MagicDNS 共存提示、手动设备列表与 `landrop://` 深链直连；后端严格保持控制面仅限回环 HTTP（隧道 TLS 层返回 `403`），兼容保留旧 `app/wan.py` 供历史单测回归。
+- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha8` / `3.0.3-beta8`** 起算。
 
 ## 2. 打包产物存放规范
 

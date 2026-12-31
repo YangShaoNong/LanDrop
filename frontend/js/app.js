@@ -1,6 +1,7 @@
 import { LanDropAPI, formatFingerprint } from "./api.js";
 import { buildSanitizedReport, renderDiagnostics } from "./diagnostics.js";
 import { ICONS, fileIconSvg, osIconSvg } from "./icons.js";
+import { renderQrSvg } from "./qr.js";
 
 const api = new LanDropAPI();
 
@@ -480,9 +481,11 @@ function renderHeader() {
     $("btnVerifyPeer").textContent = "查看指纹";
     return;
   }
-  const linkMode = peer.mode === "wan"
-    ? (peer.wan_transport === "relay" ? "跨公网 · 密文中继" : "跨公网 · P2P 直连")
-    : "局域网直连 · TLS 1.3";
+  const linkMode = peer.wan_transport === "tunnel"
+    ? "跨网 · HTTPS 隧道"
+    : peer.mode === "wan"
+      ? (peer.wan_transport === "relay" ? "跨公网 · 密文中继" : "跨公网 · P2P 直连")
+      : "局域网直连 · TLS 1.3";
   const trustText = peer.fingerprintChanged
     ? "指纹已变更（需先撤销旧信任）"
     : peer.trusted
@@ -1057,103 +1060,195 @@ function renderShared() {
 }
 
 function renderWan() {
-  const w = api.wanStatus || {};
-  if ($("wanMyCode")) $("wanMyCode").textContent = w.code || "未生成";
-  if ($("wanRelayUrl") && document.activeElement !== $("wanRelayUrl")) {
-    $("wanRelayUrl").value = w.relay_url || "";
-  }
-  if ($("wanRelayToken") && w.relay_token_set && !$("wanRelayToken").placeholder.includes("已设置")) {
-    $("wanRelayToken").placeholder = "已设置令牌（留空保持不变）";
-  }
+  const t = api.tunnelStatus || {};
+  const badge = $("tunnelStatusBadge");
+  const toggleBtn = $("btnToggleTunnel");
+  const copyBtn = $("btnCopyTunnelLink");
+  const hint = $("tunnelStatusHint");
+  const shareArea = $("tunnelShareArea");
+  const qrBox = $("tunnelQrBox");
+  const shareUrlBox = $("tunnelShareUrl");
 
-  const natBadge = $("wanNatStatus");
-  if (natBadge) {
-    const natMap = {
-      cone: { cls: "pill-ok", text: "圆锥型 NAT（适合打洞）" },
-      ipv6: { cls: "pill-ok", text: "IPv6 公网直连就绪" },
-      symmetric: { cls: "pill-warn", text: "对称型 NAT（建议配中继）" },
-    };
-    const info = natMap[w.nat_type];
-    if (info) {
-      natBadge.className = `pill-badge ${info.cls}`;
-      natBadge.textContent = info.text;
-    } else if (w.stun_ok) {
-      natBadge.className = "pill-badge pill-ok";
-      natBadge.textContent = "STUN 已连通";
-    } else {
-      natBadge.className = "pill-badge pill-wan";
-      natBadge.textContent = "点击探测网络";
-    }
-  }
-  if ($("wanEndpointsHint")) {
-    const pubs = w.public_endpoints || [];
-    const parts = [];
-    if (pubs.length) parts.push(`公网端点：${pubs.slice(0, 2).join(" / ")}`);
-    if (w.ipv6_ok) parts.push("IPv6 已就绪");
-    else if (w.stun_ok) parts.push("当前无公网 IPv6");
-    if (w.proxy_tun) parts.push("检测到代理 TUN（Fake-IP），可能影响跨网 UDP 打洞，建议关闭 TUN 或改用中继");
-    if (w.punching) parts.push("正在双向 UDP 打洞中（最长 120 秒）…");
-    $("wanEndpointsHint").textContent = parts.join(" · ");
-  }
-  if ($("wanP2PMyTicket") && w.last_invite_ticket) {
-    $("wanP2PMyTicket").textContent = w.last_invite_ticket;
-  }
-  if ($("wanP2PReplyWrap") && $("wanP2PReplyTicket")) {
-    if (w.last_reply_ticket) {
-      $("wanP2PReplyWrap").style.display = "";
-      $("wanP2PReplyTicket").textContent = w.last_reply_ticket;
-    } else {
-      $("wanP2PReplyWrap").style.display = "none";
-      $("wanP2PReplyTicket").textContent = "";
-    }
-  }
+  const tState = t.tunnel_state || "stopped";
+  const mState = t.managed_tunnel_state || tState;
+  const activeUrl = t.tunnel_url || "";
+  const shareUrl = t.share_url || "";
+  const qrUri = t.qr_uri || shareUrl;
 
-  const badge = $("wanNodeStatus");
   if (badge) {
-    if (!w.relay_url) {
-      badge.className = "pill-badge pill-neutral";
-      badge.textContent = "未配置中继（可选）";
-    } else if (w.relay_ok === false) {
-      badge.className = "pill-badge pill-danger";
-      badge.textContent = "中继节点不可达";
-    } else {
+    if (tState === "running" && activeUrl) {
       badge.className = "pill-badge pill-ok";
-      badge.textContent = `中继已就绪${w.latency_ms ? ` · ${w.latency_ms}ms` : ""}`;
+      badge.textContent = t.custom_url && !t.managed_tunnel_url ? "自定义入口已就绪" : "隧道已开启";
+    } else if (mState === "downloading") {
+      badge.className = "pill-badge pill-wan";
+      badge.textContent = "正在下载 cloudflared…";
+    } else if (mState === "starting") {
+      badge.className = "pill-badge pill-wan";
+      badge.textContent = "正在建立隧道…";
+    } else if (tState === "error") {
+      badge.className = "pill-badge pill-danger";
+      badge.textContent = "启动失败";
+    } else {
+      badge.className = "pill-badge pill-neutral";
+      badge.textContent = "未开启";
+    }
+  }
+  if (toggleBtn) {
+    const busy = mState === "downloading" || mState === "starting";
+    toggleBtn.disabled = busy;
+    if (mState === "running") {
+      toggleBtn.textContent = "关闭临时隧道";
+      toggleBtn.className = "btn btn-danger btn-sm";
+    } else if (mState === "downloading") {
+      toggleBtn.textContent = "下载中…";
+      toggleBtn.className = "btn btn-secondary btn-sm";
+    } else if (mState === "starting") {
+      toggleBtn.textContent = "启动中…";
+      toggleBtn.className = "btn btn-secondary btn-sm";
+    } else {
+      toggleBtn.textContent = t.custom_url ? "同时开启临时隧道" : "开启跨网入口";
+      toggleBtn.className = "btn btn-primary btn-sm";
+    }
+  }
+  if (copyBtn) copyBtn.style.display = shareUrl ? "" : "none";
+  if (hint) {
+    if (t.tunnel_error) {
+      hint.style.color = "var(--danger)";
+      hint.textContent = t.tunnel_error;
+    } else if (mState === "downloading") {
+      hint.style.color = "var(--text-secondary)";
+      hint.textContent = "首次开启正在从 GitHub 官方源按需下载 cloudflared，请稍候…";
+    } else if (mState === "starting") {
+      hint.style.color = "var(--text-secondary)";
+      hint.textContent = "正在以 HTTP/2 (TCP 443) 建立安全隧道，兼容 Clash TUN 与系统代理…";
+    } else if (activeUrl) {
+      hint.style.color = "var(--text-secondary)";
+      hint.textContent = "HTTPS 隧道已就绪（仅暴露加密对等接口，管理界面严格隔离）";
+    } else {
+      hint.style.color = "var(--text-secondary)";
+      hint.textContent = t.cloudflared_installed
+        ? "已检测到 cloudflared，点击「开启跨网入口」即可秒开并生成扫码二维码"
+        : "首次开启会自动按需下载 cloudflared（或下方填入任意自定义 HTTPS 入口）";
+    }
+  }
+  if (shareArea && qrBox && shareUrlBox) {
+    if (shareUrl) {
+      shareArea.style.display = "flex";
+      shareUrlBox.textContent = shareUrl;
+      if (qrBox.dataset.qrUri !== qrUri) {
+        try {
+          qrBox.innerHTML = renderQrSvg(qrUri, 164);
+          qrBox.dataset.qrUri = qrUri;
+        } catch {
+          qrBox.textContent = "二维码生成失败，请复制右侧链接";
+          qrBox.dataset.qrUri = "";
+        }
+      }
+    } else {
+      shareArea.style.display = "none";
+      qrBox.innerHTML = "";
+      qrBox.dataset.qrUri = "";
+      shareUrlBox.textContent = "";
+    }
+  }
+  if ($("tunnelCustomUrl") && document.activeElement !== $("tunnelCustomUrl")) {
+    $("tunnelCustomUrl").value = t.custom_url || "";
+  }
+
+  // Scheme B: Virtual LAN
+  const vlanIps = Array.isArray(t.virtual_lan_ips) ? t.virtual_lan_ips : [];
+  const vlanBadge = $("vlanStatusBadge");
+  if (vlanBadge) {
+    if (vlanIps.length) {
+      vlanBadge.className = "pill-badge pill-ok";
+      vlanBadge.textContent = `已检测到 ${vlanIps.length} 个虚拟内网 IP`;
+    } else {
+      vlanBadge.className = "pill-badge pill-neutral";
+      vlanBadge.textContent = "未检测到虚拟内网";
+    }
+  }
+  const vlanLocalBox = $("vlanLocalIps");
+  if (vlanLocalBox) {
+    const port = api.me.port || 8765;
+    if (!vlanIps.length) {
+      vlanLocalBox.innerHTML = `<span class="diag-detail">如已安装 Tailscale / EasyTier，本机 <code>100.64.x.x</code> 地址会自动显示在这里。</span>`;
+    } else {
+      vlanLocalBox.innerHTML = vlanIps.map(ip => {
+        const addr = `${ip}:${port}`;
+        return `<button type="button" class="btn btn-secondary btn-sm" data-copy-vlan="${esc(addr)}">复制本机 ${esc(addr)}</button>`;
+      }).join("");
+      vlanLocalBox.querySelectorAll("[data-copy-vlan]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          try {
+            if (navigator.clipboard) await navigator.clipboard.writeText(btn.dataset.copyVlan);
+            toast(`已复制 ${btn.dataset.copyVlan}`);
+          } catch {
+            toast(`本机虚拟内网地址：${btn.dataset.copyVlan}`);
+          }
+        });
+      });
+    }
+  }
+  const manualList = Array.isArray(t.manual_peers) ? t.manual_peers : [];
+  const vlanListBox = $("vlanManualList");
+  if (vlanListBox) {
+    if (!manualList.length) {
+      vlanListBox.innerHTML = `<div class="diag-detail">暂无已保存的虚拟内网/手动设备地址</div>`;
+    } else {
+      vlanListBox.innerHTML = manualList.map(addr => `
+        <div class="self-card" style="padding:8px 10px;gap:8px">
+          <div style="min-width:0;flex:1"><code style="font-size:12.5px">${esc(addr)}</code></div>
+          <button type="button" class="btn btn-ghost btn-sm" data-del-manual="${esc(addr)}">移除</button>
+        </div>
+      `).join("");
+      vlanListBox.querySelectorAll("[data-del-manual]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api.removeManualPeer(btn.dataset.delManual);
+            renderWan();
+            toast(`已移除 ${btn.dataset.delManual}`);
+          } catch (err) {
+            toast(`移除失败：${err.message}`);
+          }
+        });
+      });
     }
   }
 
-  const sessions = Array.isArray(w.sessions)
-    ? w.sessions.filter(s => s && s.device_id)
+  // Active cross-network sessions (HTTPS tunnel + legacy WAN if any)
+  const tunSessions = Array.isArray(t.sessions) ? t.sessions : [];
+  const legacySessions = Array.isArray(api.wanStatus?.sessions)
+    ? api.wanStatus.sessions.filter(s => s && s.device_id && !tunSessions.some(ts => ts.device_id === s.device_id))
     : [];
+  const sessions = [...tunSessions, ...legacySessions];
   if ($("wanSessionCount")) $("wanSessionCount").textContent = String(sessions.length);
   const sBox = $("wanSessionsList");
   if (sBox) {
     if (!sessions.length) {
-      if (w.punching) {
-        sBox.innerHTML = `<div class="diag-detail">正在双向 UDP 打洞中（最长 120 秒）… 请确认双方已互贴口令。</div>`;
-      } else if (w.last_punch_error) {
-        sBox.innerHTML = `<div class="diag-detail" style="color:var(--danger)">${esc(w.last_punch_error)}</div>`;
-      } else {
-        sBox.innerHTML = `<div class="diag-detail">暂无活跃跨公网会话</div>`;
-      }
+      sBox.innerHTML = `<div class="diag-detail">暂无活跃跨网会话</div>`;
     } else {
       sBox.innerHTML = sessions.map(s => {
-        const isP2p = s.transport === "p2p";
-        const pill = isP2p
-          ? `<span class="pill-badge pill-ok">P2P 直连${s.rtt_ms ? ` · ${s.rtt_ms}ms` : ""}</span>`
-          : `<span class="pill-badge pill-wan">密文中继</span>`;
+        const isTunnel = s.transport === "tunnel";
+        const pill = isTunnel
+          ? `<span class="pill-badge pill-ok">HTTPS 隧道</span>`
+          : (s.transport === "p2p"
+            ? `<span class="pill-badge pill-ok">P2P 直连</span>`
+            : `<span class="pill-badge pill-wan">密文中继</span>`);
         const trustPill = s.trusted
           ? `<span class="pill-badge pill-ok">已信任</span>`
           : `<span class="pill-badge pill-warn">待核对指纹</span>`;
+        const sub = isTunnel
+          ? (s.role === "host_client" ? "已连入本机隧道" : esc(s.base_url || ""))
+          : `会话 ${esc((s.session_id || "").slice(0, 8))}…`;
         return `
           <div class="self-card" style="padding:10px 12px;gap:8px">
             <div style="min-width:0;flex:1">
               <div class="device-name">${osIcon(s.os)} ${esc(s.device_name || s.device_id)} ${pill} ${trustPill}</div>
-              <div class="self-ip">会话 ${esc((s.session_id || "").slice(0, 8))}…</div>
+              <div class="self-ip" style="word-break:break-all">${sub}</div>
             </div>
             <div style="display:flex;gap:6px;flex-shrink:0">
               <button class="btn btn-primary btn-sm" data-wan-open="${esc(s.device_id)}">进入对话</button>
-              <button class="btn btn-danger btn-sm" data-wan-disc="${esc(s.device_id)}">断开</button>
+              <button class="btn btn-danger btn-sm" data-wan-disc="${esc(s.device_id)}" data-wan-kind="${isTunnel ? "tunnel" : "wan"}">断开</button>
             </div>
           </div>
         `;
@@ -1171,11 +1266,12 @@ function renderWan() {
       sBox.querySelectorAll("[data-wan-disc]").forEach(btn => {
         btn.addEventListener("click", async () => {
           try {
-            await api.disconnectWan(btn.dataset.wanDisc);
+            if (btn.dataset.wanKind === "tunnel") await api.disconnectTunnel(btn.dataset.wanDisc);
+            else await api.disconnectWan(btn.dataset.wanDisc);
             renderPeers();
             renderHeader();
             renderWan();
-            toast("已断开跨公网会话");
+            toast("已断开跨网会话");
           } catch (err) {
             toast(`断开失败：${err.message}`);
           }
@@ -1187,11 +1283,9 @@ function renderWan() {
 
 async function refreshWan() {
   if (!api.mockMode) {
-    await api.getWanStatus();
-    if (!api.wanStatus?.code) {
-      await api.refreshWanCode().catch(() => {});
-    }
+    await Promise.allSettled([api.getTunnelStatus(), api.getPeers()]);
   }
+  renderPeers();
   renderWan();
 }
 
@@ -1689,139 +1783,84 @@ function bindEvents() {
     }
   });
 
-  $("btnCopyWanCode").addEventListener("click", async () => {
-    const code = ($("wanMyCode").textContent || "").trim();
+  // Scheme D: Pluggable HTTPS Tunnel
+  $("btnToggleTunnel")?.addEventListener("click", async () => {
+    const t = api.tunnelStatus || {};
+    const mState = t.managed_tunnel_state || t.tunnel_state || "stopped";
     try {
-      if (code && navigator.clipboard) await navigator.clipboard.writeText(code);
-      toast("已复制本机跨网连接码");
-    } catch {
-      toast("请手动复制连接码");
-    }
-  });
-
-  $("wanMyCode").addEventListener("dblclick", async () => {
-    try {
-      await api.refreshWanCode();
+      if (mState === "running") {
+        await api.stopTunnel();
+        toast("已关闭临时 HTTPS 隧道");
+      } else {
+        await api.startTunnel();
+        toast("正在启动 HTTP/2 HTTPS 隧道（兼容 Clash TUN）…");
+      }
       renderWan();
-      toast("已刷新一次性跨网连接码");
     } catch (err) {
-      toast(`刷新连接码失败：${err.message}`);
+      toast(`操作失败：${err.message}`);
     }
   });
 
-  $("btnConnectWan").addEventListener("click", async () => {
-    const code = $("wanTargetCode").value.trim();
-    if (!code) return toast("请输入对方的跨网连接码");
-    toast(`正在通过 P2P 打洞连接 ${code}…`);
+  $("btnCopyTunnelLink")?.addEventListener("click", async () => {
+    const link = (api.tunnelStatus?.share_url || "").trim();
+    if (!link) return toast("请先开启跨网入口或保存自定义 HTTPS 地址");
     try {
-      await api.connectWan(code);
-      $("wanTargetCode").value = "";
+      if (navigator.clipboard) await navigator.clipboard.writeText(link);
+      toast("已复制 HTTPS 隧道连接链接");
+    } catch {
+      toast("请手动选中链接复制");
+    }
+  });
+
+  $("btnSaveCustomTunnel")?.addEventListener("click", async () => {
+    const raw = ($("tunnelCustomUrl")?.value || "").trim();
+    try {
+      await api.saveCustomTunnel(raw);
+      renderWan();
+      toast(raw ? "已保存自定义 HTTPS 入口并生成二维码" : "已清除自定义入口");
+    } catch (err) {
+      toast(`保存失败：${err.message}`);
+    }
+  });
+
+  $("btnConnectTunnel")?.addEventListener("click", async () => {
+    const link = ($("tunnelPeerUrl")?.value || "").trim();
+    if (!link) return toast("请粘贴对方的 HTTPS 隧道链接或 landrop://...");
+    const btn = $("btnConnectTunnel");
+    btn.disabled = true;
+    toast("正在校验设备签名并建立 HTTPS 隧道连接…");
+    try {
+      const res = await api.connectTunnel(link);
+      $("tunnelPeerUrl").value = "";
       renderPeers();
       renderHeader();
       renderWan();
-      toast(`已建立跨公网加密会话：${code}`);
+      const name = res?.peer?.device_name || "远程设备";
+      toast(`已连接「${name}」，请核对指纹完成双向信任`);
     } catch (err) {
-      toast(`跨网连接失败：${err.message}`);
-    }
-  });
-
-  $("btnProbeWan")?.addEventListener("click", async () => {
-    const btn = $("btnProbeWan");
-    btn.disabled = true;
-    toast("正在探测 STUN / IPv6 网络环境…");
-    try {
-      const st = await api.probeWan();
-      renderWan();
-      toast(st.stun_ok || st.ipv6_ok ? `探测完成：${st.nat_type}` : "未获取到公网 STUN 响应（仍可使用局域网或中继）");
-    } catch (err) {
-      toast(`探测失败：${err.message}`);
+      toast(`连接失败：${err.message}`);
     } finally {
       btn.disabled = false;
     }
   });
 
-  $("btnGenP2PInvite")?.addEventListener("click", async () => {
-    const btn = $("btnGenP2PInvite");
+  // Scheme B: Virtual LAN (Tailscale / EasyTier / ZeroTier)
+  $("btnAddVlanPeer")?.addEventListener("click", async () => {
+    const addr = ($("vlanPeerAddr")?.value || "").trim();
+    if (!addr) return toast("请输入对方虚拟局域网 IP:端口，如 100.85.12.34:8765");
+    const btn = $("btnAddVlanPeer");
     btn.disabled = true;
     try {
-      const res = await api.createP2PInvite();
-      renderWan();
-      if (res.ticket && navigator.clipboard) {
-        await navigator.clipboard.writeText(res.ticket).catch(() => {});
-        toast("已生成并复制 P2P 直连口令");
-      } else {
-        toast("已生成 P2P 直连口令");
-      }
-    } catch (err) {
-      toast(`生成口令失败：${err.message}`);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  $("btnCopyP2PTicket")?.addEventListener("click", async () => {
-    const text = ($("wanP2PMyTicket")?.textContent || "").trim();
-    if (!text.startsWith("LDP2P-")) return toast("请先生成直连口令");
-    try {
-      await navigator.clipboard.writeText(text);
-      toast("已复制本机 P2P 直连口令");
-    } catch {
-      toast("请手动选中口令复制");
-    }
-  });
-
-  $("btnConnectP2P")?.addEventListener("click", async () => {
-    const ticket = ($("wanP2PPeerTicket")?.value || "").trim();
-    if (!ticket) return toast("请粘贴对方的 LDP2P-... 口令");
-    const btn = $("btnConnectP2P");
-    btn.disabled = true;
-    toast("正在发起零服务器 UDP P2P 打洞…");
-    try {
-      const res = await api.connectP2PTicket(ticket);
-      $("wanP2PPeerTicket").value = "";
+      const res = await api.addManualPeer(addr);
+      $("vlanPeerAddr").value = "";
       renderPeers();
       renderHeader();
       renderWan();
-      if (res.stage === "already_connected") {
-        toast("已与对方建立 P2P 直连，无需再粘贴回复口令");
-      } else if (res.reply_ticket) {
-        if (navigator.clipboard) await navigator.clipboard.writeText(res.reply_ticket).catch(() => {});
-        toast("已开始打洞！若双方均在 NAT 后，请将回复口令发回对方（已自动复制）");
-      } else {
-        toast("正在双向 UDP 打洞直连，连接成功后会自动出现在左侧设备栏");
-      }
+      toast(`已添加设备：${res?.peer?.device_name || addr}`);
     } catch (err) {
-      toast(`直连失败：${err.message}`);
+      toast(`添加失败：${err.message}`);
     } finally {
       btn.disabled = false;
-    }
-  });
-
-  $("btnCopyP2PReply")?.addEventListener("click", async () => {
-    const text = ($("wanP2PReplyTicket")?.textContent || "").trim();
-    if (!text.startsWith("LDP2P-")) return toast("暂无回复口令");
-    try {
-      await navigator.clipboard.writeText(text);
-      toast("已复制回复口令");
-    } catch {
-      toast("请手动选中回复口令复制");
-    }
-  });
-
-  $("btnTestRelay").addEventListener("click", async () => {
-    const url = $("wanRelayUrl").value.trim();
-    const token = $("wanRelayToken") ? $("wanRelayToken").value.trim() : undefined;
-    try {
-      const res = await api.saveWanRelay(url, token);
-      if ($("wanRelayToken")) $("wanRelayToken").value = "";
-      renderWan();
-      toast(!url
-        ? "已清除中继地址（仅使用零服务器 P2P 直连）"
-        : (res.relay_ok === false
-          ? "中继节点连接失败，请检查地址与令牌"
-          : `中继节点连通正常${res.latency_ms ? `（延迟 ${res.latency_ms}ms）` : ""}`));
-    } catch (err) {
-      toast(`测速失败：${err.message}`);
     }
   });
 
@@ -1970,7 +2009,7 @@ async function pollBackend() {
     await Promise.all([api.getPeers(), api.getHistory()]);
     syncUnreadCounts();
     if (wasOffline) {
-      await Promise.allSettled([api.getLocalConfig(), api.getSharedRoots(), api.getWanStatus()]);
+      await Promise.allSettled([api.getLocalConfig(), api.getSharedRoots(), api.getWanStatus(), api.getTunnelStatus()]);
       applyModeChrome();
       renderSettings();
       renderWan();
@@ -1980,7 +2019,7 @@ async function pollBackend() {
     renderHeader();
     if (state.view === "transfer") renderTimeline();
     if (state.view === "wan") {
-      await api.getWanStatus();
+      await api.getTunnelStatus();
       renderWan();
     }
   } catch (err) {

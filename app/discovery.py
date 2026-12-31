@@ -14,7 +14,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .config import (AppConfig, DEFAULT_HTTP_PORT, MAX_MANUAL_PEERS, MAX_PEER_ADDRESS,
-                     _PRIVATE, atomic_json, lan_interfaces, read_state_json)
+                     _PRIVATE, _VIRTUAL_LAN, atomic_json, lan_interfaces, read_state_json)
 from .transport import HEX, ID, inspect_endpoint
 
 MAGIC = "LANDROP_DISCOVER_V1"
@@ -45,7 +45,7 @@ def _endpoint(address: str, default_port: int) -> Optional[tuple[str, int]]:
         port = int(number) if sep else default_port
     except ValueError:
         return None
-    if type(port) is not int or not 1 <= port <= 65535 or not (ip.is_loopback or any(ip in net for net in _PRIVATE)):
+    if type(port) is not int or not 1 <= port <= 65535 or not (ip.is_loopback or any(ip in net for net in (_PRIVATE + _VIRTUAL_LAN))):
         return None
     return str(ip), port
 

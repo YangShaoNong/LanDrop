@@ -69,6 +69,8 @@ def _is_lan_ipv4(ip: str) -> bool:
 
 
 _PRIVATE = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+_VIRTUAL_LAN = (ipaddress.IPv4Network("100.64.0.0/10"),)
+_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
 
 
 @dataclass(frozen=True)
@@ -186,6 +188,56 @@ def get_local_ips() -> List[str]:
     return ips
 
 
+def get_virtual_lan_ips() -> List[str]:
+    """Return local virtual LAN IPv4 addresses (e.g., Tailscale / EasyTier 100.64.0.0/10)."""
+    found: List[str] = []
+
+    def _add(ip: str, allow_private: bool = False) -> None:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return
+        if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast or addr in _FAKE_IP_NET:
+            return
+        in_vlan = any(addr in net for net in _VIRTUAL_LAN)
+        in_priv = allow_private and any(addr in net for net in _PRIVATE)
+        if (in_vlan or in_priv) and str(addr) not in found:
+            found.append(str(addr))
+
+    system = platform.system()
+    if system == "Darwin":
+        for block in re.split(r"(?m)(?=^\w+: flags=)", _output("/sbin/ifconfig", "-a")):
+            name = block.partition(":")[0].lower()
+            if not name.startswith(("utun", "tailscale", "zt", "et", "tun", "wg")):
+                continue
+            explicit = name.startswith(("tailscale", "zt", "et", "wg"))
+            for ip in re.findall(r"\binet ([\d.]+)\b", block):
+                _add(ip, allow_private=explicit)
+    elif system == "Windows":
+        script = r"""
+        foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+            $props = $nic.GetIPProperties()
+            foreach ($u in $props.UnicastAddresses) {
+                if ($u.Address.AddressFamily -eq 'InterNetwork') { "$($nic.Name)|$($u.Address)" }
+            }
+        }"""
+        exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        for line in _output(exe, "-NoProfile", "-NonInteractive", "-Command", script).splitlines():
+            parts = line.split("|", 1)
+            if len(parts) == 2:
+                n = parts[0].lower()
+                explicit = any(k in n for k in ("tailscale", "zerotier", "easytier", "wireguard"))
+                _add(parts[1].strip(), allow_private=explicit)
+    else:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                _add(info[4][0], allow_private=False)
+        except OSError:
+            pass
+    return found
+
+
 def _prepare_config_dir() -> None:
     CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
@@ -226,6 +278,7 @@ class AppConfig:
     shared_roots: List[Dict[str, str]] = field(default_factory=list)
     wan_relay_url: str = ""
     wan_relay_token: str = ""
+    wan_custom_tunnel_url: str = ""
     pin: str = field(default="", repr=False)  # Legacy constructor compatibility only.
     manual_peers: List[str] = field(default_factory=list)  # List of "host:port"
     unpinned_peers: List[str] = field(default_factory=list)  # Trusted device_ids unpinned from sidebar
@@ -265,6 +318,7 @@ class AppConfig:
             "shared_roots": list(self.shared_roots),
             "wan_relay_url": self.wan_relay_url,
             "wan_relay_token": self.wan_relay_token,
+            "wan_custom_tunnel_url": self.wan_custom_tunnel_url,
             "manual_peers": list(self.manual_peers),
             "unpinned_peers": list(self.unpinned_peers),
         }
@@ -280,9 +334,11 @@ class AppConfig:
             "shared_roots": self.all_shared_roots(),
             "wan_relay_url": self.wan_relay_url,
             "wan_relay_token_set": bool(self.wan_relay_token),
+            "wan_custom_tunnel_url": self.wan_custom_tunnel_url,
             "secure": True,
             "os": platform.system(),
             "local_ips": get_local_ips(),
+            "virtual_lan_ips": get_virtual_lan_ips(),
             "manual_peers": list(self.manual_peers),
             "unpinned_peers": list(self.unpinned_peers),
         }
@@ -337,6 +393,9 @@ class AppConfig:
         relay_token = raw.get("wan_relay_token", "")
         if relay_token and not valid_text(relay_token, 256):
             raise ValueError("无效的中继访问令牌")
+        custom_tunnel_url = raw.get("wan_custom_tunnel_url", "")
+        if custom_tunnel_url and not valid_text(custom_tunnel_url, 512):
+            raise ValueError("无效的自定义隧道地址")
         for key in ("http_port", "discovery_port"):
             if key in raw and (type(raw[key]) is not int or not 1 <= raw[key] <= 65535):
                 raise ValueError(f"无效端口: {key}")
@@ -345,6 +404,7 @@ class AppConfig:
         kwargs["shared_roots"] = cleaned_roots
         kwargs["wan_relay_url"] = str(relay_url or "").strip()
         kwargs["wan_relay_token"] = str(relay_token or "").strip()
+        kwargs["wan_custom_tunnel_url"] = str(custom_tunnel_url or "").strip()
         kwargs["unpinned_peers"] = unpinned_peers
         return cls(**kwargs)
 

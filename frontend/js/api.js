@@ -228,12 +228,24 @@ export class LanDropAPI {
       latency_ms: 38,
       sessions: [],
     };
+    this.tunnelStatus = {
+      tunnel_state: "stopped",
+      tunnel_url: "",
+      share_url: "",
+      qr_uri: "",
+      custom_url: "",
+      tunnel_error: "",
+      cloudflared_installed: false,
+      virtual_lan_ips: [],
+      manual_peers: [],
+      sessions: [],
+    };
     this.me = {
       device_id: "",
       device_name: "本机设备",
       ip: "127.0.0.1",
       port: 8765,
-      version: "3.0.3-beta6",
+      version: "3.0.3-beta7",
       download_dir: "~/Downloads/LanDrop",
       shared_dir: "~/Downloads/LanDrop/Shared",
       fingerprint: "",
@@ -422,6 +434,18 @@ export class LanDropAPI {
       },
       { name: "Windows打包说明.txt", kind: "doc", size: 6 * 1024, modified: "今天 11:30" },
     ];
+    this.tunnelStatus = {
+      tunnel_state: "stopped",
+      tunnel_url: "",
+      share_url: "",
+      qr_uri: "",
+      custom_url: "",
+      tunnel_error: "",
+      cloudflared_installed: false,
+      virtual_lan_ips: [],
+      manual_peers: [],
+      sessions: [],
+    };
     this.me = {
       device_id: "mock-local-mac",
       device_name: "Methyl's MacBook Pro",
@@ -538,6 +562,7 @@ export class LanDropAPI {
         this.getHistory(),
         this.getSharedRoots(),
         this.getWanStatus(),
+        this.getTunnelStatus(),
       ]);
       return { mockMode: false, online: true };
     } catch (err) {
@@ -1628,6 +1653,84 @@ export class LanDropAPI {
     const data = await this._json("/api/wan/relay", payload);
     this.wanStatus = { ...this.wanStatus, ...data };
     return this.wanStatus;
+  }
+
+  // Scheme D (HTTPS Tunnel) & Scheme B (Virtual LAN / Manual Peers)
+  async getTunnelStatus() {
+    if (this.mockMode) return this.tunnelStatus;
+    try {
+      const data = await this._json("/api/tunnel/status");
+      this.tunnelStatus = { ...this.tunnelStatus, ...data };
+      return this.tunnelStatus;
+    } catch {
+      return this.tunnelStatus;
+    }
+  }
+
+  async startTunnel() {
+    if (this.mockMode) {
+      this.tunnelStatus = {
+        ...this.tunnelStatus,
+        tunnel_state: "running",
+        tunnel_url: "https://mock-demo.trycloudflare.com",
+        share_url: "https://mock-demo.trycloudflare.com#ld=" + MOCK_OWN_FP.replaceAll(" ", ""),
+        qr_uri: "landrop://connect?u=" + encodeURIComponent("https://mock-demo.trycloudflare.com") + "&f=" + MOCK_OWN_FP.replaceAll(" ", ""),
+      };
+      return this.tunnelStatus;
+    }
+    const data = await this._json("/api/tunnel/start", {});
+    this.tunnelStatus = { ...this.tunnelStatus, ...data };
+    return this.tunnelStatus;
+  }
+
+  async stopTunnel() {
+    if (this.mockMode) {
+      this.tunnelStatus = { ...this.tunnelStatus, tunnel_state: "stopped", tunnel_url: "", share_url: "", qr_uri: "" };
+      return this.tunnelStatus;
+    }
+    const data = await this._json("/api/tunnel/stop", {});
+    this.tunnelStatus = { ...this.tunnelStatus, ...data };
+    return this.tunnelStatus;
+  }
+
+  async saveCustomTunnel(customUrl) {
+    if (this.mockMode) {
+      this.tunnelStatus.custom_url = customUrl;
+      return this.tunnelStatus;
+    }
+    const data = await this._json("/api/tunnel/custom", { custom_url: customUrl });
+    this.tunnelStatus = { ...this.tunnelStatus, ...data };
+    return this.tunnelStatus;
+  }
+
+  async connectTunnel(link) {
+    if (this.mockMode) return { ok: true };
+    const data = await this._json("/api/tunnel/connect", { url: link });
+    if (data.status) this.tunnelStatus = { ...this.tunnelStatus, ...data.status };
+    await this.getPeers().catch(() => {});
+    return data;
+  }
+
+  async disconnectTunnel(deviceId) {
+    if (this.mockMode) return { ok: true };
+    const data = await this._json("/api/tunnel/disconnect", { device_id: deviceId });
+    if (data.status) this.tunnelStatus = { ...this.tunnelStatus, ...data.status };
+    await this.getPeers().catch(() => {});
+    return data;
+  }
+
+  async addManualPeer(address) {
+    if (this.mockMode) return { ok: true };
+    const data = await this._json("/api/peers/manual", { address });
+    await Promise.allSettled([this.getPeers(), this.getTunnelStatus()]);
+    return data;
+  }
+
+  async removeManualPeer(address) {
+    if (this.mockMode) return { ok: true };
+    const data = await this._json("/api/peers/manual", { address }, {}, "DELETE");
+    await Promise.allSettled([this.getPeers(), this.getTunnelStatus()]);
+    return data;
   }
 
   // Settings & System Actions

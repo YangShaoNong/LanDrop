@@ -421,65 +421,32 @@
 
         <div class="m-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong style="font-size:13.5px">跨公网 P2P / 密文中继</strong>
-            <span class="pill-badge pill-neutral" id="mWanNatBadge">未探测</span>
+            <strong style="font-size:13.5px">HTTPS 隧道跨网直连</strong>
+            <span class="pill-badge pill-ok" id="mTunnelBadge">兼容手机代理</span>
           </div>
-          <div style="font-size:11.5px;color:var(--text-secondary)" id="mWanNatDesc">无需服务器即可通过 LDP2P 直连口令完成端到端加密 UDP 打洞；也可配置自建 HTTPS 中继并用短口令自动兜底。</div>
+          <div style="font-size:11.5px;color:var(--text-secondary)">在电脑端开启「跨网入口」后，扫码或复制链接到这里即可一步直连。走标准 HTTPS 443，不抢手机代理 VPN，支持大文件分块续传和浏览电脑共享箱。</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-secondary btn-sm" id="mBtnWanProbe" type="button">探测网络</button>
-            <button class="btn btn-primary btn-sm" id="mBtnWanInvite" type="button">生成直连口令</button>
-          </div>
-          <div id="mWanMyTicketWrap" style="display:none;flex-direction:column;gap:6px">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <span style="font-size:11.5px;color:var(--text-secondary)">本机直连口令（发给对方）</span>
-              <button class="btn btn-ghost btn-sm" id="mBtnCopyWanInvite" type="button" style="padding:2px 8px;font-size:11.5px">复制</button>
-            </div>
-            <div class="fp-box" id="mWanMyTicket" style="font-size:11px;word-break:break-all"></div>
+            <button class="btn btn-primary btn-sm" id="mBtnTunnelPasteConnect" type="button" style="flex:1">从剪贴板一键连接</button>
           </div>
           <div class="input-row">
-            <input class="text-input" id="mWanPeerTicket" placeholder="粘贴对方 LDP2P- 直连或回执口令" autocomplete="off">
-            <button class="btn btn-primary btn-sm" id="mBtnWanConnectTicket" type="button">直连</button>
+            <input class="text-input" id="mTunnelInput" placeholder="粘贴 https://...#ld=... 或 landrop://..." autocomplete="off">
+            <button class="btn btn-secondary btn-sm" id="mBtnTunnelConnect" type="button">连接</button>
           </div>
-          <div id="mWanReplyWrap" style="display:none;flex-direction:column;gap:6px">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <span style="font-size:11.5px;color:var(--text-secondary)">回执口令（发回给发起方完成打洞）</span>
-              <button class="btn btn-ghost btn-sm" id="mBtnCopyWanReply" type="button" style="padding:2px 8px;font-size:11.5px">复制</button>
-            </div>
-            <div class="fp-box" id="mWanReplyTicket" style="font-size:11px;word-break:break-all"></div>
-          </div>
-          <div style="height:1px;background:var(--border-subtle);margin:2px 0"></div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-            <div style="min-width:0">
-              <div style="font-size:11.5px;color:var(--text-secondary)">本机短口令（配合 HTTPS 中继）</div>
-              <div style="font-weight:700;font-size:14px;letter-spacing:0.6px" id="mWanMyCode">LD-——</div>
-            </div>
-            <button class="btn btn-ghost btn-sm" id="mBtnWanRefreshCode" type="button">刷新</button>
-          </div>
-          <div class="input-row">
-            <input class="text-input" id="mWanTargetCode" placeholder="输入对方短口令 LD-XXXX-XXXX" autocomplete="off">
-            <button class="btn btn-secondary btn-sm" id="mBtnWanConnectCode" type="button">连接</button>
-          </div>
-          <div class="input-row">
-            <input class="text-input" id="mWanRelayUrl" placeholder="自建中继 https://relay.example.com" autocomplete="off">
-          </div>
-          <div class="input-row">
-            <input class="text-input" id="mWanRelayToken" type="password" placeholder="可选访问令牌 X-Relay-Token" autocomplete="off">
-            <button class="btn btn-secondary btn-sm" id="mBtnWanSaveRelay" type="button">测速保存</button>
-          </div>
-          <div style="font-size:11.5px;color:var(--text-secondary)" id="mWanRelayStatus">未配置中继（仍可使用 LDP2P 零服务器直连）</div>
-          <div id="mWanSessionsList" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div id="mTunnelSessionsList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
 
         <div class="m-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong style="font-size:13.5px">手动添加设备</strong>
-            <span class="pill-badge pill-neutral">IP:Port</span>
+            <strong style="font-size:13.5px">虚拟局域网 / 手动添加</strong>
+            <span class="pill-badge pill-neutral" id="mVlanBadge">IP:Port</span>
           </div>
+          <div style="font-size:11.5px;color:var(--text-secondary)">支持局域网、热点或 Tailscale / EasyTier 虚拟内网（<code>100.64.x.x</code>）。提示：Android 同时只能开一个 VPN，若手机需常开代理，推荐用上方 HTTPS 隧道。</div>
+          <div id="mVlanLocalIps" style="display:flex;gap:6px;flex-wrap:wrap"></div>
           <div class="input-row">
-            <input class="text-input" id="mManualInput" placeholder="例如 192.168.1.20:8765" autocomplete="off">
+            <input class="text-input" id="mManualInput" placeholder="例如 100.85.12.34:8765 或 192.168.1.20:8765" autocomplete="off">
             <button class="btn btn-primary btn-sm" id="mBtnAddManual" type="button">添加</button>
           </div>
-          <div style="font-size:11.5px;color:var(--text-secondary)">跨网段或热点直连时可直接输入对方 IP 与端口（默认 8765）。</div>
+          <div id="mManualList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
 
         <div class="m-card">
@@ -825,7 +792,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta6"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta7"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -1507,9 +1474,11 @@
           $("mHeaderIcon").innerHTML = osIconSvg(p.os, 18);
           $("mHeaderTitle").textContent = p.deviceName;
           const trustLabel = p.fingerprintMismatch ? "指纹变更" : (p.trusted ? "已信任" : "待核对指纹");
-          const addrLabel = p.source === "wan"
-            ? (p.wanTransport === "p2p" ? `跨公网 · P2P${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继")
-            : `${p.ip}:${p.port}`;
+          const addrLabel = p.source === "tunnel"
+            ? "跨网 · HTTPS 隧道"
+            : (p.source === "wan"
+                ? (p.wanTransport === "p2p" ? `跨公网 · P2P${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继")
+                : `${p.ip}:${p.port}`);
           $("mHeaderSub").textContent = `${addrLabel} · ${trustLabel} · 点击切换`;
         } else {
           $("mHeaderIcon").innerHTML = ICONS.transfer(18);
@@ -1691,7 +1660,7 @@
                     <div class="device-avatar" style="width:34px;height:34px">${osIconSvg(p.os, 16)}</div>
                     <div class="device-meta">
                       <div class="device-name">${esc(p.deviceName)}</div>
-                      <div class="device-sub">${p.source === "wan" ? (p.wanTransport === "p2p" ? `跨公网 · P2P 直连${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继") : `${esc(p.ip)}:${p.port}`} · ${esc(p.os || "LanDrop")}</div>
+                      <div class="device-sub">${p.source === "tunnel" ? "跨网 · HTTPS 隧道" : (p.source === "wan" ? (p.wanTransport === "p2p" ? `跨公网 · P2P 直连${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继") : `${esc(p.ip)}:${p.port}`)} · ${esc(p.os || "LanDrop")}</div>
                     </div>
                     ${badge}
                   </button>
@@ -1735,87 +1704,75 @@
       }
 
       function renderWan(state) {
-        const wan = (state && state.wan) || {};
-        const natType = wan.natType || "unknown";
-        const natLabels = { cone: "锥型 NAT · 易打洞", symmetric: "对称型 NAT", ipv6: "IPv6 直连就绪", unknown: "未探测" };
-        const natBadge = $("mWanNatBadge");
-        if (natBadge) {
-          natBadge.textContent = natLabels[natType] || natType;
-          natBadge.className = `pill-badge ${wan.stunOk || wan.ipv6Ok ? "pill-ok" : "pill-neutral"}`;
-        }
-        const natDesc = $("mWanNatDesc");
-        if (natDesc) {
-          const eps = Array.isArray(wan.publicEndpoints) ? wan.publicEndpoints : [];
-          const parts = [];
-          if (eps.length > 0) parts.push(`已发现公网端点：${eps.join("、")}`);
-          if (wan.ipv6Ok) parts.push(eps.length > 0 ? "IPv6 公网已就绪" : "已检测到可用公网 IPv6，可直接交换 LDP2P 口令直连");
-          else if (wan.stunOk) parts.push("当前无公网 IPv6");
-          if (parts.length === 0) {
-            parts.push("无需服务器即可通过 LDP2P 直连口令完成端到端加密 UDP 打洞；也可配置自建 HTTPS 中继并用短口令自动兜底");
+        const tunList = $("mTunnelSessionsList");
+        const tunnels = (state && Array.isArray(state.tunnel)) ? state.tunnel : [];
+        const badge = $("mTunnelBadge");
+        if (badge) {
+          if (tunnels.length > 0) {
+            badge.className = "pill-badge pill-ok";
+            badge.textContent = `已连接 ${tunnels.length} 台`;
+          } else {
+            badge.className = "pill-badge pill-ok";
+            badge.textContent = "兼容手机代理";
           }
-          if (wan.proxyTun) {
-            parts.push("检测到代理 TUN（Fake-IP），可能影响跨网 UDP 打洞，建议关闭 TUN 或改用中继");
-          } else if (natType === "symmetric") {
-            parts.push("当前为对称型 NAT，跨网打洞成功率较低，建议改用同一 Wi-Fi、IPv6 或配置 HTTPS 中继");
-          }
-          if (wan.punching) {
-            parts.push("正在双向 UDP 打洞中（最长 120 秒）… 请将回执口令粘贴到对方设备");
-          }
-          natDesc.textContent = parts.join(" · ");
         }
-        const myTicket = wan.lastInviteTicket || "";
-        const myWrap = $("mWanMyTicketWrap");
-        if (myWrap && $("mWanMyTicket")) {
-          myWrap.style.display = myTicket ? "flex" : "none";
-          $("mWanMyTicket").textContent = myTicket;
-        }
-        const replyTicket = wan.lastReplyTicket || "";
-        const replyWrap = $("mWanReplyWrap");
-        if (replyWrap && $("mWanReplyTicket")) {
-          replyWrap.style.display = replyTicket ? "flex" : "none";
-          $("mWanReplyTicket").textContent = replyTicket;
-        }
-        if ($("mWanMyCode")) $("mWanMyCode").textContent = wan.code || "LD-——";
-        const urlIn = $("mWanRelayUrl");
-        if (urlIn && document.activeElement !== urlIn && wan.relayUrl !== undefined && !urlIn.dataset.dirty) {
-          urlIn.value = wan.relayUrl || "";
-        }
-        const tokenIn = $("mWanRelayToken");
-        if (tokenIn && document.activeElement !== tokenIn) {
-          tokenIn.placeholder = wan.relayTokenSet ? "已保存令牌（留空保持不变）" : "可选访问令牌 X-Relay-Token";
-        }
-        const relayStatus = $("mWanRelayStatus");
-        if (relayStatus) {
-          if (!wan.relayUrl) relayStatus.textContent = "未配置中继（仍可使用 LDP2P 零服务器直连）";
-          else if (wan.relayOk) relayStatus.textContent = `中继已连通 · 延迟 ${wan.latencyMs || 0}ms${wan.relayTokenSet ? " · 已鉴权" : ""}`;
-          else relayStatus.textContent = "中继暂不可达，请确认使用 HTTPS 且服务正常";
-        }
-        const sessList = $("mWanSessionsList");
-        if (sessList) {
-          const sessions = Array.isArray(wan.sessions) ? wan.sessions : [];
-          sessList.innerHTML = sessions.length === 0
-            ? (wan.punching
-                ? `<div style="font-size:12px;color:var(--text-secondary)">正在双向 UDP 打洞中（最长 120 秒）… 请将回执口令粘贴到对方设备。</div>`
-                : (wan.lastPunchError
-                    ? `<div style="font-size:12px;color:var(--danger)">${esc(wan.lastPunchError)}</div>`
-                    : ""))
-            : sessions.map(s => `
+        if (tunList) {
+          tunList.innerHTML = tunnels.length === 0
+            ? ""
+            : tunnels.map(s => `
                 <div class="self-card" style="padding:8px 10px">
                   <div class="self-info" style="min-width:0;flex:1;margin-right:8px">
                     <div class="self-name">${esc(s.deviceName || s.deviceId)}</div>
-                    <div class="self-ip" style="font-size:11px">${s.transport === "p2p" ? `P2P 直连${s.rttMs > 0 ? ` · ${s.rttMs}ms` : ""}` : "密文中继"} · ${s.trusted ? "已信任" : "待核对指纹"}</div>
+                    <div class="self-ip" style="font-size:11px;word-break:break-all">HTTPS 隧道 · ${s.trusted ? "已信任" : "待核对指纹"}${s.error ? ` · ${esc(s.error)}` : ""}</div>
                   </div>
                   <div style="display:flex;gap:6px;flex-shrink:0">
-                    <button class="btn btn-primary btn-sm" data-wan-open="${esc(s.deviceId)}" type="button">对话</button>
-                    <button class="btn btn-danger btn-sm" data-wan-disc="${esc(s.deviceId)}" type="button">断开</button>
+                    <button class="btn btn-primary btn-sm" data-tun-open="${esc(s.deviceId)}" type="button">对话</button>
+                    <button class="btn btn-danger btn-sm" data-tun-disc="${esc(s.deviceId)}" type="button">断开</button>
                   </div>
                 </div>
               `).join("");
-          sessList.querySelectorAll("[data-wan-open]").forEach(btn => {
-            btn.addEventListener("click", () => handlePeerClick(btn.dataset.wanOpen));
+          tunList.querySelectorAll("[data-tun-open]").forEach(btn => {
+            btn.addEventListener("click", () => handlePeerClick(btn.dataset.tunOpen));
           });
-          sessList.querySelectorAll("[data-wan-disc]").forEach(btn => {
-            btn.addEventListener("click", () => { if (bridge && typeof bridge.disconnectWan === "function") bridge.disconnectWan(btn.dataset.wanDisc); });
+          tunList.querySelectorAll("[data-tun-disc]").forEach(btn => {
+            btn.addEventListener("click", () => {
+              if (bridge && typeof bridge.disconnectTunnel === "function") bridge.disconnectTunnel(btn.dataset.tunDisc);
+            });
+          });
+        }
+
+        const vlanIps = (state && Array.isArray(state.virtualLanIps)) ? state.virtualLanIps : [];
+        const vlanBadge = $("mVlanBadge");
+        if (vlanBadge) {
+          vlanBadge.textContent = vlanIps.length ? `已检测到 ${vlanIps.length} 个` : "IP:Port";
+          vlanBadge.className = `pill-badge ${vlanIps.length ? "pill-ok" : "pill-neutral"}`;
+        }
+        const vlanBox = $("mVlanLocalIps");
+        if (vlanBox) {
+          const port = (state && state.port) || 8765;
+          vlanBox.innerHTML = vlanIps.map(ip => {
+            const addr = `${ip}:${port}`;
+            return `<button class="btn btn-secondary btn-sm" data-copy-vlan="${esc(addr)}" type="button">复制本机 ${esc(addr)}</button>`;
+          }).join("");
+          vlanBox.querySelectorAll("[data-copy-vlan]").forEach(btn => {
+            btn.addEventListener("click", () => { if (bridge) bridge.copyText(btn.dataset.copyVlan); });
+          });
+        }
+        const manualPeers = (state && Array.isArray(state.manualPeers)) ? state.manualPeers : [];
+        const manualList = $("mManualList");
+        if (manualList) {
+          manualList.innerHTML = manualPeers.map(addr => `
+            <div class="self-card" style="padding:7px 10px">
+              <div class="self-info" style="min-width:0;flex:1;margin-right:8px">
+                <div class="self-ip" style="font-size:12px">${esc(addr)}</div>
+              </div>
+              <button class="btn btn-ghost btn-sm" data-del-manual="${esc(addr)}" type="button">移除</button>
+            </div>
+          `).join("");
+          manualList.querySelectorAll("[data-del-manual]").forEach(btn => {
+            btn.addEventListener("click", () => {
+              if (bridge && typeof bridge.removeManualPeer === "function") bridge.removeManualPeer(btn.dataset.delManual);
+            });
           });
         }
       }
@@ -2169,40 +2126,16 @@
         if (!addr) { toast("请输入 IP:端口，例如 192.168.1.20:8765"); return; }
         if (bridge) bridge.addManualPeer(addr);
       });
-      $("mBtnWanProbe").addEventListener("click", () => {
-        if (bridge && typeof bridge.probeWan === "function") { bridge.probeWan(); toast("正在探测公网出口与 NAT 类型…"); }
+      $("mBtnTunnelPasteConnect").addEventListener("click", () => {
+        if (bridge && typeof bridge.pasteAndConnectTunnel === "function") bridge.pasteAndConnectTunnel();
       });
-      $("mBtnWanInvite").addEventListener("click", () => {
-        if (bridge && typeof bridge.createP2PInvite === "function") { bridge.createP2PInvite(); toast("正在生成 LDP2P 直连口令…"); }
-      });
-      $("mBtnCopyWanInvite").addEventListener("click", () => {
-        const t = $("mWanMyTicket").textContent.trim();
-        if (t && bridge) bridge.copyText(t);
-      });
-      $("mBtnCopyWanReply").addEventListener("click", () => {
-        const t = $("mWanReplyTicket").textContent.trim();
-        if (t && bridge) bridge.copyText(t);
-      });
-      $("mBtnWanConnectTicket").addEventListener("click", () => {
-        const t = $("mWanPeerTicket").value.trim();
-        if (!t) { toast("请先粘贴对方的 LDP2P- 直连或回执口令"); return; }
-        if (bridge && typeof bridge.connectP2PTicket === "function") bridge.connectP2PTicket(t);
-      });
-      $("mBtnWanRefreshCode").addEventListener("click", () => {
-        if (bridge && typeof bridge.refreshWanCode === "function") bridge.refreshWanCode();
-      });
-      $("mBtnWanConnectCode").addEventListener("click", () => {
-        const c = $("mWanTargetCode").value.trim();
-        if (!c) { toast("请输入对方的短口令"); return; }
-        if (bridge && typeof bridge.connectWanCode === "function") bridge.connectWanCode(c);
-      });
-      $("mWanRelayUrl").addEventListener("input", () => { $("mWanRelayUrl").dataset.dirty = "1"; });
-      $("mBtnWanSaveRelay").addEventListener("click", () => {
-        const url = $("mWanRelayUrl").value.trim();
-        const tok = $("mWanRelayToken").value.trim();
-        delete $("mWanRelayUrl").dataset.dirty;
-        $("mWanRelayToken").value = "";
-        if (bridge && typeof bridge.saveWanRelay === "function") { bridge.saveWanRelay(url, tok); toast("正在测试并保存中继节点…"); }
+      $("mBtnTunnelConnect").addEventListener("click", () => {
+        const link = $("mTunnelInput").value.trim();
+        if (!link) { toast("请先粘贴电脑端的 HTTPS 隧道链接或 landrop://..."); return; }
+        if (bridge && typeof bridge.connectTunnel === "function") {
+          bridge.connectTunnel(link);
+          $("mTunnelInput").value = "";
+        }
       });
       $("mBtnSaveName").addEventListener("click", () => {
         const v = $("mSelfNameInput").value.trim();

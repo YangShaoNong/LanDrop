@@ -48,6 +48,10 @@ class LimitedBody:
 
 
 def resolve(state, key, url):
+    if url == f'tunnel://{key}' and getattr(state, 'tunnel', None) is not None:
+        tp = state.tunnel.get_peer(key)
+        if tp and tp.get('online', True):
+            return tp
     if url == f'wan://{key}' and getattr(state, 'wan', None) is not None:
         wp = state.wan.get_peer(key)
         if wp and wp.get('online', True):
@@ -76,7 +80,7 @@ def pair(handler, action):
                     cfg.unpinned_peers = before
         return {'ok': True}
     peer = resolve(state, key, data['url'])
-    if peer.get('mode') == 'wan':
+    if peer.get('mode') == 'wan' or peer.get('source') == 'tunnel':
         info = {
             'device_id': peer['device_id'],
             'device_name': peer['device_name'],
@@ -101,6 +105,35 @@ def relay(h, action):
     key = unquote(hdr.get('X-LD-Target', ''))
     peer = resolve(state, key, hdr.get('X-LD-Url'))
     expected = hdr.get('X-LD-Expected')
+    if peer.get('source') == 'tunnel':
+        saved = state.trust.get(key)
+        if not saved or saved.get('fingerprint') != expected or peer.get('fingerprint') != expected:
+            raise PairError('设备指纹未信任或已变更，请重新核对指纹')
+        if peer.get('tunnel_role') == 'remote_host':
+            return state.tunnel.relay_to_remote_host(h, key, action, expected)
+        if action in ('shared', 'pull-shared'):
+            raise RelayStatusError('暂不支持通过桌面端浏览手机共享箱，请由手机直接发送文件', 400)
+        if action == 'auth-check':
+            return state.tunnel.host_auth_check(key)
+        if action == 'clipboard':
+            text = h._read_json()['text']
+            return state.tunnel.host_send_text(key, text)
+        if action == 'upload-init':
+            return state.tunnel.host_upload_init(key, h._read_json())
+        if action == 'upload-chunk':
+            chunk_sha = hdr.get('X-Chunk-SHA256', '')
+            size = int(hdr['Content-Length'])
+            upload_id = str(hdr.get('X-Upload-Id') or '')
+            chunk_index = int(hdr.get('X-Chunk-Index') or '-1')
+            if not HEX.fullmatch(chunk_sha) or size < 0 or size > 8 * 1024 * 1024:
+                raise ValueError('无效的分块长度或 SHA-256')
+            raw = LimitedBody(h.rfile, size).read(size)
+            return state.tunnel.host_upload_chunk(key, upload_id, chunk_index, raw, chunk_sha)
+        if action == 'upload-complete':
+            return state.tunnel.host_upload_complete(key, str(h._read_json().get('upload_id') or ''))
+        if action == 'upload-cancel':
+            return state.tunnel.host_upload_cancel(key, str(h._read_json().get('upload_id') or ''))
+        raise RelayStatusError('HTTPS 隧道模式暂不支持此操作', 400)
     if peer.get('mode') == 'wan':
         saved = state.trust.get(key)
         if not saved or saved.get('fingerprint') != expected or peer.get('fingerprint') != expected:

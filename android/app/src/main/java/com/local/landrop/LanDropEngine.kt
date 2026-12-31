@@ -89,6 +89,8 @@ class LanDropEngine private constructor(private val app: Context) {
     val fileStore = FileStore(app)
     internal lateinit var wan: WanEngine
         private set
+    internal lateinit var tunnel: TunnelClient
+        private set
     private val executor = Executors.newFixedThreadPool(4)
     private val lock = Any()
     private val timeline = ArrayList<TimelineItem>()
@@ -245,6 +247,29 @@ class LanDropEngine private constructor(private val app: Context) {
             },
             onIncomingFileEvent = { item -> addItem(item) },
             conflictPolicyProvider = { conflictPolicy() },
+        )
+        tunnel = TunnelClient(
+            context = app,
+            deviceId = deviceId,
+            deviceNameProvider = { nameCache },
+            secureLink = secureLink,
+            trustStore = trustStore,
+            fileStore = fileStore,
+            onStateChanged = { bump() },
+            onIncomingText = { peerId, peerName, text ->
+                addItem(
+                    TimelineItem(
+                        id = 0,
+                        type = "text",
+                        direction = "received",
+                        peer = peerName,
+                        peerId = peerId,
+                        text = text,
+                        status = "done",
+                    )
+                )
+            },
+            onIncomingFileEvent = { item -> addItem(item) },
         )
         executor.execute { runCatching { cleanupExpiredResumableSessions() } }
         resumeNetworking()
@@ -537,7 +562,7 @@ class LanDropEngine private constructor(private val app: Context) {
             try {
                 if (!started || epoch != generation || current?.network != wifi?.network) return@execute
                 val uri = URI("https://$key")
-                val info = fetchInfo("https://$key/api/info", 1800, current)
+                val info = fetchInfo("https://$key/api/info", if (source == "manual") 3500 else 1800, current)
                 val peer = parsePeer(info, uri.host ?: return@execute, source, uri.port)
                 synchronized(this) {
                     if (epoch == generation && current?.network == wifi?.network &&
@@ -589,6 +614,11 @@ class LanDropEngine private constructor(private val app: Context) {
         val byId = LinkedHashMap<String, Peer>()
         for (p in peers.values) {
             if (now - p.lastSeen <= PEER_TTL) byId[p.deviceId] = p
+        }
+        if (::tunnel.isInitialized) {
+            for (tp in tunnel.tunnelPeers()) {
+                if (!byId.containsKey(tp.deviceId)) byId[tp.deviceId] = tp
+            }
         }
         if (::wan.isInitialized) {
             for (wp in wan.wanPeers()) {
@@ -657,6 +687,42 @@ class LanDropEngine private constructor(private val app: Context) {
                 callback(Result.failure(e))
             }
         }
+    }
+
+    fun manualPeersList(): List<String> = synchronized(manualPeers) { manualPeers.toList() }
+
+    fun removeManualPeer(raw: String) {
+        val norm = normalizeAuthority(raw) ?: raw.trim()
+        val removed = synchronized(manualPeers) {
+            val r1 = manualPeers.remove(raw.trim())
+            val r2 = manualPeers.remove(norm)
+            r1 || r2
+        }
+        if (removed) {
+            prefs.edit().putStringSet("manual_peers", HashSet(manualPeers)).apply()
+            bump()
+        }
+    }
+
+    fun virtualLanIps(): List<String> {
+        val out = LinkedHashSet<String>()
+        runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                if (!nif.isUp || nif.isLoopback) return@forEach
+                for (addr in nif.inetAddresses.toList()) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        val b = addr.address
+                        val b0 = b[0].toInt() and 0xFF
+                        val b1 = b[1].toInt() and 0xFF
+                        if (b0 == 198 && (b1 == 18 || b1 == 19)) continue
+                        if (b0 == 100 && b1 in 64..127) {
+                            addr.hostAddress?.let { out.add(it) }
+                        }
+                    }
+                }
+            }
+        }
+        return out.toList()
     }
 
     private fun normalizeAuthority(raw: String): String? {
@@ -924,6 +990,20 @@ class LanDropEngine private constructor(private val app: Context) {
     }
 
     private fun authenticated(peer: Peer, method: String, path: String): HttpsURLConnection {
+        if (peer.source == "tunnel") {
+            val expected = trustStore.find(peer.deviceId)?.fingerprint
+            if (expected == null || expected != peer.fingerprint) throw AuthException("请先核对指纹并信任此设备")
+            val nonce = tunnel.fetchVerifiedChallenge(peer.tunnelBaseUrl, expected)
+            val signature = secureLink.sign(signedRequest(expected, deviceId, nonce, method, path))
+            if (!isTrusted(peer)) throw AuthException("设备信任状态已变化，请重新选择")
+            return tunnel.openTunnelConnection(peer.endpoint + path).apply {
+                requestMethod = method
+                setRequestProperty("X-LD-Id", deviceId)
+                setRequestProperty("X-LD-Cert", secureLink.certificate)
+                setRequestProperty("X-LD-Nonce", nonce)
+                setRequestProperty("X-LD-Signature", signature)
+            }
+        }
         val route = wifi
         val expected = trustStore.find(peer.deviceId)?.fingerprint
         if (expected == null || expected != peer.fingerprint) throw AuthException("请先核对指纹并信任此设备")

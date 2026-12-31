@@ -15,10 +15,17 @@ data class Peer(
     val lastSeen: Long = System.currentTimeMillis(),
     val wanTransport: String = "",
     val wanRttMs: Int = 0,
+    val tunnelBaseUrl: String = "",
 ) {
     // Stable routing label for selection/preferences, never opened as a URL.
-    val url: String get() = if (source == "wan") "wan://$deviceId" else "http://$ip:$port"
-    internal val endpoint: String get() = "https://$ip:$port"
+    val url: String
+        get() = when (source) {
+            "tunnel" -> "tunnel://$deviceId"
+            "wan" -> "wan://$deviceId"
+            else -> "http://$ip:$port"
+        }
+    internal val endpoint: String
+        get() = if (source == "tunnel" && tunnelBaseUrl.isNotBlank()) tunnelBaseUrl else "https://$ip:$port"
 }
 
 data class TrustedPeer(val deviceId: String, val deviceName: String, val fingerprint: String)

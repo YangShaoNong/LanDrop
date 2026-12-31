@@ -112,6 +112,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\n[LanDrop] 正在退出...")
     finally:
+        state.tunnel.stop()
         state.wan.stop()
         discovery.stop()
         server.shutdown()
