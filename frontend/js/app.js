@@ -328,12 +328,20 @@ function renderTimeline() {
     const pct = m.size ? Math.min(100, Math.round((m.receivedBytes / m.size) * 100)) : 100;
     const fillCls = m.status === "done" ? "done" : m.status === "paused" ? "paused" : m.status === "error" ? "error" : "";
     const statusLine = m.status === "done"
-      ? `${fmtSize(m.size)} · ${m.skipped ? "对方已有同名文件，已跳过" : "已完成 · 已自动校验"}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}`
+      ? `${fmtSize(m.size)}${m.skipped ? " · 对方已有同名文件" : ""}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}`
       : m.status === "paused"
       ? `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)} · 已暂停（可从断点秒续）`
       : m.status === "error"
       ? `传输失败：${esc(m.error || "网络中断")}`
       : `${fmtSize(m.receivedBytes)} / ${fmtSize(m.size)}${m.speedMbps ? ` · ${m.speedMbps} MB/s` : ""}${m.etaSec ? ` · 剩余 ${m.etaSec}s` : ""}`;
+
+    const footerHint = m.status === "done"
+      ? (m.skipped ? "已跳过同名文件" : "已自动完成校验")
+      : m.status === "paused"
+      ? "断点已保存"
+      : m.status === "error"
+      ? "传输未完成"
+      : "自动校验完整性";
 
     if (m.status === "error" && isIntegrityError(m.error) && !state.alertedIntegrityIds.has(m.id)) {
       state.alertedIntegrityIds.add(m.id);
@@ -365,7 +373,10 @@ function renderTimeline() {
           <div class="progress-track">
             <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
           </div>
-          ${actionBtns.trim() ? `<div class="file-card-actions" style="justify-content:flex-end"><div style="display:flex;gap:6px">${actionBtns}</div></div>` : ""}
+          <div class="file-card-actions">
+            <span>${footerHint}</span>
+            ${actionBtns.trim() ? `<div style="display:flex;gap:6px">${actionBtns}</div>` : ""}
+          </div>
         </div>
         <div class="msg-meta">${metaLabel}</div>
       </div>
