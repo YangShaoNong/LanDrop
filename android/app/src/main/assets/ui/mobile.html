@@ -369,12 +369,18 @@
       text-align: center;
     }
 
+    #mActionSheet { z-index: 55; }
+
     :root[data-render="cpu"] .phone-header,
     :root[data-render="cpu"] .phone-composer,
     :root[data-render="cpu"] .phone-tabbar,
     :root[data-render="cpu"] .m-card,
     :root[data-render="cpu"] .m-sheet,
-    :root[data-render="cpu"] .modal-card,
+    :root[data-render="cpu"] .modal-card {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      background-color: var(--cpu-surface);
+    }
     :root[data-render="cpu"] .modal-backdrop {
       backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
@@ -491,6 +497,7 @@
       #mLightbox .lightbox-img, #mLightbox.show .lightbox-img,
       #mLightbox .lightbox-bar, #mLightbox.show .lightbox-bar,
       .picker-tab-lens, .picker-tab, .picker-tile, .picker-row, .picker-chip,
+      .picker-sort-menu, .picker-sort-menu.show, .picker-sort-opt,
       .btn, .icon-btn, .pin-btn, .m-action-opt, .device-card, .self-card { transition: none !important; }
       .m-sheet-backdrop.show .m-action-opt, #mPeerSheet.show .peer-row-wrap, #mShareSheet.show .device-card,
       .picker-anim-fwd, .picker-anim-back, .picker-tile.selected .picker-check,
@@ -800,7 +807,10 @@
       </div>
       <div class="picker-search-row">
         <input class="text-input" id="mPickerSearch" placeholder="搜索文件名或最近联想…" autocomplete="off" style="padding:8px 11px;font-size:12.5px;min-width:0;flex:1">
-        <button class="btn btn-secondary btn-sm picker-sort-btn" id="mPickerSortBtn" type="button" title="更改排序方式">时间 ↓</button>
+        <div class="picker-sort-wrap">
+          <button class="btn btn-secondary btn-sm picker-sort-btn" id="mPickerSortBtn" type="button" title="更改排序方式" aria-haspopup="menu" aria-expanded="false">时间 ↓</button>
+          <div class="picker-sort-menu" id="mPickerSortMenu" role="menu"></div>
+        </div>
       </div>
       <div class="picker-body" id="mPickerBody"></div>
       <div class="picker-footer" id="mPickerFooter">
@@ -1047,10 +1057,10 @@
       const PICKER_SORT_KEY = "landrop-picker-sort";
       const PRESET_SCAN_DIRS = ["Download", "Documents", "DCIM", "Pictures", "Movies"];
       const PICKER_SORT_META = [
-        { value: "time_desc", short: "时间 ↓", label: "按时间倒序（最新在前）", desc: "最近修改或下载的文件优先显示" },
-        { value: "time_asc", short: "时间 ↑", label: "按时间升序（最旧在前）", desc: "较早的文件优先显示" },
-        { value: "name_asc", short: "名称 A-Z", label: "按首字母升序 (A→Z)", desc: "支持中文拼音首字母顺序" },
-        { value: "name_desc", short: "名称 Z-A", label: "按首字母降序 (Z→A)", desc: "按中文拼音与字母倒序排列" },
+        { value: "time_desc", short: "时间 ↓", menuLabel: "按时间倒序", label: "按时间倒序（最新在前）", desc: "最近修改或下载的文件优先显示" },
+        { value: "time_asc", short: "时间 ↑", menuLabel: "按时间升序", label: "按时间升序（最旧在前）", desc: "较早的文件优先显示" },
+        { value: "name_asc", short: "名称 A-Z", menuLabel: "名称 A → Z", label: "按首字母升序 (A→Z)", desc: "支持中文拼音首字母顺序" },
+        { value: "name_desc", short: "名称 Z-A", menuLabel: "名称 Z → A", label: "按首字母降序 (Z→A)", desc: "按中文拼音与字母倒序排列" },
       ];
       function getFileManagerMode() {
         try { return localStorage.getItem(FM_MODE_KEY) === "system" ? "system" : "builtin"; } catch (_) { return "builtin"; }
@@ -1156,7 +1166,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta13"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta14"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -2032,22 +2042,50 @@
         openFilePicker(mode);
       }
 
-      function openSortSheet() {
+      function renderSortMenu() {
+        const menu = $("mPickerSortMenu");
+        if (!menu) return;
         const cur = getPickerSort();
-        openActionSheet({
-          title: "排序方式",
-          desc: "选择后立即生效并自动记住。",
-          options: PICKER_SORT_META.map(m => ({
-            label: m.label,
-            sub: m.desc,
-            active: cur === m.value,
-            onSelect: () => {
-              setPickerSort(m.value);
-              pickerState.sort = m.value;
-              loadPickerMedia();
-            },
-          })),
+        menu.innerHTML = PICKER_SORT_META.map(m => {
+          const active = cur === m.value;
+          return `<button class="picker-sort-opt ${active ? "active" : ""}" data-sort-val="${m.value}" role="menuitemradio" aria-checked="${active ? "true" : "false"}" type="button"><span>${esc(m.menuLabel || m.short)}</span><span class="picker-sort-check">${active ? "✓" : ""}</span></button>`;
+        }).join("");
+        menu.querySelectorAll("[data-sort-val]").forEach(opt => {
+          opt.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const val = opt.dataset.sortVal;
+            setPickerSort(val);
+            pickerState.sort = val;
+            closeSortMenu();
+            loadPickerMedia();
+          });
         });
+      }
+
+      function openSortMenu() {
+        const menu = $("mPickerSortMenu");
+        const btn = $("mPickerSortBtn");
+        if (!menu || !btn) return;
+        renderSortMenu();
+        menu.classList.add("show");
+        btn.classList.add("open");
+        btn.setAttribute("aria-expanded", "true");
+      }
+
+      function closeSortMenu() {
+        const menu = $("mPickerSortMenu");
+        const btn = $("mPickerSortBtn");
+        if (menu) menu.classList.remove("show");
+        if (btn) {
+          btn.classList.remove("open");
+          btn.setAttribute("aria-expanded", "false");
+        }
+      }
+
+      function toggleSortMenu() {
+        const menu = $("mPickerSortMenu");
+        if (menu && menu.classList.contains("show")) closeSortMenu();
+        else openSortMenu();
       }
 
       function openPromptModal({ title, desc, placeholder = "", defaultValue = "", okText = "确认", onConfirm }) {
@@ -2228,6 +2266,7 @@
           mode === "dir-shared" ? "设为共享箱目录" :
           mode === "dir-scan" ? "加入扫描目录" :
           mode === "shared" ? "加入共享箱" : "发送";
+        closeSortMenu();
         renderPickerTabs(false);
         renderFilePicker();
         $("mFilePickerSheet").classList.add("show");
@@ -2237,6 +2276,7 @@
       }
 
       function closeFilePicker() {
+        closeSortMenu();
         pickerState.open = false;
         $("mFilePickerSheet").classList.remove("show");
       }
@@ -2298,6 +2338,7 @@
             const nextIdx = tabs.findIndex(x => x.id === nextTab);
             pickerState.animDir = nextIdx >= prevIdx ? "fwd" : "back";
             pickerState.tab = nextTab;
+            closeSortMenu();
             bar.querySelectorAll(".picker-tab").forEach(b => b.classList.toggle("active", b.dataset.ptab === nextTab));
             movePickerTabLens(true);
             loadPickerMedia();
@@ -3565,6 +3606,10 @@
           return true;
         }
         if ($("mFilePickerSheet").classList.contains("show")) {
+          if ($("mPickerSortMenu") && $("mPickerSortMenu").classList.contains("show")) {
+            closeSortMenu();
+            return true;
+          }
           if (pickerState.tab === "storage" && pickerState.storageDir) {
             const idx = pickerState.storageDir.lastIndexOf("/");
             const parent = idx > 0 ? pickerState.storageDir.slice(0, idx) : "";
@@ -3596,6 +3641,10 @@
         const startDrag = (e) => {
           if (!backdrop.classList.contains("show") || e.touches.length !== 1) return;
           const target = e.target;
+          if (target && target.closest && target.closest("#mPickerSortMenu")) {
+            eligible = false;
+            return;
+          }
           if (target && target.closest && target.closest("input, select, textarea, [contenteditable='true']")) {
             eligible = false;
             return;
@@ -3641,6 +3690,7 @@
             }
             lock = "y-dismiss";
             active = true;
+            if (backdropId === "mFilePickerSheet") closeSortMenu();
             sheet.classList.add("is-dragging-sheet");
           }
           if (lock === "y-dismiss") {
@@ -3725,7 +3775,9 @@
       $("mBtnClosePicker").addEventListener("click", closeFilePicker);
       $("mPickerCancelBtn").addEventListener("click", closeFilePicker);
       $("mFilePickerSheet").addEventListener("click", (e) => { if (e.target === $("mFilePickerSheet")) closeFilePicker(); });
+      $("mPickerSearch").addEventListener("focus", closeSortMenu);
       $("mPickerSearch").addEventListener("input", (e) => {
+        closeSortMenu();
         pickerState.query = e.target.value || "";
         clearTimeout(pickerState._searchT);
         pickerState._searchT = setTimeout(() => {
@@ -3733,7 +3785,17 @@
           if (pickerState.mode === "send" || pickerState.mode === "shared") loadPickerRecommended();
         }, 180);
       });
-      $("mPickerSortBtn").addEventListener("click", openSortSheet);
+      $("mPickerSortBtn").addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleSortMenu();
+      });
+      document.addEventListener("click", (e) => {
+        const menu = $("mPickerSortMenu");
+        if (!menu || !menu.classList.contains("show")) return;
+        if (!e.target || !e.target.closest || !e.target.closest(".picker-sort-wrap")) {
+          closeSortMenu();
+        }
+      });
       $("mBtnClosePrompt").addEventListener("click", closePromptModal);
       $("mBtnCancelPrompt").addEventListener("click", closePromptModal);
       $("mPromptModal").addEventListener("click", (e) => { if (e.target === $("mPromptModal")) closePromptModal(); });
