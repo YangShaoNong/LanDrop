@@ -20,6 +20,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.text.Collator
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 data class LocalMediaItem(
@@ -54,8 +57,345 @@ class MediaBrowser(
     private val context: Context,
     private val fileStore: FileStore,
 ) {
+    companion object {
+        private const val PREF_SCAN_DIRS = "recent_scan_dirs"
+        private const val PREF_RECENT_USED = "recent_used_files"
+        private const val MAX_SCAN_DIRS = 6
+        private const val MAX_RECENT_USED = 20
+        private val DEFAULT_SCAN_DIRS = listOf("Download", "Documents")
+        const val DEFAULT_SORT = "time_desc"
+    }
+
     private val resolver = context.contentResolver
+    private val prefs = context.getSharedPreferences(LanDropEngine.PREFS, Context.MODE_PRIVATE)
     private val thumbCache = LruCache<String, String>(64)
+    private val zhCollator: Collator = Collator.getInstance(Locale.CHINA).apply {
+        strength = Collator.PRIMARY
+    }
+    private val recentLock = Any()
+
+    private fun normalizeSort(sort: String?): String = when (sort) {
+        "time_asc", "name_asc", "name_desc", "time_desc" -> sort
+        else -> DEFAULT_SORT
+    }
+
+    private fun compareNames(a: String, b: String): Int {
+        val cmp = synchronized(zhCollator) { zhCollator.compare(a, b) }
+        return if (cmp != 0) cmp else a.lowercase(Locale.ROOT).compareTo(b.lowercase(Locale.ROOT))
+    }
+
+    private fun sortItems(items: List<LocalMediaItem>, sort: String): List<LocalMediaItem> =
+        when (normalizeSort(sort)) {
+            "time_asc" -> items.sortedWith(compareBy<LocalMediaItem> { it.mtime }.thenComparator { a, b -> compareNames(a.name, b.name) })
+            "name_asc" -> items.sortedWith { a, b -> compareNames(a.name, b.name) }
+            "name_desc" -> items.sortedWith { a, b -> compareNames(b.name, a.name) }
+            else -> items.sortedWith(compareByDescending<LocalMediaItem> { it.mtime }.thenComparator { a, b -> compareNames(a.name, b.name) })
+        }
+
+    private fun sortFiles(files: List<File>, sort: String): List<File> =
+        when (normalizeSort(sort)) {
+            "time_asc" -> files.sortedWith(compareBy<File> { it.lastModified() }.thenComparator { a, b -> compareNames(a.name, b.name) })
+            "name_asc" -> files.sortedWith { a, b -> compareNames(a.name, b.name) }
+            "name_desc" -> files.sortedWith { a, b -> compareNames(b.name, a.name) }
+            else -> files.sortedWith(compareByDescending<File> { it.lastModified() }.thenComparator { a, b -> compareNames(a.name, b.name) })
+        }
+
+    private fun mediaStoreOrderBy(sort: String): String = when (normalizeSort(sort)) {
+        "time_asc" -> "${MediaStore.MediaColumns.DATE_MODIFIED} ASC"
+        "name_asc" -> "${MediaStore.MediaColumns.DISPLAY_NAME} COLLATE NOCASE ASC"
+        "name_desc" -> "${MediaStore.MediaColumns.DISPLAY_NAME} COLLATE NOCASE DESC"
+        else -> "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+    }
+
+    private fun formatTimeAgo(tsMs: Long): String {
+        if (tsMs <= 0L) return ""
+        val diff = (System.currentTimeMillis() - tsMs).coerceAtLeast(0L)
+        val min = diff / 60_000L
+        val hr = diff / 3_600_000L
+        val day = diff / 86_400_000L
+        return when {
+            min < 1 -> "刚刚"
+            min < 60 -> "$min 分钟前"
+            hr < 24 -> "$hr 小时前"
+            day == 1L -> "昨天"
+            day < 7 -> "$day 天前"
+            else -> SimpleDateFormat("MM-dd", Locale.ROOT).format(Date(tsMs))
+        }
+    }
+
+    private fun sanitizeRelDirName(raw: String): String {
+        val norm = raw.replace('\\', '/').trim().trim('/')
+        if (norm.isBlank()) return ""
+        val parts = norm.split('/').filter { it.isNotBlank() && it != "." && it != ".." }
+        if (parts.isEmpty()) return ""
+        val clean = parts.joinToString("/")
+        val lower = clean.lowercase(Locale.ROOT)
+        if (lower == "android/data" || lower.startsWith("android/data/") ||
+            lower == "android/obb" || lower.startsWith("android/obb/")
+        ) return ""
+        return clean
+    }
+
+    fun getRecentScanDirs(): List<String> {
+        val raw = prefs.getString(PREF_SCAN_DIRS, null) ?: return DEFAULT_SCAN_DIRS
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return DEFAULT_SCAN_DIRS
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (i in 0 until arr.length()) {
+            val clean = sanitizeRelDirName(arr.optString(i, ""))
+            if (clean.isBlank()) continue
+            val key = clean.lowercase(Locale.ROOT)
+            if (seen.add(key)) out.add(clean)
+            if (out.size >= MAX_SCAN_DIRS) break
+        }
+        return if (out.isEmpty()) DEFAULT_SCAN_DIRS else out
+    }
+
+    fun setRecentScanDirs(rawDirs: List<String>): List<String> {
+        val granted = hasAllFilesAccess()
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (entry in rawDirs) {
+            val clean = sanitizeRelDirName(entry)
+            if (clean.isBlank()) continue
+            val finalRel = if (granted) {
+                val f = runCatching { fileStore.resolveManagedPath(clean, forbidAndroidData = true) }.getOrNull()
+                if (f == null || !f.isDirectory || fileStore.isRestrictedAndroidPath(f)) continue
+                val rel = fileStore.relativeToStorage(f)
+                if (rel.isBlank()) continue
+                rel
+            } else {
+                clean
+            }
+            val key = finalRel.lowercase(Locale.ROOT)
+            if (seen.add(key)) out.add(finalRel)
+            if (out.size >= MAX_SCAN_DIRS) break
+        }
+        val saved = if (out.isEmpty()) DEFAULT_SCAN_DIRS else out
+        val arr = JSONArray()
+        saved.forEach { arr.put(it) }
+        prefs.edit().putString(PREF_SCAN_DIRS, arr.toString()).apply()
+        return saved
+    }
+
+    fun recordRecentFile(
+        uri: String,
+        name: String,
+        relPath: String = "",
+        size: Long = 0L,
+        source: String = "media",
+    ) {
+        if (uri.isBlank() || name.isBlank()) return
+        synchronized(recentLock) {
+            val raw = prefs.getString(PREF_RECENT_USED, null)
+            val prev = raw?.let { runCatching { JSONArray(it) }.getOrNull() } ?: JSONArray()
+            val next = JSONArray()
+            next.put(
+                JSONObject()
+                    .put("uri", uri)
+                    .put("name", name)
+                    .put("relPath", relPath)
+                    .put("size", size.coerceAtLeast(0L))
+                    .put("source", source)
+                    .put("kind", guessKind(name, ""))
+                    .put("mime", guessMime(name))
+                    .put("usedAt", System.currentTimeMillis())
+            )
+            for (i in 0 until prev.length()) {
+                if (next.length() >= MAX_RECENT_USED) break
+                val o = prev.optJSONObject(i) ?: continue
+                val oUri = o.optString("uri", "")
+                val oRel = o.optString("relPath", "")
+                val oSrc = o.optString("source", "")
+                if (oUri.isBlank() || oUri == uri) continue
+                if (relPath.isNotBlank() && oRel == relPath && oSrc == source) continue
+                next.put(o)
+            }
+            prefs.edit().putString(PREF_RECENT_USED, next.toString()).apply()
+        }
+    }
+
+    fun listRecommended(query: String = "", limit: Int = 8): JSONObject {
+        val q = query.trim().lowercase(Locale.ROOT)
+        val granted = hasAllFilesAccess()
+        val scanDirs = getRecentScanDirs()
+
+        data class Candidate(
+            val item: LocalMediaItem,
+            val usedAt: Long,
+            val folderTag: String,
+        )
+
+        val byKey = LinkedHashMap<String, Candidate>()
+
+        // 1. Recently used LanDrop files LRU
+        val recentArr = synchronized(recentLock) {
+            prefs.getString(PREF_RECENT_USED, null)?.let { runCatching { JSONArray(it) }.getOrNull() } ?: JSONArray()
+        }
+        val root = if (granted) fileStore.externalStorageRoot() else null
+        for (i in 0 until recentArr.length()) {
+            val o = recentArr.optJSONObject(i) ?: continue
+            val uriStr = o.optString("uri", "")
+            val name = o.optString("name", "")
+            val relPath = o.optString("relPath", "")
+            val source = o.optString("source", "media")
+            val usedAt = o.optLong("usedAt", 0L)
+            if (uriStr.isBlank() || name.isBlank()) continue
+            if (q.isNotEmpty() && !name.lowercase(Locale.ROOT).contains(q) && !relPath.lowercase(Locale.ROOT).contains(q)) {
+                continue
+            }
+            val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
+            var size = o.optLong("size", 0L).coerceAtLeast(0L)
+            var mtime = usedAt
+            var dedupeKey = uriStr
+            var folderTag = "最近使用"
+
+            if (source == "shared" || uriStr.startsWith("shared:")) {
+                val rel = relPath.ifBlank { uriStr.removePrefix("shared:") }
+                val entry = fileStore.findSharedEntry(rel) ?: continue
+                entry.file?.let {
+                    size = it.length().coerceAtLeast(0L)
+                    mtime = it.lastModified()
+                }
+                folderTag = "共享箱"
+                dedupeKey = "shared:$rel"
+            } else if (parsed.scheme == "file" && !parsed.path.isNullOrBlank()) {
+                if (!granted) continue
+                val f = File(parsed.path!!)
+                if (!f.isFile || !f.canRead() || fileStore.isRestrictedAndroidPath(f)) continue
+                size = f.length().coerceAtLeast(0L)
+                mtime = f.lastModified()
+                val rel = if (root != null) fileStore.relativeToStorage(f) else relPath
+                dedupeKey = if (rel.isNotBlank()) "fs:$rel" else uriStr
+                folderTag = "最近使用"
+            } else if (parsed.scheme == "content") {
+                val exists = runCatching {
+                    resolver.query(parsed, arrayOf(MediaStore.MediaColumns._ID), null, null, null)?.use { it.moveToFirst() } ?: false
+                }.getOrDefault(false)
+                if (!exists) continue
+                folderTag = "最近使用"
+            } else {
+                continue
+            }
+
+            byKey[dedupeKey] = Candidate(
+                item = LocalMediaItem(
+                    id = "rec:$dedupeKey",
+                    uri = uriStr,
+                    name = name,
+                    relPath = relPath.ifBlank { name },
+                    kind = o.optString("kind").ifBlank { guessKind(name, "") },
+                    size = size,
+                    mtime = mtime,
+                    mime = o.optString("mime").ifBlank { guessMime(name) },
+                    source = source,
+                ),
+                usedAt = usedAt,
+                folderTag = folderTag,
+            )
+        }
+
+        // 2. Scan configured common folders when All Files Access is granted (bounded BFS, no full-disk scan)
+        if (granted && root != null) {
+            for (dirRel in scanDirs) {
+                val baseDir = runCatching { fileStore.resolveManagedPath(dirRel, forbidAndroidData = true) }
+                    .getOrNull()?.takeIf { it.isDirectory && !fileStore.isRestrictedAndroidPath(it) } ?: continue
+                val tag = dirRel.substringAfterLast('/').ifBlank { dirRel }
+                val queue = ArrayDeque<Pair<File, Int>>()
+                queue.add(baseDir to 0)
+                var visited = 0
+                val maxVisitedPerDir = 400
+                val maxDepth = 3
+                while (queue.isNotEmpty() && visited < maxVisitedPerDir) {
+                    val (cur, depth) = queue.removeFirst()
+                    val children = runCatching { cur.listFiles() }.getOrNull() ?: continue
+                    for (child in children) {
+                        if (visited >= maxVisitedPerDir) break
+                        val name = child.name
+                        if (name.startsWith(".")) continue
+                        val canonical = runCatching { child.canonicalFile }.getOrNull() ?: continue
+                        if (canonical.path != child.absolutePath) continue
+                        if (child.isDirectory) {
+                            if (depth < maxDepth && !fileStore.isRestrictedAndroidPath(canonical)) {
+                                queue.add(canonical to depth + 1)
+                            }
+                            continue
+                        }
+                        if (!child.isFile) continue
+                        val lower = name.lowercase(Locale.ROOT)
+                        if (lower.endsWith(".part") || lower.endsWith(".tmp")) continue
+                        visited++
+                        val fRel = fileStore.relativeToStorage(canonical)
+                        if (q.isNotEmpty() && !lower.contains(q) && !fRel.lowercase(Locale.ROOT).contains(q)) continue
+                        val key = "fs:$fRel"
+                        if (byKey.containsKey(key)) continue
+                        byKey[key] = Candidate(
+                            item = LocalMediaItem(
+                                id = key,
+                                uri = Uri.fromFile(canonical).toString(),
+                                name = name,
+                                relPath = fRel,
+                                kind = guessKind(name, ""),
+                                size = canonical.length().coerceAtLeast(0L),
+                                mtime = canonical.lastModified(),
+                                mime = guessMime(name),
+                                source = "fs",
+                            ),
+                            usedAt = 0L,
+                            folderTag = tag,
+                        )
+                    }
+                }
+            }
+        } else {
+            // Fallback without All Files Access: top 30 MediaStore.Images + top 30 Downloads
+            val fallbackImgs = ArrayList<LocalMediaItem>()
+            if (hasMediaPermission()) {
+                queryMediaCollection(
+                    collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    kind = "image",
+                    query = q,
+                    limit = 30,
+                    orderBy = mediaStoreOrderBy("time_desc"),
+                    out = fallbackImgs,
+                )
+            }
+            for (it in fallbackImgs) {
+                if (byKey.containsKey(it.uri)) continue
+                byKey[it.uri] = Candidate(it, usedAt = 0L, folderTag = "相册")
+            }
+            val fallbackDl = listDownloads(q, limit = 30, sort = "time_desc")
+            for (it in fallbackDl) {
+                if (byKey.containsKey(it.uri)) continue
+                byKey[it.uri] = Candidate(it, usedAt = 0L, folderTag = "下载")
+            }
+        }
+
+        val boostMs = 6L * 3600L * 1000L
+        val ranked = byKey.values
+            .sortedByDescending { c ->
+                val baseTs = if (c.usedAt > 0L) maxOf(c.usedAt, c.item.mtime) else c.item.mtime
+                baseTs + (if (c.usedAt > 0L) boostMs else 0L)
+            }
+            .take(limit)
+
+        val arr = JSONArray()
+        for (c in ranked) {
+            val displayTs = if (c.usedAt > 0L) maxOf(c.usedAt, c.item.mtime) else c.item.mtime
+            arr.put(
+                c.item.toJson()
+                    .put("folderTag", c.folderTag)
+                    .put("timeAgo", formatTimeAgo(displayTs))
+                    .put("isRecent", c.usedAt > 0L)
+                    .put("usedAt", c.usedAt)
+            )
+        }
+        return JSONObject()
+            .put("hasAllFilesAccess", granted)
+            .put("query", query)
+            .put("scanDirs", JSONArray().apply { scanDirs.forEach { put(it) } })
+            .put("items", arr)
+    }
 
     fun hasAllFilesAccess(): Boolean = fileStore.hasAllFilesAccess()
 
@@ -92,23 +432,22 @@ class MediaBrowser(
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
-    fun listMedia(category: String, query: String = "", limit: Int = 80): List<LocalMediaItem> {
+    fun listMedia(category: String, query: String = "", limit: Int = 80, sort: String = DEFAULT_SORT): List<LocalMediaItem> {
         val q = query.trim().lowercase(Locale.ROOT)
+        val normSort = normalizeSort(sort)
         val raw = when (category) {
-            "shared" -> listShared(q, limit)
-            "images" -> listMediaStore(includeVideo = false, query = q, limit = limit)
-            "downloads" -> listDownloads(q, limit)
-            else -> listMediaStore(includeVideo = true, query = q, limit = limit)
+            "shared" -> listShared(q, limit, normSort)
+            "images" -> listMediaStore(includeVideo = false, query = q, limit = limit, sort = normSort)
+            "downloads" -> listDownloads(q, limit, normSort)
+            else -> listMediaStore(includeVideo = true, query = q, limit = limit, sort = normSort)
         }
         return raw.take(limit)
     }
 
-    private fun listShared(query: String, limit: Int): List<LocalMediaItem> {
-        return fileStore.listShared()
+    private fun listShared(query: String, limit: Int, sort: String): List<LocalMediaItem> {
+        val mapped = fileStore.listShared()
             .asSequence()
             .filter { query.isEmpty() || it.name.lowercase(Locale.ROOT).contains(query) || it.relPath.lowercase(Locale.ROOT).contains(query) }
-            .sortedByDescending { it.mtime }
-            .take(limit)
             .map { f ->
                 val kind = guessKind(f.name, "")
                 LocalMediaItem(
@@ -124,16 +463,20 @@ class MediaBrowser(
                 )
             }
             .toList()
+        return sortItems(mapped, sort).take(limit)
     }
 
-    private fun listMediaStore(includeVideo: Boolean, query: String, limit: Int): List<LocalMediaItem> {
+    private fun listMediaStore(includeVideo: Boolean, query: String, limit: Int, sort: String): List<LocalMediaItem> {
         if (!hasMediaPermission()) return emptyList()
+        val fetchLimit = maxOf(limit * 2, 160)
+        val orderBy = mediaStoreOrderBy(sort)
         val items = ArrayList<LocalMediaItem>()
         queryMediaCollection(
             collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             kind = "image",
             query = query,
-            limit = limit,
+            limit = fetchLimit,
+            orderBy = orderBy,
             out = items,
         )
         if (includeVideo) {
@@ -141,12 +484,12 @@ class MediaBrowser(
                 collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 kind = "video",
                 query = query,
-                limit = limit,
+                limit = fetchLimit,
+                orderBy = orderBy,
                 out = items,
             )
         }
-        items.sortByDescending { it.mtime }
-        return items.take(limit)
+        return sortItems(items, sort).take(limit)
     }
 
     private fun queryMediaCollection(
@@ -154,6 +497,7 @@ class MediaBrowser(
         kind: String,
         query: String,
         limit: Int,
+        orderBy: String = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
         out: MutableList<LocalMediaItem>,
     ) {
         val proj = arrayOf(
@@ -169,7 +513,7 @@ class MediaBrowser(
                 proj,
                 null,
                 null,
-                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                orderBy,
             )?.use { c ->
                 val idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID)
                 val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -211,6 +555,7 @@ class MediaBrowser(
         dirsOnly: Boolean = false,
         imagesOnly: Boolean = false,
         limit: Int = 200,
+        sort: String = DEFAULT_SORT,
     ): JSONObject {
         val granted = hasAllFilesAccess()
         val res = JSONObject()
@@ -274,11 +619,11 @@ class MediaBrowser(
                 files.add(f)
             }
         }
-        dirs.sortBy { it.name.lowercase(Locale.ROOT) }
-        files.sortByDescending { it.lastModified() }
+        val sortedDirs = sortFiles(dirs, sort)
+        val sortedFiles = sortFiles(files, sort)
 
         val items = JSONArray()
-        for (d in dirs) {
+        for (d in sortedDirs) {
             if (items.length() >= limit) break
             val dRel = fileStore.relativeToStorage(d)
             val childCount = runCatching {
@@ -300,7 +645,7 @@ class MediaBrowser(
                     .put("source", "fs")
             )
         }
-        for (f in files) {
+        for (f in sortedFiles) {
             if (items.length() >= limit) break
             val fRel = fileStore.relativeToStorage(f)
             val kind = guessKind(f.name, "")
@@ -377,7 +722,8 @@ class MediaBrowser(
         return fileStore.relativeToStorage(target)
     }
 
-    private fun listDownloads(query: String, limit: Int): List<LocalMediaItem> {
+    private fun listDownloads(query: String, limit: Int, sort: String = DEFAULT_SORT): List<LocalMediaItem> {
+        val normSort = normalizeSort(sort)
         if (hasAllFilesAccess()) {
             val root = fileStore.externalStorageRoot()
             val scanDirs = listOf(File(root, "Download"), File(root, "Documents")).filter { it.isDirectory }
@@ -390,13 +736,13 @@ class MediaBrowser(
                         if (!f.isFile || f.name.startsWith(".")) continue
                         if (query.isNotEmpty() && !f.name.lowercase(Locale.ROOT).contains(query)) continue
                         found.add(f)
-                        if (found.size >= limit * 2) break
+                        if (found.size >= limit * 3) break
                     }
                 }
             }
-            found.sortByDescending { it.lastModified() }
-            if (found.isNotEmpty()) {
-                return found.take(limit).map { f ->
+            val sorted = sortFiles(found, normSort)
+            if (sorted.isNotEmpty()) {
+                return sorted.take(limit).map { f ->
                     val rel = fileStore.relativeToStorage(f)
                     LocalMediaItem(
                         id = "fs:$rel",
@@ -412,6 +758,8 @@ class MediaBrowser(
                 }
             }
         }
+        val orderBy = mediaStoreOrderBy(normSort)
+        val fetchLimit = maxOf(limit * 2, 160)
         val out = ArrayList<LocalMediaItem>()
         val proj = arrayOf(
             MediaStore.MediaColumns._ID,
@@ -427,14 +775,14 @@ class MediaBrowser(
                     proj,
                     null,
                     null,
-                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                    orderBy,
                 )?.use { c ->
                     val idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID)
                     val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                     val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
                     val modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                     val mimeIdx = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
-                    while (c.moveToNext() && out.size < limit) {
+                    while (c.moveToNext() && out.size < fetchLimit) {
                         if (idIdx < 0) break
                         val id = c.getLong(idIdx)
                         val name = (if (nameIdx >= 0) c.getString(nameIdx) else null).orEmpty().ifBlank { "file_$id" }
@@ -469,14 +817,14 @@ class MediaBrowser(
                     proj,
                     sel,
                     null,
-                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                    orderBy,
                 )?.use { c ->
                     val idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID)
                     val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                     val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
                     val modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                     val mimeIdx = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
-                    while (c.moveToNext() && out.size < limit) {
+                    while (c.moveToNext() && out.size < fetchLimit) {
                         if (idIdx < 0) break
                         val id = c.getLong(idIdx)
                         val name = (if (nameIdx >= 0) c.getString(nameIdx) else null).orEmpty()
@@ -503,7 +851,7 @@ class MediaBrowser(
                 }
             }
         }
-        return out
+        return sortItems(out, normSort).take(limit)
     }
 
     fun getThumbnailDataUrl(uriStr: String, maxPx: Int = 220): String? {

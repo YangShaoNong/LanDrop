@@ -52,7 +52,7 @@ class MainActivity : AppCompatActivity() {
     private val appVersion: String by lazy {
         runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.3-beta12"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.3-beta13"
     }
 
     private lateinit var engine: LanDropEngine
@@ -531,6 +531,7 @@ class MainActivity : AppCompatActivity() {
             .put("sharedDirLabel", engine.fileStore.sharedDirLabel())
             .put("hasCustomSharedDir", engine.fileStore.hasCustomSharedDir())
             .put("hasAllFilesAccess", engine.fileStore.hasAllFilesAccess())
+            .put("recentScanDirs", JSONArray().apply { mediaBrowser.getRecentScanDirs().forEach { put(it) } })
             .put("conflictPolicy", engine.conflictPolicy())
             .put("peers", peersArr)
             .put("trusted", trustedArr)
@@ -836,14 +837,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun listLocalMedia(category: String, query: String, reqId: Int) {
+        fun listLocalMedia(category: String, query: String, sort: String, reqId: Int) {
             mediaPool.execute {
-                val items = mediaBrowser.listMedia(category, query, limit = 80)
+                val items = mediaBrowser.listMedia(category, query, limit = 80, sort = sort)
                 val arr = JSONArray()
                 for (it in items) arr.put(it.toJson())
                 val payload = JSONObject()
                     .put("reqId", reqId)
                     .put("category", category)
+                    .put("sort", sort)
                     .put("hasPermission", mediaBrowser.hasMediaPermission())
                     .put("partialAccess", mediaBrowser.isPartialMediaAccess())
                     .put("items", arr)
@@ -852,6 +854,40 @@ class MainActivity : AppCompatActivity() {
                     if (pageLoaded && !isFinishing && !isDestroyed) {
                         webView.evaluateJavascript("window.__onLocalMedia && window.__onLocalMedia(${JSONObject.quote(payload)})", null)
                     }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun listRecommendedFiles(query: String, reqId: Int) {
+            mediaPool.execute {
+                val payload = mediaBrowser.listRecommended(query = query, limit = 8)
+                payload.put("reqId", reqId)
+                val json = payload.toString()
+                runOnUiThread {
+                    if (pageLoaded && !isFinishing && !isDestroyed) {
+                        webView.evaluateJavascript("window.__onRecommendedFiles && window.__onRecommendedFiles(${JSONObject.quote(json)})", null)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setRecentScanDirs(dirsJson: String) {
+            mediaPool.execute {
+                val raw = ArrayList<String>()
+                val arr = runCatching { JSONArray(dirsJson) }.getOrNull()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "").trim()
+                        if (s.isNotBlank()) raw.add(s)
+                    }
+                }
+                val saved = mediaBrowser.setRecentScanDirs(raw)
+                logDiag("推荐扫描目录已更新：${saved.joinToString(", ")}")
+                runOnUiThread {
+                    emitEvent("toast", "推荐扫描目录已更新")
+                    pushStateToWeb()
                 }
             }
         }
@@ -927,9 +963,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun listStorageDir(relDir: String, query: String, mode: String, reqId: Int) {
+        fun listStorageDir(relDir: String, query: String, mode: String, sort: String, reqId: Int) {
             mediaPool.execute {
-                val dirsOnly = mode == "dir-receive" || mode == "dir-shared"
+                val dirsOnly = mode == "dir-receive" || mode == "dir-shared" || mode == "dir-scan"
                 val imagesOnly = mode == "wallpaper"
                 val payload = mediaBrowser.listDirectory(
                     relDir = relDir,
@@ -937,8 +973,10 @@ class MainActivity : AppCompatActivity() {
                     dirsOnly = dirsOnly,
                     imagesOnly = imagesOnly,
                     limit = 200,
+                    sort = sort,
                 )
                 payload.put("reqId", reqId)
+                payload.put("sort", sort)
                 val json = payload.toString()
                 runOnUiThread {
                     if (pageLoaded && !isFinishing && !isDestroyed) {
@@ -1006,24 +1044,34 @@ class MainActivity : AppCompatActivity() {
                 val externalEntries = ArrayList<Pair<Uri, String>>()
                 val managedFiles = ArrayList<Pair<Uri, String>>()
                 val managedDirs = ArrayList<String>()
+                data class RecentRecord(val uri: String, val name: String, val relPath: String, val size: Long, val source: String)
+                val recentRecords = ArrayList<RecentRecord>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val src = o.optString("source", "")
                     val uriStr = o.optString("uri", "")
                     val rel = o.optString("relPath", "")
+                    val nameOpt = o.optString("name", "")
+                    val sizeOpt = o.optLong("size", 0L).coerceAtLeast(0L)
                     val isDir = o.optBoolean("isDir", false)
                     if (src == "shared" || uriStr.startsWith("shared:")) {
                         val p = rel.ifBlank { uriStr.removePrefix("shared:") }
-                        if (p.isNotBlank()) sharedPaths.add(p)
+                        if (p.isNotBlank()) {
+                            sharedPaths.add(p)
+                            recentRecords.add(RecentRecord("shared:$p", nameOpt.ifBlank { p.substringAfterLast('/') }, p, sizeOpt, "shared"))
+                        }
                     } else if (src == "fs" && isDir) {
                         if (rel.isNotBlank()) managedDirs.add(rel)
                     } else if (src == "fs" || uriStr.startsWith("file://")) {
                         val u = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
-                        val fileName = rel.substringAfterLast('/').ifBlank { engine.fileStore.displayName(u) }
+                        val fileName = nameOpt.ifBlank { rel.substringAfterLast('/').ifBlank { engine.fileStore.displayName(u) } }
                         managedFiles.add(u to fileName)
+                        recentRecords.add(RecentRecord(uriStr, fileName, rel, sizeOpt, "fs"))
                     } else if (uriStr.isNotBlank()) {
                         val u = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
                         externalEntries.add(u to rel)
+                        val fileName = nameOpt.ifBlank { rel.substringAfterLast('/').ifBlank { engine.fileStore.displayName(u) } }
+                        recentRecords.add(RecentRecord(uriStr, fileName, rel, sizeOpt, src.ifBlank { "media" }))
                     }
                 }
                 if (sharedPaths.isEmpty() && externalEntries.isEmpty() && managedFiles.isEmpty() && managedDirs.isEmpty()) {
@@ -1050,6 +1098,13 @@ class MainActivity : AppCompatActivity() {
                                 totalSent += engine.sendSharedFilesToPeer(target, sharedPaths)
                             }
                             if (totalSent > 0) {
+                                if (recentRecords.isNotEmpty()) {
+                                    mediaPool.execute {
+                                        for (rec in recentRecords) {
+                                            mediaBrowser.recordRecentFile(rec.uri, rec.name, rec.relPath, rec.size, rec.source)
+                                        }
+                                    }
+                                }
                                 emitEvent("toast", "开始发送 $totalSent 个文件给 ${target.deviceName}")
                                 pushStateToWeb()
                             }
@@ -1088,6 +1143,21 @@ class MainActivity : AppCompatActivity() {
             if (uris.isEmpty()) return
             emitEvent("toast", "正在加入共享箱…")
             engine.importToShared(uris, allowManagedFs = hasFileUri) { count, error ->
+                if (count > 0) {
+                    mediaPool.execute {
+                        for (u in uris) {
+                            runCatching {
+                                val src = if (u.scheme == "file") "fs" else "media"
+                                val rel = if (u.scheme == "file" && !u.path.isNullOrBlank()) {
+                                    engine.fileStore.relativeToStorage(File(u.path!!))
+                                } else ""
+                                val name = engine.fileStore.displayName(u)
+                                val sz = engine.fileStore.sizeOf(u)
+                                mediaBrowser.recordRecentFile(u.toString(), name, rel, sz, src)
+                            }
+                        }
+                    }
+                }
                 runOnUiThread {
                     val msg = if (error != null) "已加入 $count 个，部分失败：$error" else "已加入共享箱：$count 个文件"
                     logDiag("共享箱导入：$msg")

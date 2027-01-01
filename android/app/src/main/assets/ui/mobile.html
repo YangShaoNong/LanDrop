@@ -187,24 +187,26 @@
     .device-card:active,
     .self-card:active { transform: scale(0.98); }
 
+    /* Zero Backdrop Root: keep opacity: 1 always on blurred sheets/cards & their backdrops;
+       animate only backdrop background-color alpha + visibility + pure transform. */
     .m-sheet-backdrop {
       position: fixed;
       inset: 0;
       z-index: 40;
-      background: rgba(8, 16, 28, 0.44);
+      opacity: 1;
+      background-color: rgba(8, 16, 28, 0);
       display: flex;
       align-items: flex-end;
       padding: 12px 12px calc(12px + var(--safe-bottom));
-      opacity: 0;
       visibility: hidden;
       pointer-events: none;
-      transition: opacity 220ms var(--ease-exit), visibility 0ms linear 220ms;
+      transition: background-color 220ms var(--ease-exit), visibility 0ms linear 220ms;
     }
     .m-sheet-backdrop.show {
-      opacity: 1;
+      background-color: rgba(8, 16, 28, 0.44);
       visibility: visible;
       pointer-events: auto;
-      transition: opacity 280ms var(--ease-sheet-in), visibility 0ms linear 0ms;
+      transition: background-color 260ms var(--ease-sheet-in), visibility 0ms linear 0ms;
     }
     .m-sheet {
       width: 100%;
@@ -221,13 +223,13 @@
       display: flex;
       flex-direction: column;
       gap: 10px;
-      transform: translate3d(0, 100%, 0) scale(0.985);
+      transform: translate3d(0, 100%, 0);
+      backface-visibility: hidden;
       transition: transform 220ms var(--ease-exit);
-      will-change: transform;
     }
     .m-sheet-backdrop.show .m-sheet {
-      transform: translate3d(0, 0, 0) scale(1);
-      transition: transform 380ms var(--ease-sheet-in);
+      transform: translate3d(0, 0, 0);
+      transition: transform 360ms var(--ease-sheet-in);
     }
     .m-sheet.is-dragging-sheet { transition: none !important; }
     .m-sheet-handle-zone {
@@ -249,40 +251,48 @@
       justify-content: space-between;
       align-items: center;
       gap: 8px;
-      touch-action: none;
+      touch-action: pan-y;
     }
 
-    /* Modal overrides for mobile with smooth enter/exit spring */
+    /* Modal overrides for mobile: no backdrop-filter/opacity on backdrop or card (prevents Backdrop Root flicker) */
     .modal-backdrop {
       display: flex !important;
       padding: 16px;
-      opacity: 0;
+      opacity: 1;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      background-color: rgba(8, 16, 28, 0);
       visibility: hidden;
       pointer-events: none;
-      transition: opacity 190ms var(--ease-exit), visibility 0ms linear 190ms;
+      transition: background-color 190ms var(--ease-exit), visibility 0ms linear 190ms;
     }
     .modal-backdrop.show {
-      opacity: 1;
+      background-color: rgba(8, 16, 28, 0.48);
       visibility: visible;
       pointer-events: auto;
-      transition: opacity 250ms var(--ease-spring-out), visibility 0ms linear 0ms;
+      transition: background-color 240ms var(--ease-spring-out), visibility 0ms linear 0ms;
     }
     .modal-card {
       max-height: 84vh;
       overflow-y: auto;
       padding: 18px;
       gap: 12px;
-      opacity: 0;
-      transform: translate3d(0, 16px, 0) scale(0.93);
+      opacity: 1;
+      transform: translate3d(0, 22px, 0) scale(0.95);
+      backface-visibility: hidden;
       animation: none !important;
-      transition: transform 190ms var(--ease-exit), opacity 170ms var(--ease-exit);
-      will-change: transform, opacity;
+      transition: transform 190ms var(--ease-exit);
     }
     .modal-backdrop.show .modal-card {
-      opacity: 1;
       transform: translate3d(0, 0, 0) scale(1);
       animation: none !important;
-      transition: transform 340ms var(--ease-spring-bounce), opacity 220ms var(--ease-spring-out);
+      transition: transform 340ms var(--ease-spring-bounce);
+    }
+    #mLightbox.lightbox-backdrop {
+      background-color: rgba(6, 10, 18, 0);
+    }
+    #mLightbox.lightbox-backdrop.show {
+      background-color: rgba(6, 10, 18, 0.90);
     }
 
     /* Lightbox zoom & bar slide */
@@ -368,10 +378,13 @@
     :root[data-render="cpu"] .modal-backdrop {
       backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
-      background-color: var(--cpu-surface);
+      background-color: rgba(8, 16, 28, 0);
     }
-    :root[data-render="cpu"] .modal-backdrop {
-      background-color: rgba(8, 16, 28, 0.52);
+    :root[data-render="cpu"] .modal-backdrop.show {
+      background-color: rgba(8, 16, 28, 0.56);
+    }
+    :root[data-render="cpu"] #mLightbox.lightbox-backdrop.show {
+      background-color: rgba(6, 10, 18, 0.92);
     }
 
     /* ===== v3.0.2 Liquid Tab Transitions (GPU-cheap: transform + opacity only) ===== */
@@ -654,6 +667,35 @@
 
         <div class="m-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong style="font-size:13.5px">文件管理器设置</strong>
+            <span class="pill-badge pill-neutral" id="mAllFilesBadge">未授权</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <span style="font-size:12px;color:var(--text-secondary)">默认选择方式</span>
+            <div class="segmented" id="mFmModeSeg">
+              <button data-fmmode="builtin" class="active" type="button">应用内</button>
+              <button data-fmmode="system" type="button">系统原生</button>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <span style="font-size:11.5px;color:var(--text-secondary);min-width:0;flex:1" id="mAllFilesHint">开启「所有文件访问」后可在应用内浏览任意目录与推荐常用文件。</span>
+            <button class="btn btn-secondary btn-sm" id="mBtnGrantAllFiles" type="button" style="display:none">开启权限</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--border-subtle)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <span style="font-size:12px;font-weight:650">推荐文件扫描目录</span>
+              <span style="font-size:11px;color:var(--text-tertiary)" id="mScanDirsCount">2/6</span>
+            </div>
+            <div class="scan-dirs-wrap" id="mScanDirsList"></div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-ghost btn-sm" id="mBtnAddScanDir" type="button" style="padding:4px 8px;font-size:11.5px;color:var(--accent)">＋ 添加自定义目录</button>
+              <span style="font-size:10.5px;color:var(--text-tertiary)">最多 6 个常用目录，避免全盘扫描</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="m-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <strong style="font-size:13.5px">同名文件冲突策略</strong>
             <button class="btn btn-secondary btn-sm" id="mBtnConflictPolicy" type="button">自动重命名 ▾</button>
           </div>
@@ -748,7 +790,6 @@
         <strong style="font-size:14.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" id="mPickerTitle">选择要发送的文件</strong>
         <div style="display:flex;gap:5px;align-items:center;flex-shrink:0">
           <button class="btn btn-ghost btn-sm" id="mPickerNewFolderBtn" type="button" style="display:none;padding:4px 8px;font-size:11.5px">＋ 新建</button>
-          <button class="btn btn-ghost btn-sm" id="mPickerSystemBtn" type="button" style="padding:4px 8px;font-size:11.5px">系统 ▾</button>
           <button class="icon-btn" id="mBtnClosePicker" type="button">✕</button>
         </div>
       </div>
@@ -757,7 +798,10 @@
         <div class="picker-shortcuts" id="mPickerShortcuts"></div>
         <div class="picker-breadcrumbs" id="mPickerBreadcrumbs"></div>
       </div>
-      <input class="text-input" id="mPickerSearch" placeholder="搜索文件名…" autocomplete="off" style="padding:8px 11px;font-size:12.5px">
+      <div class="picker-search-row">
+        <input class="text-input" id="mPickerSearch" placeholder="搜索文件名或最近联想…" autocomplete="off" style="padding:8px 11px;font-size:12.5px;min-width:0;flex:1">
+        <button class="btn btn-secondary btn-sm picker-sort-btn" id="mPickerSortBtn" type="button" title="更改排序方式">时间 ↓</button>
+      </div>
       <div class="picker-body" id="mPickerBody"></div>
       <div class="picker-footer" id="mPickerFooter">
         <span style="font-size:12px;color:var(--text-secondary)" id="mPickerCount">未选择文件</span>
@@ -999,12 +1043,51 @@
       let lightboxReqSeq = 0;
       let shareSheetActive = false;
       let promptCallback = null;
+      const FM_MODE_KEY = "landrop-file-manager-mode";
+      const PICKER_SORT_KEY = "landrop-picker-sort";
+      const PRESET_SCAN_DIRS = ["Download", "Documents", "DCIM", "Pictures", "Movies"];
+      const PICKER_SORT_META = [
+        { value: "time_desc", short: "时间 ↓", label: "按时间倒序（最新在前）", desc: "最近修改或下载的文件优先显示" },
+        { value: "time_asc", short: "时间 ↑", label: "按时间升序（最旧在前）", desc: "较早的文件优先显示" },
+        { value: "name_asc", short: "名称 A-Z", label: "按首字母升序 (A→Z)", desc: "支持中文拼音首字母顺序" },
+        { value: "name_desc", short: "名称 Z-A", label: "按首字母降序 (Z→A)", desc: "按中文拼音与字母倒序排列" },
+      ];
+      function getFileManagerMode() {
+        try { return localStorage.getItem(FM_MODE_KEY) === "system" ? "system" : "builtin"; } catch (_) { return "builtin"; }
+      }
+      function setFileManagerMode(mode) {
+        const val = mode === "system" ? "system" : "builtin";
+        try { localStorage.setItem(FM_MODE_KEY, val); } catch (_) {}
+        renderFileManagerSettings(currentState);
+      }
+      function getPickerSort() {
+        try {
+          const v = localStorage.getItem(PICKER_SORT_KEY) || "time_desc";
+          return PICKER_SORT_META.some(x => x.value === v) ? v : "time_desc";
+        } catch (_) { return "time_desc"; }
+      }
+      function setPickerSort(sort) {
+        const val = PICKER_SORT_META.some(x => x.value === sort) ? sort : "time_desc";
+        try { localStorage.setItem(PICKER_SORT_KEY, val); } catch (_) {}
+        updatePickerSortButton();
+      }
+      function updatePickerSortButton() {
+        const meta = PICKER_SORT_META.find(x => x.value === getPickerSort()) || PICKER_SORT_META[0];
+        const btn = $("mPickerSortBtn");
+        if (btn) btn.textContent = meta.short;
+      }
+
       let pickerState = {
         open: false,
-        mode: "send", // "send" | "shared" | "wallpaper" | "dir-receive" | "dir-shared"
+        mode: "send", // "send" | "shared" | "wallpaper" | "dir-receive" | "dir-shared" | "dir-scan"
         tab: "media", // "media" | "images" | "downloads" | "storage" | "shared"
         query: "",
+        sort: getPickerSort(),
         reqSeq: 0,
+        recReqSeq: 0,
+        recLoading: false,
+        recItems: [],
+        recScanDirs: [],
         loading: false,
         hasPermission: true,
         partialAccess: false,
@@ -1073,7 +1156,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta12"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta13"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -1845,46 +1928,125 @@
         });
       }
 
-      function openDirSheet(kind) {
-        const isShared = kind === "shared";
-        const mode = isShared ? "dir-shared" : "dir-receive";
-        const label = isShared
-          ? ((currentState && currentState.sharedDirLabel) || "应用内默认共享箱")
-          : ((currentState && currentState.receiveDirLabel) || "Download/LanDrop");
-        const isCustom = Boolean(currentState && (isShared ? currentState.hasCustomSharedDir : currentState.hasCustomReceiveDir));
-        const options = [
-          {
-            label: isShared ? "应用内选择共享箱文件夹（推荐）" : "应用内选择接收文件夹（推荐）",
-            sub: "统一液态玻璃界面浏览内部存储、新建文件夹（需文件管理授权）",
-            onSelect: () => openFilePicker(mode),
-          },
-          {
-            label: "使用系统文件管理器选择 (SAF)",
-            sub: "当应用内授权受限或需选外部 SD 卡时使用",
-            onSelect: () => {
-              if (!bridge) return;
-              if (typeof bridge.openSystemFilePicker === "function") bridge.openSystemFilePicker(mode);
-              else if (isShared && typeof bridge.pickSharedDir === "function") bridge.pickSharedDir();
-              else if (!isShared && typeof bridge.pickReceiveDir === "function") bridge.pickReceiveDir();
-            },
-          },
-        ];
-        if (isCustom) {
-          options.push({
-            label: isShared ? "恢复默认应用内共享箱" : "恢复默认 Download/LanDrop",
-            sub: "仅重置保存位置，不会删除原有文件",
-            danger: true,
-            onSelect: () => {
-              if (!bridge) return;
-              if (isShared && typeof bridge.resetSharedDir === "function") bridge.resetSharedDir();
-              else if (!isShared && typeof bridge.resetReceiveDir === "function") bridge.resetReceiveDir();
-            },
+      function getScanDirsOf(state) {
+        const arr = (state && Array.isArray(state.recentScanDirs) && state.recentScanDirs.length)
+          ? state.recentScanDirs
+          : (pickerState.recScanDirs.length ? pickerState.recScanDirs : ["Download", "Documents"]);
+        return arr.map(String).filter(Boolean).slice(0, 6);
+      }
+
+      function saveScanDirs(nextList) {
+        const dedup = [];
+        const seen = new Set();
+        for (const raw of nextList) {
+          const clean = String(raw || "").trim().replace(/^\/+|\/+$/g, "");
+          if (!clean) continue;
+          const k = clean.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          dedup.push(clean);
+          if (dedup.length >= 6) break;
+        }
+        if (dedup.length === 0) {
+          toast("请至少保留 1 个扫描目录");
+          return;
+        }
+        if (currentState) currentState.recentScanDirs = dedup.slice();
+        pickerState.recScanDirs = dedup.slice();
+        renderFileManagerSettings(currentState);
+        if (bridge && typeof bridge.setRecentScanDirs === "function") {
+          bridge.setRecentScanDirs(JSON.stringify(dedup));
+        }
+      }
+
+      function renderFileManagerSettings(state) {
+        const mode = getFileManagerMode();
+        const seg = $("mFmModeSeg");
+        if (seg) {
+          seg.querySelectorAll("[data-fmmode]").forEach(btn => {
+            btn.classList.toggle("active", btn.dataset.fmmode === mode);
           });
         }
+        const allOk = hasAllFilesNow();
+        const badge = $("mAllFilesBadge");
+        const hint = $("mAllFilesHint");
+        const grantBtn = $("mBtnGrantAllFiles");
+        if (badge) {
+          badge.className = `pill-badge ${allOk ? "pill-ok" : "pill-warn"}`;
+          badge.textContent = allOk ? "已授权" : "未授权";
+        }
+        if (hint) {
+          hint.textContent = mode === "system"
+            ? "当前默认调用系统原生文件管理器 (SAF)，不弹出二级选择菜单。"
+            : (allOk
+              ? "已开启「所有文件访问」，可在应用内浏览内部存储、新建文件夹并扫描推荐目录。"
+              : "开启「所有文件访问」后，可在应用内浏览全部下载文档与自定义扫描目录。");
+        }
+        if (grantBtn) grantBtn.style.display = allOk ? "none" : "inline-flex";
+
+        const activeDirs = getScanDirsOf(state);
+        const countEl = $("mScanDirsCount");
+        if (countEl) countEl.textContent = `${activeDirs.length}/6`;
+        const listEl = $("mScanDirsList");
+        if (!listEl) return;
+        const activeLower = new Set(activeDirs.map(x => x.toLowerCase()));
+        const quickAdd = PRESET_SCAN_DIRS.filter(d => !activeLower.has(d.toLowerCase()));
+        listEl.innerHTML =
+          activeDirs.map(d => {
+            const label = d.includes("/") ? d.split("/").pop() : d;
+            const rm = activeDirs.length > 1
+              ? `<span class="scan-dir-x" data-rm-scandir="${esc(d)}" title="移除">×</span>`
+              : "";
+            return `<button class="scan-dir-chip active" data-scandir-chip="${esc(d)}" title="${esc(d)}" type="button">${esc(label)}${rm}</button>`;
+          }).join("") +
+          quickAdd.map(d =>
+            `<button class="scan-dir-chip" data-add-scandir="${esc(d)}" type="button">＋ ${esc(d)}</button>`
+          ).join("");
+        listEl.querySelectorAll("[data-rm-scandir]").forEach(el => {
+          el.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const target = el.dataset.rmScandir;
+            saveScanDirs(activeDirs.filter(x => x !== target));
+          });
+        });
+        listEl.querySelectorAll("[data-add-scandir]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            if (activeDirs.length >= 6) { toast("最多添加 6 个推荐扫描目录"); return; }
+            saveScanDirs([...activeDirs, btn.dataset.addScandir]);
+          });
+        });
+      }
+
+      function triggerFileAction(mode) {
+        if (mode === "send") {
+          const p = selectedPeerOf(currentState);
+          if (!p || !p.online) {
+            toast(p ? `「${p.deviceName}」当前离线，上线后即可发送` : "请先选择在线的目标设备");
+            return;
+          }
+        }
+        if (mode !== "dir-scan" && getFileManagerMode() === "system" && bridge && typeof bridge.openSystemFilePicker === "function") {
+          bridge.openSystemFilePicker(mode);
+          return;
+        }
+        openFilePicker(mode);
+      }
+
+      function openSortSheet() {
+        const cur = getPickerSort();
         openActionSheet({
-          title: isShared ? "本机共享箱目录" : "接收文件保存目录",
-          desc: `当前路径：${label}`,
-          options,
+          title: "排序方式",
+          desc: "选择后立即生效并自动记住。",
+          options: PICKER_SORT_META.map(m => ({
+            label: m.label,
+            sub: m.desc,
+            active: cur === m.value,
+            onSelect: () => {
+              setPickerSort(m.value);
+              pickerState.sort = m.value;
+              loadPickerMedia();
+            },
+          })),
         });
       }
 
@@ -2014,7 +2176,7 @@
             return;
           }
         }
-        const isDirMode = mode === "dir-receive" || mode === "dir-shared";
+        const isDirMode = mode === "dir-receive" || mode === "dir-shared" || mode === "dir-scan";
         if (mode === "wallpaper" && (!bridge || typeof bridge.listLocalMedia !== "function")) {
           $("mBgInput").click();
           return;
@@ -2023,16 +2185,23 @@
           if (mode === "shared") bridge && bridge.pickSharedFiles();
           else if (mode === "dir-receive") bridge && bridge.pickReceiveDir();
           else if (mode === "dir-shared") bridge && bridge.pickSharedDir && bridge.pickSharedDir();
+          else if (mode === "dir-scan") toast("当前环境不支持自定义扫描目录");
           else bridge && bridge.pickFilesToSend();
           return;
         }
         const allOk = hasAllFilesNow();
+        const curSort = getPickerSort();
         pickerState = {
           open: true,
           mode,
           tab: isDirMode ? "storage" : (mode === "wallpaper" ? "images" : "media"),
           query: "",
+          sort: curSort,
           reqSeq: pickerState.reqSeq,
+          recReqSeq: pickerState.recReqSeq,
+          recLoading: mode === "send" || mode === "shared",
+          recItems: [],
+          recScanDirs: getScanDirsOf(currentState),
           loading: true,
           hasPermission: true,
           partialAccess: false,
@@ -2045,25 +2214,26 @@
           selected: new Map(),
         };
         $("mPickerSearch").value = "";
+        updatePickerSortButton();
         $("mPickerTitle").textContent =
           mode === "dir-receive" ? "选择接收文件目录" :
           mode === "dir-shared" ? "选择本机共享箱目录" :
+          mode === "dir-scan" ? "添加推荐扫描目录" :
           mode === "shared" ? "添加文件到本机共享箱" :
           mode === "wallpaper" ? "选择自定义背景图片" : "选择要发送的文件";
-        $("mPickerSystemBtn").textContent =
-          mode === "send" ? "系统 ▾" :
-          isDirMode ? "系统目录" : "系统文件";
-        $("mPickerNewFolderBtn").style.display = (isDirMode && allOk) ? "inline-flex" : "none";
+        $("mPickerNewFolderBtn").style.display = ((mode === "dir-receive" || mode === "dir-shared") && allOk) ? "inline-flex" : "none";
         $("mPickerFooter").style.display = mode === "wallpaper" ? "none" : "flex";
         $("mPickerConfirmBtn").textContent =
           mode === "dir-receive" ? "设为接收目录" :
           mode === "dir-shared" ? "设为共享箱目录" :
+          mode === "dir-scan" ? "加入扫描目录" :
           mode === "shared" ? "加入共享箱" : "发送";
         renderPickerTabs(false);
         renderFilePicker();
         $("mFilePickerSheet").classList.add("show");
         requestAnimationFrame(() => movePickerTabLens(false));
         loadPickerMedia();
+        if (mode === "send" || mode === "shared") loadPickerRecommended();
       }
 
       function closeFilePicker() {
@@ -2072,7 +2242,7 @@
       }
 
       function getPickerTabsList() {
-        if (pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared") return [];
+        if (pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared" || pickerState.mode === "dir-scan") return [];
         if (pickerState.mode === "wallpaper") {
           return [{ id: "images", label: "手机相册" }, { id: "storage", label: "内部存储" }];
         }
@@ -2142,29 +2312,46 @@
         loadPickerMedia();
       }
 
+      function loadPickerRecommended() {
+        if (!bridge || typeof bridge.listRecommendedFiles !== "function") return;
+        if (pickerState.mode !== "send" && pickerState.mode !== "shared") return;
+        pickerState.recLoading = true;
+        const reqId = ++pickerState.recReqSeq;
+        bridge.listRecommendedFiles(pickerState.query || "", reqId);
+      }
+
       function loadPickerMedia() {
         if (!bridge) return;
-        const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
+        const canNewFolder = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
         pickerState.loading = true;
         pickerState.hasAllFilesAccess = hasAllFilesNow();
-        $("mPickerNewFolderBtn").style.display = (isDirMode && pickerState.hasAllFilesAccess) ? "inline-flex" : "none";
+        pickerState.sort = getPickerSort();
+        $("mPickerNewFolderBtn").style.display = (canNewFolder && pickerState.hasAllFilesAccess) ? "inline-flex" : "none";
         const reqId = ++pickerState.reqSeq;
         renderFilePicker();
         if (pickerState.tab === "storage") {
           if (typeof bridge.listStorageDir === "function") {
-            bridge.listStorageDir(pickerState.storageDir || "", pickerState.query || "", pickerState.mode, reqId);
+            bridge.listStorageDir(pickerState.storageDir || "", pickerState.query || "", pickerState.mode, pickerState.sort, reqId);
           }
         } else if (typeof bridge.listLocalMedia === "function") {
-          bridge.listLocalMedia(pickerState.tab, pickerState.query || "", reqId);
+          bridge.listLocalMedia(pickerState.tab, pickerState.query || "", pickerState.sort, reqId);
         }
       }
 
       function updatePickerFooter() {
-        const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
+        const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared" || pickerState.mode === "dir-scan";
         if (isDirMode) {
           const curLabel = pickerState.storageDir ? `内部存储/${pickerState.storageDir}` : "内部存储";
-          $("mPickerCount").textContent = pickerState.hasAllFilesAccess ? `当前：${curLabel}` : "尚未开启文件管理授权";
-          $("mPickerConfirmBtn").disabled = !pickerState.hasAllFilesAccess;
+          if (!pickerState.hasAllFilesAccess) {
+            $("mPickerCount").textContent = "尚未开启文件管理授权";
+            $("mPickerConfirmBtn").disabled = true;
+          } else if (pickerState.mode === "dir-scan") {
+            $("mPickerCount").textContent = pickerState.storageDir ? `待添加：${curLabel}` : "请进入一个常用子文件夹";
+            $("mPickerConfirmBtn").disabled = !pickerState.storageDir;
+          } else {
+            $("mPickerCount").textContent = `当前：${curLabel}`;
+            $("mPickerConfirmBtn").disabled = false;
+          }
           return;
         }
         const count = pickerState.selected.size;
@@ -2207,21 +2394,113 @@
         body.classList.add(cls);
       }
 
+      function syncPickerSelectionUI(uri) {
+        const sel = pickerState.selected.has(uri);
+        const safeUri = CSS.escape ? CSS.escape(uri) : uri.replace(/"/g, '\\"');
+        const body = $("mPickerBody");
+        if (!body) return;
+        body.querySelectorAll(`[data-pick-uri="${safeUri}"], [data-rec-uri="${safeUri}"]`).forEach(el => {
+          el.classList.toggle("selected", sel);
+          const chk = el.querySelector(".picker-check");
+          if (chk) chk.textContent = sel ? "✓" : "";
+          const pill = el.querySelector(".pill-badge");
+          if (pill && pickerState.mode !== "wallpaper") {
+            pill.className = `pill-badge ${sel ? "pill-ok" : "pill-neutral"}`;
+            pill.textContent = sel ? "已选" : "选择";
+          }
+        });
+        updatePickerFooter();
+      }
+
+      function renderPickerRecSlot() {
+        const slot = $("mPickerRecSlot");
+        if (!slot) return;
+        const showMode = pickerState.mode === "send" || pickerState.mode === "shared";
+        const recItems = pickerState.recItems || [];
+        if (!showMode || recItems.length === 0) {
+          slot.innerHTML = "";
+          slot.style.display = "none";
+          return;
+        }
+        slot.style.display = "flex";
+        slot.className = "picker-rec-section";
+        const dirs = (pickerState.recScanDirs && pickerState.recScanDirs.length)
+          ? pickerState.recScanDirs
+          : getScanDirsOf(currentState);
+        const shortDirs = dirs.slice(0, 2).map(d => d.includes("/") ? d.split("/").pop() : d).join(" · ");
+        const dirLabel = dirs.length > 2 ? `${shortDirs} +${dirs.length - 2} ›` : `${shortDirs} ›`;
+        const headText = pickerState.query.trim() ? "联想推荐" : "最近推荐";
+        slot.innerHTML = `
+          <div class="picker-rec-head">
+            <span>${headText}</span>
+            <button class="picker-rec-dir-btn" id="mPickerRecDirsBtn" type="button" title="在设置中管理扫描目录">${esc(dirLabel)}</button>
+          </div>
+          <div class="picker-rec-strip">${recItems.map(it => {
+            const sel = pickerState.selected.has(it.uri);
+            const isVisual = it.kind === "image" || it.kind === "video";
+            const cached = isVisual ? (chatThumbCache.get(it.uri) || "") : "";
+            const thumbHtml = cached
+              ? `<img class="picker-rec-thumb" src="${cached}" alt="">`
+              : `<span data-rec-thumb-uri="${isVisual ? esc(it.uri) : ""}" style="display:inline-flex">${fileIconSvg(it.kind || fileKindFor(it.name), 22)}</span>`;
+            const metaParts = [];
+            if (it.folderTag) metaParts.push(it.folderTag);
+            if (it.timeAgo) metaParts.push(it.timeAgo);
+            return `
+              <button class="picker-rec-card ${sel ? "selected" : ""}" data-rec-uri="${esc(it.uri)}" type="button">
+                <div class="picker-rec-thumb-wrap">
+                  ${thumbHtml}
+                  <span class="picker-check">${sel ? "✓" : ""}</span>
+                </div>
+                <div class="picker-rec-name">${esc(it.name)}</div>
+                <div class="picker-rec-meta">${esc(metaParts.join(" · ") || it.sizeText || "")}</div>
+              </button>
+            `;
+          }).join("")}</div>
+        `;
+        for (const it of recItems) {
+          const isVisual = it.kind === "image" || it.kind === "video";
+          if (isVisual && !chatThumbCache.has(it.uri) && !chatThumbRequested.has(it.uri) && bridge && typeof bridge.requestMediaThumb === "function") {
+            chatThumbRequested.add(it.uri);
+            bridge.requestMediaThumb(it.uri, 128);
+          }
+        }
+        $("mPickerRecDirsBtn")?.addEventListener("click", () => {
+          closeFilePicker();
+          switchTab("diag");
+        });
+        const recByUri = new Map(recItems.map(x => [x.uri, x]));
+        slot.querySelectorAll("[data-rec-uri]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const uri = btn.dataset.recUri;
+            const item = recByUri.get(uri);
+            if (!item) return;
+            if (pickerState.selected.has(uri)) pickerState.selected.delete(uri);
+            else pickerState.selected.set(uri, item);
+            syncPickerSelectionUI(uri);
+          });
+        });
+      }
+
       function renderFilePicker() {
         updatePickerFooter();
         renderStorageHeaderBars();
         const body = $("mPickerBody");
+        const recSlotHtml = (pickerState.mode === "send" || pickerState.mode === "shared")
+          ? `<div id="mPickerRecSlot" style="display:none"></div>`
+          : "";
         if (pickerState.tab === "storage" && !pickerState.hasAllFilesAccess) {
           body.innerHTML = `
+            ${recSlotHtml}
             <div class="picker-perm-card">
               <div style="font-weight:700;font-size:14px">开启「所有文件访问」权限</div>
               <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">授权后即可直接在 LanDrop 统一液态玻璃界面内浏览内部存储、多选任意文件或整个文件夹、新建目录，以及设置自定义接收/共享箱路径。</div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px">
                 <button class="btn btn-primary btn-sm" id="mPickerAllFilesBtn" type="button">去系统开启文件管理授权</button>
-                <button class="btn btn-secondary btn-sm" id="mPickerSysFallbackBtn" type="button">改用系统文件管理器</button>
+                ${pickerState.mode !== "dir-scan" ? `<button class="btn btn-secondary btn-sm" id="mPickerSysFallbackBtn" type="button">改用系统文件管理器</button>` : ""}
               </div>
             </div>
           `;
+          renderPickerRecSlot();
           $("mPickerAllFilesBtn")?.addEventListener("click", () => {
             if (bridge && typeof bridge.requestAllFilesAccess === "function") bridge.requestAllFilesAccess();
           });
@@ -2233,12 +2512,14 @@
           return;
         }
         if (pickerState.loading) {
-          body.innerHTML = `<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">正在读取本地文件…</div>`;
+          body.innerHTML = `${recSlotHtml}<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">正在读取本地文件…</div>`;
+          renderPickerRecSlot();
           return;
         }
         const needPerm = (pickerState.tab === "media" || pickerState.tab === "images") && !pickerState.hasPermission;
         if (needPerm) {
           body.innerHTML = `
+            ${recSlotHtml}
             <div class="picker-perm-card">
               <div style="font-weight:700;font-size:13.5px">需要访问相册与视频权限</div>
               <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">授权后即可在应用内用统一液态玻璃界面浏览并多选图片/视频，也支持开启「所有文件访问」或改用系统文件管理器。</div>
@@ -2248,6 +2529,7 @@
               </div>
             </div>
           `;
+          renderPickerRecSlot();
           $("mPickerGrantBtn")?.addEventListener("click", () => {
             if (bridge && typeof bridge.requestMediaPermission === "function") bridge.requestMediaPermission();
           });
@@ -2266,15 +2548,16 @@
           : "";
         const items = pickerState.items || [];
         if (items.length === 0) {
-          const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
-          body.innerHTML = `${partialBar}${dlTipBar}<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">${isDirMode ? "此目录下暂无子文件夹，可直接设为目标目录或点击右上角「＋ 新建」。" : "当前分类暂无匹配文件，可切换标签或点右上角「系统」。"}</div>`;
+          const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared" || pickerState.mode === "dir-scan";
+          body.innerHTML = `${recSlotHtml}${partialBar}${dlTipBar}<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">${isDirMode ? "此目录下暂无子文件夹，可直接选择当前目录。" : "当前分类暂无匹配文件，可切换标签或在设置中切换默认文件管理器。"}</div>`;
+          renderPickerRecSlot();
           $("mPickerMorePerm")?.addEventListener("click", () => bridge && bridge.requestMediaPermission());
           $("mPickerUnlockFs")?.addEventListener("click", () => bridge && bridge.requestAllFilesAccess && bridge.requestAllFilesAccess());
           applyPickerBodyAnim(body);
           return;
         }
         if (pickerState.tab === "media" || pickerState.tab === "images") {
-          body.innerHTML = `${partialBar}<div class="picker-grid">${items.map(it => {
+          body.innerHTML = `${recSlotHtml}${partialBar}<div class="picker-grid">${items.map(it => {
             const sel = pickerState.selected.has(it.uri);
             const cached = chatThumbCache.get(it.uri) || "";
             const mediaHtml = cached
@@ -2291,9 +2574,9 @@
             }
           }
         } else {
-          const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
+          const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared" || pickerState.mode === "dir-scan";
           const canPickDir = pickerState.mode === "send";
-          body.innerHTML = `${partialBar}${dlTipBar}<div class="picker-list">${items.map(it => {
+          body.innerHTML = `${recSlotHtml}${partialBar}${dlTipBar}<div class="picker-list">${items.map(it => {
             if (it.isDir) {
               const sel = pickerState.selected.has(it.uri);
               const pickDirBtn = canPickDir
@@ -2335,6 +2618,7 @@
             `;
           }).join("")}</div>`;
         }
+        renderPickerRecSlot();
         applyPickerBodyAnim(body);
         $("mPickerMorePerm")?.addEventListener("click", () => bridge && bridge.requestMediaPermission());
         $("mPickerUnlockFs")?.addEventListener("click", () => bridge && bridge.requestAllFilesAccess && bridge.requestAllFilesAccess());
@@ -2372,16 +2656,7 @@
             }
             if (pickerState.selected.has(uri)) pickerState.selected.delete(uri);
             else pickerState.selected.set(uri, item);
-            btn.classList.toggle("selected", pickerState.selected.has(uri));
-            const chk = btn.querySelector(".picker-check");
-            if (chk) chk.textContent = pickerState.selected.has(uri) ? "✓" : "";
-            const pill = btn.querySelector(".pill-badge");
-            if (pill) {
-              const s = pickerState.selected.has(uri);
-              pill.className = `pill-badge ${s ? "pill-ok" : "pill-neutral"}`;
-              pill.textContent = s ? "已选" : "选择";
-            }
-            updatePickerFooter();
+            syncPickerSelectionUI(uri);
           });
         });
       }
@@ -3055,6 +3330,7 @@
       /* ---- Diagnostics Center with Per-Warning Ignore Toggle ---- */
       function renderDiagnostics(state) {
         if (!state) return;
+        renderFileManagerSettings(state);
         const pol = state.conflictPolicy || "rename";
         const polMeta = CONFLICT_META.find(m => m.value === pol) || CONFLICT_META[0];
         const polBtn = $("mBtnConflictPolicy");
@@ -3140,6 +3416,19 @@
         } catch (_) {}
       };
 
+      window.__onRecommendedFiles = function (payload) {
+        try {
+          const data = typeof payload === "string" ? JSON.parse(payload) : payload;
+          if (!data || !pickerState.open || data.reqId !== pickerState.recReqSeq) return;
+          pickerState.recLoading = false;
+          pickerState.recItems = Array.isArray(data.items) ? data.items : [];
+          if (Array.isArray(data.scanDirs) && data.scanDirs.length) {
+            pickerState.recScanDirs = data.scanDirs;
+          }
+          renderPickerRecSlot();
+        } catch (_) {}
+      };
+
       window.__onStorageDir = function (payload) {
         try {
           const data = typeof payload === "string" ? JSON.parse(payload) : payload;
@@ -3150,8 +3439,8 @@
           pickerState.breadcrumbs = Array.isArray(data.breadcrumbs) ? data.breadcrumbs : [];
           pickerState.shortcuts = Array.isArray(data.shortcuts) ? data.shortcuts : [];
           pickerState.items = Array.isArray(data.items) ? data.items : [];
-          const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
-          $("mPickerNewFolderBtn").style.display = (isDirMode && pickerState.hasAllFilesAccess) ? "inline-flex" : "none";
+          const canNewFolder = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
+          $("mPickerNewFolderBtn").style.display = (canNewFolder && pickerState.hasAllFilesAccess) ? "inline-flex" : "none";
           renderFilePicker();
         } catch (_) {}
       };
@@ -3180,6 +3469,14 @@
               img.src = data.dataUrl;
               img.alt = "";
               rowIco.replaceWith(img);
+            }
+            const recIco = $("mPickerBody").querySelector(`[data-rec-thumb-uri="${safeUri}"]`);
+            if (recIco) {
+              const img = document.createElement("img");
+              img.className = "picker-rec-thumb";
+              img.src = data.dataUrl;
+              img.alt = "";
+              recIco.replaceWith(img);
             }
           }
           const ph = $("mview-transfer").querySelector(`[data-thumb-uri="${CSS.escape ? CSS.escape(data.uri) : data.uri.replace(/"/g, '\\"')}"]`);
@@ -3223,8 +3520,12 @@
           } else if (data.type === "allFilesPermissionResult") {
             const ok = Boolean(data.granted);
             if (currentState) currentState.hasAllFilesAccess = ok;
+            renderFileManagerSettings(currentState);
             if (ok) toast("已开启「所有文件访问」权限");
-            if (pickerState.open) loadPickerMedia();
+            if (pickerState.open) {
+              loadPickerMedia();
+              if (pickerState.mode === "send" || pickerState.mode === "shared") loadPickerRecommended();
+            }
           } else if (data.type === "storageFolderCreated" && data.relDir) {
             toast("文件夹已创建");
             if (pickerState.open && pickerState.tab === "storage") navigateStorageDir(data.relDir, "fwd");
@@ -3283,48 +3584,101 @@
         return false;
       };
 
-      /* ---- Bottom Sheet Drag-Down-to-Dismiss ---- */
+      /* ---- Bottom Sheet Broad Drag-Down-to-Dismiss (zero backdrop opacity flicker) ---- */
       function bindSheetDismiss(backdropId, onDismiss) {
         const backdrop = $(backdropId);
         if (!backdrop) return;
         const sheet = backdrop.querySelector(".m-sheet");
         if (!sheet) return;
-        const zones = sheet.querySelectorAll(".m-sheet-handle-zone, .m-sheet-head");
-        let dragging = false, sy = 0, st = 0, dy = 0;
+        let eligible = false, active = false, lock = "", sx = 0, sy = 0, st = 0, dy = 0;
+        let inTopZone = false, innerScroll = null, suppressClickUntil = 0;
+        const TOP_ZONE_PX = 104;
         const startDrag = (e) => {
           if (!backdrop.classList.contains("show") || e.touches.length !== 1) return;
-          if (e.target && e.target.closest && e.target.closest("button, input, a")) return;
-          dragging = true;
-          sy = e.touches[0].clientY;
+          const target = e.target;
+          if (target && target.closest && target.closest("input, select, textarea, [contenteditable='true']")) {
+            eligible = false;
+            return;
+          }
+          const t = e.touches[0];
+          const rect = sheet.getBoundingClientRect();
+          inTopZone = Boolean(
+            (target && target.closest && target.closest(".m-sheet-handle-zone, .m-sheet-head, #mPickerTabs, #mPickerStorageBar, .picker-search-row, #mActionSheetDesc")) ||
+            (t.clientY - rect.top) <= TOP_ZONE_PX
+          );
+          innerScroll = (target && target.closest) ? target.closest(".picker-body, #mShareList") : null;
+          const canScrollPull = innerScroll ? (innerScroll.scrollTop <= 1) : (sheet.scrollTop <= 1);
+          eligible = inTopZone || canScrollPull;
+          if (!eligible) return;
+          sx = t.clientX;
+          sy = t.clientY;
           st = Date.now();
           dy = 0;
-          sheet.classList.add("is-dragging-sheet");
+          lock = "";
+          active = false;
         };
         const moveDrag = (e) => {
-          if (!dragging) return;
-          const next = e.touches[0].clientY - sy;
-          dy = next > 0 ? next : next * 0.18;
-          if (next > 0 && e.cancelable) e.preventDefault();
-          sheet.style.transform = `translate3d(0, ${Math.max(-18, dy)}px, 0) scale(${dy > 0 ? Math.max(0.96, 1 - dy / 2200) : 1})`;
-        };
-        const endDrag = () => {
-          if (!dragging) return;
-          dragging = false;
-          sheet.classList.remove("is-dragging-sheet");
-          const dt = Math.max(1, Date.now() - st);
-          const velocity = dy / dt;
-          sheet.style.transform = "";
-          if (dy > 80 || velocity > 0.45) {
-            if (typeof onDismiss === "function") onDismiss();
-            else backdrop.classList.remove("show");
+          if (!eligible || lock === "native" || !e.touches.length) return;
+          const t = e.touches[0];
+          const dx = t.clientX - sx;
+          const rawY = t.clientY - sy;
+          const absX = Math.abs(dx);
+          const absY = Math.abs(rawY);
+          if (!lock) {
+            if (absX < 6 && absY < 6) return;
+            if (absX > absY * 1.1) {
+              lock = "native";
+              return;
+            }
+            if (rawY < 0) {
+              lock = "native";
+              return;
+            }
+            const atTop = innerScroll ? (innerScroll.scrollTop <= 1) : (sheet.scrollTop <= 1);
+            if (!inTopZone && !atTop) {
+              lock = "native";
+              return;
+            }
+            lock = "y-dismiss";
+            active = true;
+            sheet.classList.add("is-dragging-sheet");
+          }
+          if (lock === "y-dismiss") {
+            dy = rawY > 0 ? rawY : rawY * 0.16;
+            if (rawY > 0 && e.cancelable) e.preventDefault();
+            sheet.style.transform = `translate3d(0, ${Math.max(-14, dy)}px, 0)`;
+            const ratio = Math.max(0, Math.min(1, 1 - dy / 420));
+            backdrop.style.backgroundColor = `rgba(8, 16, 28, ${(0.44 * ratio).toFixed(3)})`;
           }
         };
-        zones.forEach(z => {
-          z.addEventListener("touchstart", startDrag, { passive: true });
-          z.addEventListener("touchmove", moveDrag, { passive: false });
-          z.addEventListener("touchend", endDrag, { passive: true });
-          z.addEventListener("touchcancel", endDrag, { passive: true });
-        });
+        const endDrag = () => {
+          if (active) {
+            sheet.classList.remove("is-dragging-sheet");
+            const dt = Math.max(1, Date.now() - st);
+            const velocity = dy / dt;
+            if (dy >= 10) suppressClickUntil = Date.now() + 260;
+            sheet.style.transform = "";
+            backdrop.style.backgroundColor = "";
+            if (dy > 72 || velocity > 0.38) {
+              if (typeof onDismiss === "function") onDismiss();
+              else backdrop.classList.remove("show");
+            }
+          }
+          eligible = false;
+          active = false;
+          lock = "";
+          innerScroll = null;
+        };
+        sheet.addEventListener("touchstart", startDrag, { passive: true });
+        sheet.addEventListener("touchmove", moveDrag, { passive: false });
+        sheet.addEventListener("touchend", endDrag, { passive: true });
+        sheet.addEventListener("touchcancel", endDrag, { passive: true });
+        sheet.addEventListener("click", (e) => {
+          if (Date.now() < suppressClickUntil) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }, true);
       }
       bindSheetDismiss("mPeerSheet", () => $("mPeerSheet").classList.remove("show"));
       bindSheetDismiss("mActionSheet", closeActionSheet);
@@ -3374,8 +3728,12 @@
       $("mPickerSearch").addEventListener("input", (e) => {
         pickerState.query = e.target.value || "";
         clearTimeout(pickerState._searchT);
-        pickerState._searchT = setTimeout(loadPickerMedia, 180);
+        pickerState._searchT = setTimeout(() => {
+          loadPickerMedia();
+          if (pickerState.mode === "send" || pickerState.mode === "shared") loadPickerRecommended();
+        }, 180);
       });
+      $("mPickerSortBtn").addEventListener("click", openSortSheet);
       $("mBtnClosePrompt").addEventListener("click", closePromptModal);
       $("mBtnCancelPrompt").addEventListener("click", closePromptModal);
       $("mPromptModal").addEventListener("click", (e) => { if (e.target === $("mPromptModal")) closePromptModal(); });
@@ -3405,38 +3763,20 @@
         });
       });
 
-      $("mPickerSystemBtn").addEventListener("click", () => {
-        const mode = pickerState.mode;
-        if (mode === "send") {
-          openActionSheet({
-            title: "调用系统文件管理器 (SAF)",
-            desc: "当需要访问外部 SD 卡、云盘或其他应用文档时使用。",
-            options: [
-              {
-                label: "用系统文件管理器选择文件",
-                sub: "支持多选任意文档、压缩包、音视频",
-                onSelect: () => {
-                  closeFilePicker();
-                  if (bridge && typeof bridge.openSystemFilePicker === "function") bridge.openSystemFilePicker("send");
-                },
-              },
-              {
-                label: "用系统文件管理器选择文件夹",
-                sub: "递归发送整个文件夹并保留相对路径",
-                onSelect: () => {
-                  closeFilePicker();
-                  if (bridge && typeof bridge.openSystemFilePicker === "function") bridge.openSystemFilePicker("send-folder");
-                },
-              },
-            ],
-          });
-          return;
-        }
-        closeFilePicker();
-        if (bridge && typeof bridge.openSystemFilePicker === "function") bridge.openSystemFilePicker(mode);
-      });
       $("mPickerConfirmBtn").addEventListener("click", () => {
         const mode = pickerState.mode;
+        if (mode === "dir-scan") {
+          const relDir = pickerState.storageDir || "";
+          if (!relDir) { toast("请先进入一个具体文件夹，避免全盘扫描"); return; }
+          const curDirs = getScanDirsOf(currentState);
+          if (curDirs.length >= 6 && !curDirs.some(x => x.toLowerCase() === relDir.toLowerCase())) {
+            toast("最多保留 6 个推荐扫描目录，请先移除旧目录");
+            return;
+          }
+          closeFilePicker();
+          saveScanDirs([...curDirs, relDir]);
+          return;
+        }
         if (mode === "dir-receive" || mode === "dir-shared") {
           const relDir = pickerState.storageDir || "";
           closeFilePicker();
@@ -3457,6 +3797,8 @@
         } else {
           bridge.sendPickedItems(JSON.stringify(picked.map(x => ({
             uri: x.uri,
+            name: x.name || "",
+            size: Number(x.size) || 0,
             source: x.source,
             relPath: x.relPath,
             isDir: Boolean(x.isDir),
@@ -3510,7 +3852,7 @@
         if (lightboxItemId && bridge) bridge.openReceivedFile(lightboxItemId);
       });
 
-      $("mBtnAddFile").addEventListener("click", () => openFilePicker("send"));
+      $("mBtnAddFile").addEventListener("click", () => triggerFileAction("send"));
       $("mBtnSend").addEventListener("click", () => {
         const v = $("mMsgInput").value.trim();
         if (!v) return;
@@ -3573,10 +3915,10 @@
         else if (bridge && typeof bridge.refreshShared === "function") { bridge.refreshShared(); toast("已刷新本机共享箱"); }
         else if (bridge) { bridge.refreshPeers(); toast("已刷新本机共享箱"); }
       });
-      $("mBtnSharedAdd").addEventListener("click", () => openFilePicker("shared"));
-      $("mBtnPickSharedDir").addEventListener("click", () => openDirSheet("shared"));
+      $("mBtnSharedAdd").addEventListener("click", () => triggerFileAction("shared"));
+      $("mBtnPickSharedDir").addEventListener("click", () => triggerFileAction("dir-shared"));
       $("mBtnResetSharedDir").addEventListener("click", () => { if (bridge && typeof bridge.resetSharedDir === "function") bridge.resetSharedDir(); });
-      $("mBtnPickReceiveDir").addEventListener("click", () => openDirSheet("receive"));
+      $("mBtnPickReceiveDir").addEventListener("click", () => triggerFileAction("dir-receive"));
       $("mBtnResetReceiveDir").addEventListener("click", () => { if (bridge) bridge.resetReceiveDir(); });
 
       document.querySelectorAll("[data-mtheme]").forEach(btn => {
@@ -3607,7 +3949,17 @@
         $("mBlurVal").textContent = `${glassBlur}px`;
       });
 
-      $("mBtnUploadBg").addEventListener("click", () => openFilePicker("wallpaper"));
+      $("mBtnUploadBg").addEventListener("click", () => triggerFileAction("wallpaper"));
+      $("mFmModeSeg").querySelectorAll("[data-fmmode]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          setFileManagerMode(btn.dataset.fmmode);
+          toast(btn.dataset.fmmode === "system" ? "已切换默认使用系统原生文件管理器" : "已切换默认使用应用内文件管理器");
+        });
+      });
+      $("mBtnGrantAllFiles").addEventListener("click", () => {
+        if (bridge && typeof bridge.requestAllFilesAccess === "function") bridge.requestAllFilesAccess();
+      });
+      $("mBtnAddScanDir").addEventListener("click", () => openFilePicker("dir-scan"));
       $("mBgInput").addEventListener("change", (e) => {
         const f = e.target.files && e.target.files[0];
         if (!f) return;
@@ -3631,6 +3983,8 @@
 
       /* ---- Initial Boot ---- */
       applyThemeAndWp();
+      updatePickerSortButton();
+      renderFileManagerSettings(null);
       if (bridge && typeof bridge.getStateJson === "function") {
         try {
           const initial = JSON.parse(bridge.getStateJson());
