@@ -848,13 +848,13 @@ class LanDropEngine private constructor(private val app: Context) {
         executor.execute { refreshSharedCache() }
     }
 
-    fun importToShared(uris: List<Uri>, callback: (Int, String?) -> Unit) {
+    fun importToShared(uris: List<Uri>, allowManagedFs: Boolean = false, callback: (Int, String?) -> Unit) {
         executor.execute {
             var ok = 0
             var lastError: String? = null
             for (uri in uris) {
                 try {
-                    fileStore.importToShared(uri)
+                    fileStore.importToShared(uri, allowManagedFs = allowManagedFs)
                     ok++
                 } catch (e: Exception) {
                     lastError = e.message ?: "导入失败"
@@ -1344,6 +1344,13 @@ class LanDropEngine private constructor(private val app: Context) {
             }
             return buf
         }
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            RandomAccessFile(fileStore.resolveManagedPath(uri.path!!), "r").use { raf ->
+                raf.seek(offset)
+                raf.readFully(buf)
+            }
+            return buf
+        }
         val viaPfd = runCatching {
             resolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 FileInputStream(pfd.fileDescriptor).use { fis ->
@@ -1669,7 +1676,7 @@ class LanDropEngine private constructor(private val app: Context) {
             }
             ctrl.activeConn.set(conn)
             val input = if (temp != null) temp.inputStream()
-            else resolver.openInputStream(uri) ?: throw IOException("无法读取文件")
+            else fileStore.openInputStream(uri)
             var sent = 0L
             val speedTracker = SpeedTracker(0L)
             DigestInputStream(input, hash).use { ins ->
@@ -1738,6 +1745,7 @@ class LanDropEngine private constructor(private val app: Context) {
         peer: Peer,
         entries: List<Pair<Uri, String>>,
         allowInternalShared: Boolean = false,
+        allowManagedFs: Boolean = false,
     ) {
         if (entries.isEmpty()) return
         val epoch = generation
@@ -1749,7 +1757,7 @@ class LanDropEngine private constructor(private val app: Context) {
                 var temp: File? = null
                 val ctrl = TransferControl()
                 try {
-                    if (!allowInternalShared) fileStore.requireExternalDocument(uri)
+                    fileStore.requireReadableUri(uri, allowManagedFs = allowManagedFs, allowInternalShared = allowInternalShared)
                     val cleanHint = relHint.replace('\\', '/').trimStart('/')
                     name = if (cleanHint.contains('/')) {
                         fileStore.safeName(cleanHint.substringAfterLast('/'))
@@ -1768,7 +1776,7 @@ class LanDropEngine private constructor(private val app: Context) {
                     )
                     activeTransfers[item.id] = ctrl
                     if (total < 0) temp = File(app.cacheDir, "upload_${UUID.randomUUID()}")
-                    val inp = resolver.openInputStream(uri) ?: throw IOException("无法读取文件")
+                    val inp = fileStore.openInputStream(uri)
                     var measured = 0L
                     DigestInputStream(inp, hash).use { stream ->
                         temp?.outputStream().use { cache ->

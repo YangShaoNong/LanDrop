@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -51,7 +52,7 @@ class MainActivity : AppCompatActivity() {
     private val appVersion: String by lazy {
         runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.3-beta11"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.3-beta12"
     }
 
     private lateinit var engine: LanDropEngine
@@ -194,6 +195,22 @@ class MainActivity : AppCompatActivity() {
         val partial = mediaBrowser.isPartialMediaAccess()
         logDiag("媒体权限状态：granted=$granted, partial=$partial")
         emitEvent("mediaPermissionResult", "", mapOf("granted" to granted, "partial" to partial))
+    }
+
+    private val allFilesAccessLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val granted = engine.fileStore.hasAllFilesAccess()
+        logDiag("所有文件访问权限：granted=$granted")
+        if (granted) engine.refreshSharedAsync()
+        emitEvent("allFilesPermissionResult", "", mapOf("granted" to granted))
+        pushStateToWeb()
+    }
+
+    private val legacyStoragePermLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val granted = engine.fileStore.hasAllFilesAccess()
+        logDiag("存储读写权限(API 29)：granted=$granted")
+        if (granted) engine.refreshSharedAsync()
+        emitEvent("allFilesPermissionResult", "", mapOf("granted" to granted))
+        pushStateToWeb()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -513,6 +530,7 @@ class MainActivity : AppCompatActivity() {
             .put("hasCustomReceiveDir", engine.fileStore.hasCustomReceiveDir())
             .put("sharedDirLabel", engine.fileStore.sharedDirLabel())
             .put("hasCustomSharedDir", engine.fileStore.hasCustomSharedDir())
+            .put("hasAllFilesAccess", engine.fileStore.hasAllFilesAccess())
             .put("conflictPolicy", engine.conflictPolicy())
             .put("peers", peersArr)
             .put("trusted", trustedArr)
@@ -593,6 +611,21 @@ class MainActivity : AppCompatActivity() {
                     else "未授予通知权限，切到后台时系统可能更快冻结传输服务"
                 )
                 .put("fix", if (notifGranted) "" else "可在系统设置中开启 LanDrop 通知权限；若仅前台使用可忽略此提醒。")
+        )
+
+        // 4b. In-app All-Files Access status (informational only, never turns badge yellow)
+        val allFilesGranted = engine.fileStore.hasAllFilesAccess()
+        checks.put(
+            JSONObject()
+                .put("id", "all_files_access")
+                .put("title", "应用内文件管理权限")
+                .put("status", "ok")
+                .put(
+                    "detail",
+                    if (allFilesGranted) "已授予「所有文件访问」权限，可在应用内统一浏览并选择任意文件/目录"
+                    else "当前使用媒体库与系统 SAF 兜底模式；授权「所有文件访问」后可获得完整应用内文件管理体验"
+                )
+                .put("fix", "")
         )
 
         // 5. Cross-network (HTTPS Tunnel / Virtual LAN)
@@ -852,6 +885,115 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun hasAllFilesAccess(): Boolean = engine.fileStore.hasAllFilesAccess()
+
+        @JavascriptInterface
+        fun requestAllFilesAccess() {
+            runOnUiThread {
+                if (engine.fileStore.hasAllFilesAccess()) {
+                    emitEvent("allFilesPermissionResult", "", mapOf("granted" to true))
+                    pushStateToWeb()
+                    return@runOnUiThread
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val launched = runCatching {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName"),
+                        )
+                        allFilesAccessLauncher.launch(intent)
+                        true
+                    }.getOrDefault(false)
+                    if (!launched) {
+                        runCatching {
+                            allFilesAccessLauncher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        }.onFailure {
+                            emitEvent("toast", "无法打开系统文件权限页，请使用「系统文件」兜底")
+                        }
+                    }
+                } else {
+                    runCatching {
+                        legacyStoragePermLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_EXTERNAL_STORAGE,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                            )
+                        )
+                    }.onFailure {
+                        emitEvent("toast", "无法请求存储权限，请使用「系统文件」兜底")
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun listStorageDir(relDir: String, query: String, mode: String, reqId: Int) {
+            mediaPool.execute {
+                val dirsOnly = mode == "dir-receive" || mode == "dir-shared"
+                val imagesOnly = mode == "wallpaper"
+                val payload = mediaBrowser.listDirectory(
+                    relDir = relDir,
+                    query = query,
+                    dirsOnly = dirsOnly,
+                    imagesOnly = imagesOnly,
+                    limit = 200,
+                )
+                payload.put("reqId", reqId)
+                val json = payload.toString()
+                runOnUiThread {
+                    if (pageLoaded && !isFinishing && !isDestroyed) {
+                        webView.evaluateJavascript("window.__onStorageDir && window.__onStorageDir(${JSONObject.quote(json)})", null)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun createStorageFolder(parentRel: String, name: String) {
+            mediaPool.execute {
+                runCatching { mediaBrowser.createFolder(parentRel, name) }
+                    .onSuccess { newRel ->
+                        logDiag("已在内部存储新建文件夹：$newRel")
+                        emitEvent("storageFolderCreated", "", mapOf("relDir" to newRel))
+                    }
+                    .onFailure { err ->
+                        emitEvent("toast", friendly(err))
+                    }
+            }
+        }
+
+        @JavascriptInterface
+        fun setCustomReceivePath(relDir: String) {
+            runOnUiThread {
+                runCatching { engine.fileStore.setCustomReceivePath(relDir) }
+                    .onSuccess { label ->
+                        logDiag("接收目录已变更为(应用内)：$label")
+                        emitEvent("toast", "接收位置已改为 $label")
+                        pushStateToWeb()
+                    }
+                    .onFailure { err ->
+                        emitEvent("toast", friendly(err))
+                    }
+            }
+        }
+
+        @JavascriptInterface
+        fun setCustomSharedPath(relDir: String) {
+            runOnUiThread {
+                runCatching { engine.fileStore.setCustomSharedPath(relDir) }
+                    .onSuccess { label ->
+                        logDiag("共享箱目录已变更为(应用内)：$label")
+                        emitEvent("toast", "共享箱位置已改为 $label")
+                        engine.refreshSharedAsync()
+                        pushStateToWeb()
+                    }
+                    .onFailure { err ->
+                        emitEvent("toast", friendly(err))
+                    }
+            }
+        }
+
+        @JavascriptInterface
         fun sendPickedItems(itemsJson: String) {
             runOnUiThread {
                 val target = engine.selectedPeer()
@@ -862,32 +1004,68 @@ class MainActivity : AppCompatActivity() {
                 val arr = runCatching { JSONArray(itemsJson) }.getOrNull() ?: return@runOnUiThread
                 val sharedPaths = ArrayList<String>()
                 val externalEntries = ArrayList<Pair<Uri, String>>()
+                val managedFiles = ArrayList<Pair<Uri, String>>()
+                val managedDirs = ArrayList<String>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val src = o.optString("source", "")
                     val uriStr = o.optString("uri", "")
                     val rel = o.optString("relPath", "")
+                    val isDir = o.optBoolean("isDir", false)
                     if (src == "shared" || uriStr.startsWith("shared:")) {
                         val p = rel.ifBlank { uriStr.removePrefix("shared:") }
                         if (p.isNotBlank()) sharedPaths.add(p)
+                    } else if (src == "fs" && isDir) {
+                        if (rel.isNotBlank()) managedDirs.add(rel)
+                    } else if (src == "fs" || uriStr.startsWith("file://")) {
+                        val u = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
+                        val fileName = rel.substringAfterLast('/').ifBlank { engine.fileStore.displayName(u) }
+                        managedFiles.add(u to fileName)
                     } else if (uriStr.isNotBlank()) {
                         val u = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
                         externalEntries.add(u to rel)
                     }
                 }
-                if (sharedPaths.isEmpty() && externalEntries.isEmpty()) return@runOnUiThread
-                withMutualTrust(target) {
-                    var totalSent = 0
-                    if (externalEntries.isNotEmpty()) {
-                        engine.sendFilesWithRelPaths(target, externalEntries, allowInternalShared = false)
-                        totalSent += externalEntries.size
+                if (sharedPaths.isEmpty() && externalEntries.isEmpty() && managedFiles.isEmpty() && managedDirs.isEmpty()) {
+                    return@runOnUiThread
+                }
+                val dispatch = { expandedDirEntries: List<Pair<Uri, String>> ->
+                    val allManaged = ArrayList<Pair<Uri, String>>(managedFiles.size + expandedDirEntries.size)
+                    allManaged.addAll(managedFiles)
+                    allManaged.addAll(expandedDirEntries)
+                    if (sharedPaths.isEmpty() && externalEntries.isEmpty() && allManaged.isEmpty()) {
+                        emitEvent("toast", "所选文件夹为空或无法读取")
+                    } else {
+                        withMutualTrust(target) {
+                            var totalSent = 0
+                            if (externalEntries.isNotEmpty()) {
+                                engine.sendFilesWithRelPaths(target, externalEntries, allowInternalShared = false, allowManagedFs = false)
+                                totalSent += externalEntries.size
+                            }
+                            if (allManaged.isNotEmpty()) {
+                                engine.sendFilesWithRelPaths(target, allManaged, allowInternalShared = false, allowManagedFs = true)
+                                totalSent += allManaged.size
+                            }
+                            if (sharedPaths.isNotEmpty()) {
+                                totalSent += engine.sendSharedFilesToPeer(target, sharedPaths)
+                            }
+                            if (totalSent > 0) {
+                                emitEvent("toast", "开始发送 $totalSent 个文件给 ${target.deviceName}")
+                                pushStateToWeb()
+                            }
+                        }
                     }
-                    if (sharedPaths.isNotEmpty()) {
-                        totalSent += engine.sendSharedFilesToPeer(target, sharedPaths)
-                    }
-                    if (totalSent > 0) {
-                        emitEvent("toast", "开始发送 $totalSent 个文件给 ${target.deviceName}")
-                        pushStateToWeb()
+                }
+                if (managedDirs.isEmpty()) {
+                    dispatch(emptyList())
+                } else {
+                    emitEvent("toast", "正在扫描所选文件夹…")
+                    mediaPool.execute {
+                        val expanded = ArrayList<Pair<Uri, String>>()
+                        for (dirRel in managedDirs) {
+                            expanded.addAll(mediaBrowser.collectFsFolderEntries(dirRel))
+                        }
+                        runOnUiThread { dispatch(expanded) }
                     }
                 }
             }
@@ -897,15 +1075,19 @@ class MainActivity : AppCompatActivity() {
         fun importPickedToShared(urisJson: String) {
             val arr = runCatching { JSONArray(urisJson) }.getOrNull() ?: return
             val uris = ArrayList<Uri>()
+            var hasFileUri = false
             for (i in 0 until arr.length()) {
                 val s = arr.optString(i, "")
                 if (s.isNotBlank() && !s.startsWith("shared:")) {
-                    runCatching { Uri.parse(s) }.getOrNull()?.let { uris.add(it) }
+                    runCatching { Uri.parse(s) }.getOrNull()?.let {
+                        if (it.scheme == "file") hasFileUri = true
+                        uris.add(it)
+                    }
                 }
             }
             if (uris.isEmpty()) return
             emitEvent("toast", "正在加入共享箱…")
-            engine.importToShared(uris) { count, error ->
+            engine.importToShared(uris, allowManagedFs = hasFileUri) { count, error ->
                 runOnUiThread {
                     val msg = if (error != null) "已加入 $count 个，部分失败：$error" else "已加入共享箱：$count 个文件"
                     logDiag("共享箱导入：$msg")
@@ -927,6 +1109,9 @@ class MainActivity : AppCompatActivity() {
                 when (mode) {
                     "shared" -> sharedImportLauncher.launch(arrayOf("*/*"))
                     "wallpaper" -> wallpaperPickerLauncher.launch("image/*")
+                    "send-folder" -> pickFolderToSend()
+                    "dir-receive" -> receiveDirPickerLauncher.launch(null)
+                    "dir-shared" -> sharedDirPickerLauncher.launch(null)
                     else -> pickFilesToSend()
                 }
             }

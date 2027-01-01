@@ -15,9 +15,11 @@ import android.util.Base64
 import android.util.LruCache
 import android.util.Size
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 
 data class LocalMediaItem(
@@ -54,6 +56,8 @@ class MediaBrowser(
 ) {
     private val resolver = context.contentResolver
     private val thumbCache = LruCache<String, String>(64)
+
+    fun hasAllFilesAccess(): Boolean = fileStore.hasAllFilesAccess()
 
     fun hasMediaPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= 33) {
@@ -201,7 +205,213 @@ class MediaBrowser(
         }
     }
 
+    fun listDirectory(
+        relDir: String,
+        query: String = "",
+        dirsOnly: Boolean = false,
+        imagesOnly: Boolean = false,
+        limit: Int = 200,
+    ): JSONObject {
+        val granted = hasAllFilesAccess()
+        val res = JSONObject()
+            .put("hasAllFilesAccess", granted)
+            .put("relDir", "")
+            .put("breadcrumbs", JSONArray())
+            .put("shortcuts", JSONArray())
+            .put("items", JSONArray())
+        if (!granted) return res
+
+        val root = fileStore.externalStorageRoot()
+        val target = runCatching { fileStore.resolveManagedPath(relDir, forbidAndroidData = true) }
+            .getOrElse { root }
+            .let { if (it.isDirectory) it else root }
+        val currentRel = fileStore.relativeToStorage(target)
+        res.put("relDir", currentRel)
+
+        val crumbs = JSONArray()
+        crumbs.put(JSONObject().put("label", "内部存储").put("path", ""))
+        if (currentRel.isNotEmpty()) {
+            var acc = ""
+            for (seg in currentRel.split('/').filter { it.isNotBlank() }) {
+                acc = if (acc.isEmpty()) seg else "$acc/$seg"
+                crumbs.put(JSONObject().put("label", seg).put("path", acc))
+            }
+        }
+        res.put("breadcrumbs", crumbs)
+
+        val shortcuts = JSONArray()
+        val shortcutDefs = listOf(
+            "" to "内部存储",
+            "Download" to "Download",
+            "Documents" to "Documents",
+            "DCIM" to "DCIM",
+            "Pictures" to "Pictures",
+            "Movies" to "Movies",
+            "Music" to "Music",
+        )
+        for ((p, label) in shortcutDefs) {
+            val f = if (p.isEmpty()) root else File(root, p)
+            if (f.isDirectory) {
+                shortcuts.put(JSONObject().put("label", label).put("path", p))
+            }
+        }
+        res.put("shortcuts", shortcuts)
+
+        val q = query.trim().lowercase(Locale.ROOT)
+        val children = runCatching { target.listFiles() }.getOrNull().orEmpty()
+        val dirs = ArrayList<File>()
+        val files = ArrayList<File>()
+        for (f in children) {
+            val name = f.name
+            if (name.startsWith(".")) continue
+            if (q.isNotEmpty() && !name.lowercase(Locale.ROOT).contains(q)) continue
+            if (f.isDirectory) {
+                if (fileStore.isRestrictedAndroidPath(f)) continue
+                dirs.add(f)
+            } else if (!dirsOnly && f.isFile) {
+                val kind = guessKind(name, "")
+                if (imagesOnly && kind != "image") continue
+                files.add(f)
+            }
+        }
+        dirs.sortBy { it.name.lowercase(Locale.ROOT) }
+        files.sortByDescending { it.lastModified() }
+
+        val items = JSONArray()
+        for (d in dirs) {
+            if (items.length() >= limit) break
+            val dRel = fileStore.relativeToStorage(d)
+            val childCount = runCatching {
+                d.list { _, n -> !n.startsWith(".") }?.size ?: 0
+            }.getOrDefault(0)
+            items.put(
+                JSONObject()
+                    .put("id", "dir:$dRel")
+                    .put("uri", Uri.fromFile(d).toString())
+                    .put("name", d.name)
+                    .put("relPath", dRel)
+                    .put("isDir", true)
+                    .put("kind", "folder")
+                    .put("size", 0L)
+                    .put("sizeText", "$childCount 项")
+                    .put("childCount", childCount)
+                    .put("mtime", d.lastModified())
+                    .put("mime", "")
+                    .put("source", "fs")
+            )
+        }
+        for (f in files) {
+            if (items.length() >= limit) break
+            val fRel = fileStore.relativeToStorage(f)
+            val kind = guessKind(f.name, "")
+            val sz = f.length().coerceAtLeast(0L)
+            items.put(
+                JSONObject()
+                    .put("id", "fs:$fRel")
+                    .put("uri", Uri.fromFile(f).toString())
+                    .put("name", f.name)
+                    .put("relPath", fRel)
+                    .put("isDir", false)
+                    .put("kind", kind)
+                    .put("size", sz)
+                    .put("sizeText", formatSize(sz))
+                    .put("childCount", 0)
+                    .put("mtime", f.lastModified())
+                    .put("mime", guessMime(f.name))
+                    .put("source", "fs")
+            )
+        }
+        res.put("items", items)
+        return res
+    }
+
+    fun collectFsFolderEntries(relDir: String, maxFiles: Int = 300, maxDepth: Int = 12): List<Pair<Uri, String>> {
+        if (!hasAllFilesAccess()) return emptyList()
+        val rootDir = runCatching { fileStore.resolveManagedPath(relDir, forbidAndroidData = true) }
+            .getOrNull()?.takeIf { it.isDirectory } ?: return emptyList()
+        val rootName = fileStore.safeName(rootDir.name).ifBlank { "folder" }
+        val result = ArrayList<Pair<Uri, String>>()
+
+        fun walk(dir: File, prefix: String, depth: Int) {
+            if (depth > maxDepth || result.size >= maxFiles) return
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+            for (child in children) {
+                if (result.size >= maxFiles) break
+                val name = child.name
+                if (name.startsWith(".")) continue
+                val canonical = runCatching { child.canonicalFile }.getOrNull() ?: continue
+                if (canonical.path != child.absolutePath) continue
+                val rel = "$prefix/${fileStore.safeName(name)}"
+                if (child.isDirectory) {
+                    if (!fileStore.isRestrictedAndroidPath(canonical)) {
+                        walk(canonical, rel, depth + 1)
+                    }
+                } else if (child.isFile && child.canRead()) {
+                    result.add(Uri.fromFile(canonical) to rel)
+                }
+            }
+        }
+        walk(rootDir, rootName, 0)
+        return result
+    }
+
+    fun createFolder(parentRel: String, rawName: String): String {
+        if (!hasAllFilesAccess()) throw IOException("请先授予「所有文件访问」权限")
+        val cleanName = fileStore.safeName(rawName.trim())
+        if (cleanName.isBlank() || cleanName == "." || cleanName == ".." || cleanName == "file") {
+            if (rawName.trim().isBlank()) throw IOException("请输入文件夹名称")
+        }
+        val parent = fileStore.resolveManagedPath(parentRel, forbidAndroidData = true)
+        if (!parent.isDirectory || !parent.canWrite()) {
+            throw IOException("当前目录不可写，无法新建文件夹")
+        }
+        val target = File(parent, cleanName).canonicalFile
+        if (!target.path.startsWith(parent.canonicalPath + File.separator)) {
+            throw IOException("文件夹名称无效")
+        }
+        if (target.exists()) {
+            if (target.isDirectory) return fileStore.relativeToStorage(target)
+            throw IOException("已存在同名文件")
+        }
+        if (!target.mkdirs()) throw IOException("创建文件夹失败")
+        return fileStore.relativeToStorage(target)
+    }
+
     private fun listDownloads(query: String, limit: Int): List<LocalMediaItem> {
+        if (hasAllFilesAccess()) {
+            val root = fileStore.externalStorageRoot()
+            val scanDirs = listOf(File(root, "Download"), File(root, "Documents")).filter { it.isDirectory }
+            val found = ArrayList<File>()
+            for (base in scanDirs) {
+                runCatching {
+                    for (f in base.walkTopDown().maxDepth(2).onEnter {
+                        !it.name.startsWith(".") && it.canonicalFile == it && !fileStore.isRestrictedAndroidPath(it)
+                    }) {
+                        if (!f.isFile || f.name.startsWith(".")) continue
+                        if (query.isNotEmpty() && !f.name.lowercase(Locale.ROOT).contains(query)) continue
+                        found.add(f)
+                        if (found.size >= limit * 2) break
+                    }
+                }
+            }
+            found.sortByDescending { it.lastModified() }
+            if (found.isNotEmpty()) {
+                return found.take(limit).map { f ->
+                    val rel = fileStore.relativeToStorage(f)
+                    LocalMediaItem(
+                        id = "fs:$rel",
+                        uri = Uri.fromFile(f).toString(),
+                        name = f.name,
+                        relPath = rel,
+                        kind = guessKind(f.name, ""),
+                        size = f.length().coerceAtLeast(0L),
+                        mtime = f.lastModified(),
+                        mime = guessMime(f.name),
+                        source = "fs",
+                    )
+                }
+            }
+        }
         val out = ArrayList<LocalMediaItem>()
         val proj = arrayOf(
             MediaStore.MediaColumns._ID,
@@ -318,7 +528,7 @@ class MediaBrowser(
         if (uriStr.startsWith("shared:")) {
             val rel = uriStr.removePrefix("shared:")
             val entry = fileStore.findSharedEntry(rel) ?: return null
-            if (entry.file != null) return decodeFileSampled(entry.file, maxPx)
+            if (entry.file != null) return decodeFileSampled(entry.file, maxPx, allowVideoFrame)
             if (entry.uri != null) return decodeUriSampled(entry.uri, maxPx, allowVideoFrame)
             return null
         }
@@ -326,7 +536,7 @@ class MediaBrowser(
             val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
             if (uri != null) {
                 if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                    return decodeFileSampled(File(uri.path!!), maxPx)
+                    return decodeFileSampled(File(uri.path!!), maxPx, allowVideoFrame)
                 }
                 if (uri.scheme == "content") {
                     val b = decodeUriSampled(uri, maxPx, allowVideoFrame)
@@ -336,7 +546,7 @@ class MediaBrowser(
         }
         if (savedPath.isNotBlank()) {
             val f = File(savedPath)
-            if (f.isFile && f.canRead()) return decodeFileSampled(f, maxPx)
+            if (f.isFile && f.canRead()) return decodeFileSampled(f, maxPx, allowVideoFrame)
         }
         return null
     }
@@ -372,7 +582,18 @@ class MediaBrowser(
         }.getOrNull()
     }
 
-    private fun decodeFileSampled(file: File, maxPx: Int): Bitmap? {
+    private fun decodeFileSampled(file: File, maxPx: Int, allowVideoFrame: Boolean = false): Bitmap? {
+        if (allowVideoFrame && guessKind(file.name, "") == "video") {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(file.absolutePath)
+                val frame = mmr.getFrameAtTime(0)
+                if (frame != null) return scaleDownIfNeeded(frame, maxPx)
+            } catch (_: Exception) {
+            } finally {
+                runCatching { mmr.release() }
+            }
+        }
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)

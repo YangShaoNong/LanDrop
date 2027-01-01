@@ -33,7 +33,8 @@
 - `3.0.3-alpha9` / `3.0.3-beta9`：修复 QR v7–v12 定位校正图（alignment pattern）被时序图跳过导致桌面端 `trycloudflare.com` 二维码无法扫出问题（放大桌面端二维码框至 200px，升级 Android 扫码器为 1080p + `TRY_HARDER` + `GlobalHistogramBinarizer` + 中心裁剪）；新增 1-RTT 快速隧道握手（`mode=fast` + 重放保护 + 时钟偏差 `409` 自动回退）、`/api/info` 预签 `challenge_nonce` 与 `X-LD-Next-Nonce` 随响应捎带复用；Android 端隧道全面启用 Keep-Alive 连接池、15s 连接/验证超时与 0-RTT 近期已验证 `probeTrust` 快速通道，彻底解决扫码无响应、连接慢与发消息「验证超时」。
 - `3.0.3-alpha10` / `3.0.3-beta10`：修复实机日志抓到的 4 个 HTTPS 隧道 Bug（过滤 `api.trycloudflare.com` 误匹配假二维码、TTL 扩至 180s 且 `/api/tunnel/poll` 自动重建掉线会话、Nonce TTL 扩至 90s 且 Android 改为 LIFO 取最新并移除响应体重复 `next_nonce`、允许无请求体 `GET` 携带 `Transfer-Encoding` 并强制关闭连接避免 `cloudflared` 触发 `400`）；同时完善虚拟局域网（方案 B）体验——macOS 与 Android 均自动识别 EasyTier/ZeroTier 私网子网（排除 `/30` Clash TUN 与 `198.18.0.0/15` Fake-IP），并将虚拟内网/手动设备探测与校验超时放宽至 5–6s。
 - `3.0.3-alpha11` / `3.0.3-beta11`：Android 端对齐桌面端 `3.0.3-beta1`/`beta2`（离线已信任设备常驻与固定/取消固定、按 `peerId` 严格隔离对话与未读角标、离线禁用输入、信任弹窗禁用/撤销/离线态）；三端同步升级富聊天与传输体验（文字气泡点击复制、图片缩略图与全屏液态玻璃灯箱预览、按设备清空对话、后台系统通知、Android 发文件夹与桌面端 `overwrite` 增量内容一致秒跳）；全面替换 Android 端 8 处原生二级菜单/对话框/文件管理器为统一液态玻璃组件（冲突策略菜单、内置相册/下载/共享箱选择器、目录选择菜单、对方未信任弹窗、系统分享接收设备抽屉、确认弹窗与图片灯箱）。
-- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha12` / `3.0.3-beta12`** 起算。
+- `3.0.3-alpha12` / `3.0.3-beta12`：Android 端接入「所有文件访问」权限（API 30+ `MANAGE_EXTERNAL_STORAGE` / API 29 `READ+WRITE_EXTERNAL_STORAGE`），内置完整液态玻璃文件与文件夹管理器（覆盖发文件/发整文件夹、导入共享箱、选择接收与共享箱目录、新建文件夹及选壁纸，`Download/` 直接扫描全部下载文件），同时处处保留一键回退系统原生 SAF 文件/目录选择器；全面升级二级菜单与弹窗动效系统（顺滑进退场曲线、顶部手势条下拉关闭、弹窗弹性缩放、灯箱放大、选项错峰入场、选择器玻璃滑块与目录进出方向过渡、按钮微缩按压反馈，完整支持 `prefers-reduced-motion`）。
+- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha13` / `3.0.3-beta13`** 起算。
 
 ## 2. 打包产物存放规范
 

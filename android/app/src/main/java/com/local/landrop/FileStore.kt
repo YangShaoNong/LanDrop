@@ -1,9 +1,11 @@
 package com.local.landrop
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -11,8 +13,10 @@ import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
@@ -28,8 +32,10 @@ class FileStore(private val context: Context) {
         const val RECEIVE_DIR = "Download/LanDrop"
         const val DEFAULT_SHARED_LABEL = "应用内默认共享箱"
         private const val PREF_RECEIVE_TREE = "receive_tree_uri"
+        private const val PREF_RECEIVE_PATH = "receive_dir_path"
         private const val PREF_RECEIVE_LABEL = "receive_tree_label"
         private const val PREF_SHARED_TREE = "shared_tree_uri"
+        private const val PREF_SHARED_PATH = "shared_dir_path"
         private const val PREF_SHARED_LABEL = "shared_tree_label"
         private const val TEMP_DOC_KEY = "pending_saf_"
         private val publishLock = Any()
@@ -121,6 +127,50 @@ class FileStore(private val context: Context) {
     private fun openOutput(uri: Uri) = resolver.openOutputStream(uri, "w")
         ?: throw IOException("无法打开接收文件的保存位置")
 
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            val read = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            val write = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            read && write
+        }
+    }
+
+    fun externalStorageRoot(): File = Environment.getExternalStorageDirectory().canonicalFile
+
+    fun isRestrictedAndroidPath(target: File): Boolean {
+        val root = externalStorageRoot()
+        val rel = runCatching { target.canonicalFile.relativeTo(root).invariantSeparatorsPath }.getOrNull() ?: return true
+        val lower = rel.lowercase(Locale.ROOT)
+        return lower == "android/data" || lower.startsWith("android/data/") ||
+            lower == "android/obb" || lower.startsWith("android/obb/")
+    }
+
+    fun resolveManagedPath(rawPath: String, forbidAndroidData: Boolean = false): File {
+        val root = externalStorageRoot()
+        val trimmed = rawPath.trim()
+        val candidate = when {
+            trimmed.isEmpty() || trimmed == "/" -> root
+            trimmed.startsWith("/") -> File(trimmed)
+            else -> File(root, trimmed.trimStart('/'))
+        }.canonicalFile
+        if (candidate.path != root.path && !candidate.path.startsWith(root.path + File.separator)) {
+            throw IOException("路径超出内部存储范围")
+        }
+        if (forbidAndroidData && isRestrictedAndroidPath(candidate)) {
+            throw IOException("系统限制直接访问 Android/data 或 Android/obb 目录")
+        }
+        return candidate
+    }
+
+    fun relativeToStorage(file: File): String {
+        val root = externalStorageRoot()
+        val canonical = file.canonicalFile
+        return if (canonical.path == root.path) ""
+        else canonical.relativeTo(root).invariantSeparatorsPath
+    }
+
     fun requireExternalDocument(uri: Uri) {
         val authority = uri.authority?.substringAfterLast('@')
         if (uri.scheme != "content" || authority.isNullOrBlank() ||
@@ -129,9 +179,37 @@ class FileStore(private val context: Context) {
         }
     }
 
+    fun requireReadableUri(uri: Uri, allowManagedFs: Boolean = false, allowInternalShared: Boolean = false) {
+        if (uri.scheme == "file") {
+            if (!allowManagedFs || !hasAllFilesAccess()) {
+                throw IOException("尚未授予「所有文件访问」权限")
+            }
+            val f = resolveManagedPath(uri.path.orEmpty())
+            if (!f.isFile || !f.canRead()) {
+                throw IOException("无法读取所选文件")
+            }
+            return
+        }
+        val authority = uri.authority?.substringAfterLast('@')
+        if (allowInternalShared && uri.scheme == "content" &&
+            authority.equals("${context.packageName}.files", ignoreCase = true)) {
+            return
+        }
+        requireExternalDocument(uri)
+    }
+
+    fun openInputStream(uri: Uri): InputStream {
+        if (uri.scheme == "file") {
+            val f = resolveManagedPath(uri.path.orEmpty())
+            return f.inputStream()
+        }
+        return resolver.openInputStream(uri) ?: throw IOException("无法读取文件")
+    }
+
     // ---------- editable receive folder ----------
     fun hasCustomReceiveDir(): Boolean =
-        !prefs.getString(PREF_RECEIVE_TREE, null).isNullOrBlank()
+        !prefs.getString(PREF_RECEIVE_TREE, null).isNullOrBlank() ||
+            !prefs.getString(PREF_RECEIVE_PATH, null).isNullOrBlank()
 
     /** Human-readable location shown only in the local UI. */
     fun receiveDirLabel(): String =
@@ -140,6 +218,40 @@ class FileStore(private val context: Context) {
 
     private fun customReceiveTree(): Uri? =
         prefs.getString(PREF_RECEIVE_TREE, null)?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+
+    private fun customReceivePathStr(): String? =
+        prefs.getString(PREF_RECEIVE_PATH, null)?.takeIf { it.isNotBlank() }
+
+    private fun customReceiveDirFile(): File? {
+        val raw = customReceivePathStr() ?: return null
+        if (!hasAllFilesAccess()) {
+            throw IOException("尚未授予「所有文件访问」权限，无法写入自定义目录，请重新授权或恢复默认")
+        }
+        return resolveManagedPath(raw, forbidAndroidData = true)
+    }
+
+    fun setCustomReceivePath(relOrAbsPath: String): String {
+        if (!hasAllFilesAccess()) {
+            throw IOException("请先授予「所有文件访问」权限")
+        }
+        val dir = resolveManagedPath(relOrAbsPath, forbidAndroidData = true)
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw IOException("无法创建所选文件夹，请重新选择")
+        }
+        if (!dir.isDirectory || !dir.canWrite()) {
+            throw IOException("所选文件夹不可写，请重新选择")
+        }
+        val rel = relativeToStorage(dir)
+        val label = if (rel.isEmpty()) "内部存储" else "内部存储/$rel"
+        val oldTree = prefs.getString(PREF_RECEIVE_TREE, null)
+        prefs.edit()
+            .remove(PREF_RECEIVE_TREE)
+            .putString(PREF_RECEIVE_PATH, dir.canonicalPath)
+            .putString(PREF_RECEIVE_LABEL, label)
+            .apply()
+        if (!oldTree.isNullOrBlank()) releaseTreePermissionIfUnused(oldTree)
+        return label
+    }
 
     /**
      * Saves a folder-tree URI returned by the system folder picker and keeps its
@@ -163,6 +275,7 @@ class FileStore(private val context: Context) {
         val label = describeTree(uri, treeId)
         val old = prefs.getString(PREF_RECEIVE_TREE, null)
         prefs.edit()
+            .remove(PREF_RECEIVE_PATH)
             .putString(PREF_RECEIVE_TREE, uri.toString())
             .putString(PREF_RECEIVE_LABEL, label)
             .apply()
@@ -172,7 +285,7 @@ class FileStore(private val context: Context) {
 
     fun resetCustomReceiveDir() {
         val old = prefs.getString(PREF_RECEIVE_TREE, null)
-        prefs.edit().remove(PREF_RECEIVE_TREE).remove(PREF_RECEIVE_LABEL).apply()
+        prefs.edit().remove(PREF_RECEIVE_TREE).remove(PREF_RECEIVE_PATH).remove(PREF_RECEIVE_LABEL).apply()
         if (!old.isNullOrBlank()) releaseTreePermissionIfUnused(old)
     }
 
@@ -259,6 +372,14 @@ class FileStore(private val context: Context) {
 
     fun existsInReceiveDir(relPath: String): Boolean {
         val (dirs, requestedName) = safeRelative(relPath, "file")
+        if (customReceivePathStr() != null) {
+            return runCatching {
+                val root = customReceiveDirFile() ?: return false
+                val dir = if (dirs.isEmpty()) root else File(root, dirs.joinToString("/")).canonicalFile
+                if (dir.path != root.path && !dir.path.startsWith(root.path + File.separator)) return false
+                File(dir, requestedName).exists()
+            }.getOrDefault(false)
+        }
         val treeUri = customReceiveTree()
         if (treeUri != null) {
             var parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
@@ -307,6 +428,33 @@ class FileStore(private val context: Context) {
         val policy = when (conflict) {
             "overwrite", "skip", "rename" -> conflict
             else -> "rename"
+        }
+        if (customReceivePathStr() != null) {
+            val root = customReceiveDirFile() ?: throw IOException("自定义接收目录不可用")
+            val dir = if (dirs.isEmpty()) root else File(root, dirs.joinToString("/")).canonicalFile
+            if (dir.path != root.path && !dir.path.startsWith(root.path + File.separator)) {
+                throw IOException("接收路径超出自定义目录")
+            }
+            if ((!dir.mkdirs() && !dir.isDirectory) || !dir.canWrite()) {
+                throw IOException("无法创建自定义接收子目录")
+            }
+            synchronized(publishLock) {
+                val direct = File(dir, requestedName)
+                if (policy == "skip" && direct.exists()) {
+                    return PublishResult(skipped = true, saved = Saved(requestedName, path = direct.absolutePath))
+                }
+                val dest = if (policy == "overwrite") {
+                    if (direct.exists()) direct.delete()
+                    direct
+                } else {
+                    val candidate = availableName(requestedName) { File(dir, it).exists() }
+                    File(dir, candidate)
+                }
+                stageFile.inputStream().use { ins ->
+                    dest.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) }
+                }
+                return PublishResult(skipped = false, saved = Saved(dest.name, path = dest.absolutePath))
+            }
         }
         val treeUri = customReceiveTree()
         if (treeUri != null) {
@@ -517,6 +665,9 @@ class FileStore(private val context: Context) {
 
     @android.annotation.SuppressLint("Range")
     fun displayName(uri: Uri): String {
+        if (uri.scheme == "file") {
+            return uri.path?.let { File(it).name }?.takeIf { it.isNotBlank() } ?: "file"
+        }
         runCatching {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst() && !c.isNull(0)) {
@@ -530,6 +681,10 @@ class FileStore(private val context: Context) {
 
     @android.annotation.SuppressLint("Range")
     fun sizeOf(uri: Uri): Long {
+        if (uri.scheme == "file") {
+            val f = uri.path?.let(::File)
+            return if (f != null && f.isFile) f.length() else -1L
+        }
         runCatching {
             resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
@@ -544,7 +699,7 @@ class FileStore(private val context: Context) {
     }
 
     fun mimeOfUri(uri: Uri, name: String): String =
-        mimeOf(name, resolver.getType(uri))
+        if (uri.scheme == "file") mimeOf(name, null) else mimeOf(name, resolver.getType(uri))
 
     /**
      * Creates the destination for an incoming upload. Returns a pending entry
@@ -554,6 +709,36 @@ class FileStore(private val context: Context) {
     @Synchronized fun createIncoming(relPath: String, mime: String?): IncomingTarget {
         val (dirs, requestedName) = safeRelative(relPath, "file")
         val mimeType = mimeOf(requestedName, mime)
+        if (customReceivePathStr() != null) {
+            val root = customReceiveDirFile() ?: throw IOException("自定义接收目录不可用")
+            val dir = if (dirs.isEmpty()) root else File(root, dirs.joinToString("/")).canonicalFile
+            if (dir.path != root.path && !dir.path.startsWith(root.path + File.separator)) {
+                throw IOException("接收路径超出自定义目录")
+            }
+            if ((!dir.mkdirs() && !dir.isDirectory) || !dir.canWrite()) {
+                throw IOException("无法创建自定义接收子目录")
+            }
+            val tmp = newStage(context.filesDir)
+            return IncomingTarget(
+                requestedName, mimeType,
+                writer = { tmp.outputStream() },
+                publish = {
+                    try {
+                        synchronized(publishLock) {
+                            val candidate = availableName(requestedName) { File(dir, it).exists() }
+                            val dest = File(dir, candidate)
+                            tmp.inputStream().use { ins ->
+                                dest.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) }
+                            }
+                            Saved(dest.name, path = dest.absolutePath)
+                        }
+                    } finally {
+                        tmp.delete()
+                    }
+                },
+                discard = { tmp.delete() },
+            )
+        }
         val treeUri = customReceiveTree()
         if (treeUri != null) return createIncomingInTree(treeUri, dirs, requestedName, mimeType)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -749,7 +934,8 @@ class FileStore(private val context: Context) {
     }
 
     fun hasCustomSharedDir(): Boolean =
-        !prefs.getString(PREF_SHARED_TREE, null).isNullOrBlank()
+        !prefs.getString(PREF_SHARED_TREE, null).isNullOrBlank() ||
+            !prefs.getString(PREF_SHARED_PATH, null).isNullOrBlank()
 
     fun sharedDirLabel(): String =
         if (hasCustomSharedDir()) prefs.getString(PREF_SHARED_LABEL, null)?.takeIf { it.isNotBlank() } ?: "自定义文件夹"
@@ -757,6 +943,35 @@ class FileStore(private val context: Context) {
 
     private fun customSharedTree(): Uri? =
         prefs.getString(PREF_SHARED_TREE, null)?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+
+    private fun customSharedPathStr(): String? =
+        prefs.getString(PREF_SHARED_PATH, null)?.takeIf { it.isNotBlank() }
+
+    private fun customSharedDirFileOrNull(): File? {
+        val raw = customSharedPathStr() ?: return null
+        if (!hasAllFilesAccess()) return null
+        return runCatching { resolveManagedPath(raw, forbidAndroidData = true) }.getOrNull()?.takeIf { it.isDirectory }
+    }
+
+    fun setCustomSharedPath(relOrAbsPath: String): String {
+        if (!hasAllFilesAccess()) {
+            throw IOException("请先授予「所有文件访问」权限")
+        }
+        val dir = resolveManagedPath(relOrAbsPath, forbidAndroidData = true)
+        if (!dir.isDirectory || !dir.canRead()) {
+            throw IOException("无法读取所选文件夹，请重新选择")
+        }
+        val rel = relativeToStorage(dir)
+        val label = if (rel.isEmpty()) "内部存储" else "内部存储/$rel"
+        val oldTree = prefs.getString(PREF_SHARED_TREE, null)
+        prefs.edit()
+            .remove(PREF_SHARED_TREE)
+            .putString(PREF_SHARED_PATH, dir.canonicalPath)
+            .putString(PREF_SHARED_LABEL, label)
+            .apply()
+        if (!oldTree.isNullOrBlank()) releaseTreePermissionIfUnused(oldTree)
+        return label
+    }
 
     fun setCustomSharedDir(uri: Uri): String {
         val treeId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()?.takeIf { it.isNotBlank() }
@@ -785,6 +1000,7 @@ class FileStore(private val context: Context) {
         val label = describeTree(uri, treeId)
         val old = prefs.getString(PREF_SHARED_TREE, null)
         prefs.edit()
+            .remove(PREF_SHARED_PATH)
             .putString(PREF_SHARED_TREE, uri.toString())
             .putString(PREF_SHARED_LABEL, label)
             .apply()
@@ -794,7 +1010,7 @@ class FileStore(private val context: Context) {
 
     fun resetCustomSharedDir() {
         val old = prefs.getString(PREF_SHARED_TREE, null)
-        prefs.edit().remove(PREF_SHARED_TREE).remove(PREF_SHARED_LABEL).apply()
+        prefs.edit().remove(PREF_SHARED_TREE).remove(PREF_SHARED_PATH).remove(PREF_SHARED_LABEL).apply()
         if (!old.isNullOrBlank()) releaseTreePermissionIfUnused(old)
     }
 
@@ -835,6 +1051,27 @@ class FileStore(private val context: Context) {
     }
 
     fun listShared(): List<SharedFile> {
+        if (customSharedPathStr() != null) {
+            val root = customSharedDirFileOrNull() ?: return emptyList()
+            val out = ArrayList<SharedFile>()
+            runCatching {
+                for (f in root.walkTopDown().maxDepth(4).onEnter {
+                    !it.name.startsWith(".") && it.canonicalFile == it && !isRestrictedAndroidPath(it)
+                }) {
+                    if (out.size >= 500) break
+                    if (f.isFile && !f.name.startsWith(".") &&
+                        !(f.name.startsWith("landrop-") && f.name.endsWith(".part")) &&
+                        f.canonicalFile == f
+                    ) {
+                        val rel = runCatching { f.canonicalFile.relativeTo(root).invariantSeparatorsPath }.getOrNull()
+                        if (!rel.isNullOrBlank()) {
+                            out += SharedFile(f.name, rel, f.length(), f.lastModified())
+                        }
+                    }
+                }
+            }
+            return out.sortedWith(compareByDescending<SharedFile> { it.mtime }.thenBy { it.name })
+        }
         val treeUri = customSharedTree()
         if (treeUri != null) {
             return runCatching {
@@ -877,6 +1114,12 @@ class FileStore(private val context: Context) {
         if (parts.isEmpty() || parts.size > 4 || parts.any { it.isBlank() || it == "." || it == ".." || '\u0000' in it }) {
             return null
         }
+        if (customSharedPathStr() != null) {
+            val root = customSharedDirFileOrNull() ?: return null
+            val candidate = runCatching { File(root, parts.joinToString("/")).canonicalFile }.getOrNull() ?: return null
+            if (candidate.path == root.path || !candidate.path.startsWith(root.path + File.separator)) return null
+            return candidate.takeIf { it.isFile }?.let { SharedEntry(it.name, file = it) }
+        }
         val treeUri = customSharedTree()
         if (treeUri == null) {
             return findShared(relPath)?.let { SharedEntry(it.name, file = it) }
@@ -906,6 +1149,10 @@ class FileStore(private val context: Context) {
     }
 
     fun deleteShared(relPath: String): Boolean = synchronized(publishLock) {
+        if (customSharedPathStr() != null) {
+            val f = findSharedEntry(relPath)?.file ?: return false
+            return runCatching { f.delete() }.getOrDefault(false)
+        }
         if (customSharedTree() != null) {
             val uri = findSharedEntry(relPath)?.uri ?: return false
             return runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
@@ -915,15 +1162,25 @@ class FileStore(private val context: Context) {
     }
 
     /** Copies a user-picked document into the shared box and returns its new listing entry. */
-    fun importToShared(uri: Uri): SharedFile {
-        requireExternalDocument(uri)
+    fun importToShared(uri: Uri, allowManagedFs: Boolean = false): SharedFile {
+        requireReadableUri(uri, allowManagedFs = allowManagedFs)
         val original = safeName(displayName(uri))
         val expected = sizeOf(uri)
         val tmp = newStage(context.filesDir)
         try {
-            val input = resolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
-            val copied = input.use { ins -> tmp.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) } }
+            val copied = openInputStream(uri).use { ins -> tmp.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) } }
             if (expected >= 0 && copied != expected) throw IOException("文件读取不完整，请重新导入")
+            if (customSharedPathStr() != null) {
+                val root = customSharedDirFileOrNull() ?: throw IOException("尚未授予「所有文件访问」权限，无法写入自定义共享箱")
+                if (!root.canWrite()) throw IOException("当前自定义共享箱目录不可写")
+                val f = synchronized(publishLock) {
+                    val candidate = availableName(original) { File(root, it).exists() }
+                    val dest = File(root, candidate)
+                    tmp.inputStream().use { ins -> dest.outputStream().use { outs -> ins.copyTo(outs, 128 * 1024) } }
+                    dest
+                }
+                return SharedFile(f.name, f.name, copied, f.lastModified())
+            }
             val treeUri = customSharedTree()
             if (treeUri != null) {
                 val res = publishStagedInTree(
