@@ -216,6 +216,7 @@ export class LanDropAPI {
     this.trusted = [];
     this.unpinnedPeers = new Set();
     this._peerMetaCache = new Map();
+    this.localPreviewUrls = new Map();
     this.messages = [];
     this.activeTransfers = [];
     this.sharedRoots = [];
@@ -245,7 +246,7 @@ export class LanDropAPI {
       device_name: "本机设备",
       ip: "127.0.0.1",
       port: 8765,
-      version: "3.0.3-beta10",
+      version: "3.0.3-beta11",
       download_dir: "~/Downloads/LanDrop",
       shared_dir: "~/Downloads/LanDrop/Shared",
       fingerprint: "",
@@ -786,27 +787,59 @@ export class LanDropAPI {
       timestamp: Number(m.timestamp || 0),
       time: fmtTime(m.timestamp),
     }));
-    const fileItems = (data.history || []).map(h => ({
-      id: `file-${h.id}`,
-      rawId: h.id,
-      peer_id: h.peer_id || "",
-      peerName: h.peer || "",
-      direction: h.direction === "sent" ? "sent" : "received",
-      type: "file",
-      filename: h.filename || h.rel_path || "file",
-      rel_path: h.rel_path || h.filename || "",
-      size: Number(h.size || 0),
-      receivedBytes: Number(h.size || 0),
-      status: "done",
-      skipped: Boolean(h.skipped),
-      speedMbps: Number(h.speed_mbps || 0),
-      etaSec: 0,
-      sha256: h.sha256 || "",
-      timestamp: Number(h.timestamp || 0),
-      time: fmtTime(h.timestamp),
-    }));
+    const fileItems = (data.history || []).map(h => {
+      const dir = h.direction === "sent" ? "sent" : "received";
+      const fname = h.filename || h.rel_path || "file";
+      const rel = h.rel_path || h.filename || "";
+      const isImg = /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(fname);
+      const previewUrl = isImg
+        ? (dir === "sent"
+            ? (this.localPreviewUrls.get(`${h.peer_id || ""}:${rel}`) || this.localPreviewUrls.get(`${h.peer_id || ""}:${fname}`) || "")
+            : `${this.baseUrl}/api/preview?id=${encodeURIComponent(h.id)}`)
+        : "";
+      return {
+        id: `file-${h.id}`,
+        rawId: h.id,
+        peer_id: h.peer_id || "",
+        peerName: h.peer || "",
+        direction: dir,
+        type: "file",
+        filename: fname,
+        rel_path: rel,
+        size: Number(h.size || 0),
+        receivedBytes: Number(h.size || 0),
+        status: "done",
+        skipped: Boolean(h.skipped),
+        speedMbps: Number(h.speed_mbps || 0),
+        etaSec: 0,
+        sha256: h.sha256 || "",
+        previewUrl,
+        timestamp: Number(h.timestamp || 0),
+        time: fmtTime(h.timestamp),
+      };
+    });
     this.messages = [...textItems, ...fileItems].sort((a, b) => a.timestamp - b.timestamp);
     return this.messages;
+  }
+
+  async clearPeerHistory(peerId) {
+    if (!peerId) return { ok: false };
+    const prefix = `${peerId}:`;
+    for (const [k, url] of Array.from(this.localPreviewUrls.entries())) {
+      if (k.startsWith(prefix)) {
+        try { URL.revokeObjectURL(url); } catch {}
+        this.localPreviewUrls.delete(k);
+      }
+    }
+    if (this.mockMode) {
+      this.messages = this.messages.filter(m => m.peer_id !== peerId);
+      return { ok: true };
+    }
+    const res = await this._json(`/api/history?peer_id=${encodeURIComponent(peerId)}`, undefined, {}, "DELETE");
+    this.messages = this.messages.filter(m => m.peer_id !== peerId);
+    this.activeTransfers = this.activeTransfers.filter(t => t.peer_id !== peerId || t.status === "uploading" || t.status === "paused");
+    await this.getHistory().catch(() => {});
+    return res;
   }
 
   buildOfflineDiagnostics(errMsg = "") {
@@ -1202,6 +1235,17 @@ export class LanDropAPI {
       throw new Error("请先核对并信任对方设备指纹");
     }
 
+    let previewUrl = existingTr?.previewUrl || "";
+    if (!previewUrl && file && (String(file.type || "").startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name))) {
+      try {
+        if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+          previewUrl = URL.createObjectURL(file);
+          this.localPreviewUrls.set(`${peer.device_id}:${cleanRel}`, previewUrl);
+          this.localPreviewUrls.set(`${peer.device_id}:${file.name}`, previewUrl);
+        }
+      } catch {}
+    }
+
     const tr = existingTr || {
       id: "up-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
       peer_id: peer.device_id,
@@ -1226,6 +1270,7 @@ export class LanDropAPI {
       cancelled: false,
       error: "",
       conflict,
+      previewUrl,
       time: fmtTime(),
       _isLive: true,
     };

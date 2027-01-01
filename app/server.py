@@ -109,10 +109,20 @@ class TransferState:
                 "messages": list(self.messages),
             }
 
-    def clear(self) -> None:
+    def clear(self, peer_id: str | None = None) -> None:
         with self._lock:
-            self.history.clear()
-            self.messages.clear()
+            if not peer_id:
+                self.history.clear()
+                self.messages.clear()
+                return
+            self.history = deque(
+                (item for item in self.history if item.get("peer_id") != peer_id),
+                maxlen=MAX_HISTORY,
+            )
+            self.messages = deque(
+                (item for item in self.messages if item.get("peer_id") != peer_id),
+                maxlen=MAX_MESSAGES,
+            )
 
 
 def _visible(path, directory=False):
@@ -593,6 +603,73 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/preview":
+            if not self._local():
+                self._reject("仅限本机管理界面", 403)
+                return
+            raw_id = (query.get("id", [""])[0] or "").strip()
+            try:
+                entry_id = int(raw_id)
+                if entry_id <= 0:
+                    raise ValueError("invalid id")
+            except ValueError:
+                self._send_json({"error": "Invalid id"}, 400)
+                return
+            entry = next(
+                (h for h in self.state.snapshot()["history"] if h.get("id") == entry_id),
+                None,
+            )
+            rel = str(entry.get("rel_path") or entry.get("filename") or "") if entry else ""
+            if not entry or entry.get("direction") == "sent" or not rel:
+                self._send_json({"error": "Preview not found"}, 404)
+                return
+            ext = Path(rel).suffix.lower()
+            allowed_img = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+                ".bmp": "image/bmp",
+                ".avif": "image/avif",
+            }
+            if ext not in allowed_img:
+                self._send_json({"error": "Unsupported preview type"}, 415)
+                return
+            from .storage import open_regular
+            started = False
+            try:
+                with open_regular(Path(self.state.config.download_dir), rel, shared=False) as f:
+                    size = os.fstat(f.fileno()).st_size
+                    if size > 25 * 1024 * 1024:
+                        self._send_json({"error": "Image too large to preview"}, 415)
+                        return
+                    ctype = mimetypes.guess_type(rel)[0] or allowed_img[ext]
+                    if ctype == "application/octet-stream":
+                        ctype = allowed_img[ext]
+                    started = True
+                    self.send_response(200)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    rem = size
+                    while rem:
+                        chunk = f.read(min(CHUNK_SIZE, rem))
+                        if not chunk:
+                            self.close_connection = True
+                            break
+                        self.wfile.write(chunk)
+                        rem -= len(chunk)
+            except (ValueError, OSError):
+                if not started:
+                    self._send_json({"error": "Preview not found"}, 404)
+                else:
+                    self.close_connection = True
+            return
+
         if path in ('/api/shared/download', '/api/received/download'):
             rel = query.get("path", [""])[0]
             if not rel:
@@ -969,8 +1046,10 @@ class LanDropRequestHandler(BaseHTTPRequestHandler):
         if not self._allow(path):
             return
         if path == "/api/history":
-            self.state.clear()
-            self._send_json({"ok": True})
+            query = urllib.parse.parse_qs(parsed.query)
+            peer_id = (query.get("peer_id", [""])[0] or "").strip() or None
+            self.state.clear(peer_id)
+            self._send_json({"ok": True, "peer_id": peer_id or ""})
             return
         if path == "/api/shared-roots":
             try:

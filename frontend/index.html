@@ -106,6 +106,7 @@
           </div>
           <a class="btn btn-secondary btn-sm" href="mobile.html" target="_blank" style="text-decoration:none">手机端预览</a>
           <button class="btn btn-secondary btn-sm" id="btnVerifyPeer">核对指纹</button>
+          <button class="btn btn-ghost btn-sm" id="btnClearChat" title="清空当前设备对话" disabled>清空</button>
           <button class="btn btn-secondary btn-sm" id="btnOpenDownloads">接收目录</button>
         </div>
       </header>
@@ -414,6 +415,35 @@
       <div class="fp-box" id="integrityDetail" style="font-size:12px"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
         <button class="btn btn-primary" id="btnOkIntegrity">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div class="modal-backdrop lightbox-backdrop" id="imgLightbox">
+    <div class="lightbox-inner">
+      <img class="lightbox-img" id="lightboxImg" alt="">
+      <div class="lightbox-bar">
+        <span class="lightbox-name" id="lightboxName"></span>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button class="btn btn-secondary btn-sm" id="btnLightboxReveal" style="display:none">定位文件</button>
+          <button class="btn btn-primary btn-sm" id="btnLightboxClose">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Confirm Modal -->
+  <div class="modal-backdrop" id="confirmModal">
+    <div class="modal-card">
+      <div class="panel-title" style="margin:0">
+        <span id="confirmTitle">确认操作</span>
+        <button class="icon-btn" id="btnCloseConfirm">✕</button>
+      </div>
+      <div style="font-size:13px;color:var(--text-secondary);line-height:1.55" id="confirmDesc"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button class="btn btn-secondary" id="btnCancelConfirm">取消</button>
+        <button class="btn btn-danger" id="btnOkConfirm">确认</button>
       </div>
     </div>
   </div>

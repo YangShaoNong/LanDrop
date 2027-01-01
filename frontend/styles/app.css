@@ -525,6 +525,19 @@ button { cursor: pointer; border: none; background: transparent; }
 }
 
 .bubble { padding: 11px 15px; user-select: text; word-break: break-word; font-size: 14px; line-height: 1.55; }
+.bubble[data-copy-text] { cursor: pointer; transition: opacity 120ms ease; }
+.bubble[data-copy-text]:active { opacity: 0.78; }
+.chat-img-thumb {
+  display: block;
+  width: 100%;
+  max-width: 240px;
+  max-height: 190px;
+  object-fit: cover;
+  border-radius: 12px;
+  cursor: zoom-in;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+}
 
 /* Flat File Card */
 .file-card {
@@ -854,6 +867,48 @@ button { cursor: pointer; border: none; background: transparent; }
   border-radius: var(--radius-sm);
   padding: 9px 12px;
   font-weight: 600;
+}
+
+/* Image Lightbox */
+.lightbox-backdrop {
+  z-index: 90;
+  background: rgba(6, 10, 18, 0.84);
+}
+.lightbox-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: min(92vw, 980px);
+  max-height: 92vh;
+}
+.lightbox-img {
+  max-width: min(92vw, 960px);
+  max-height: 80vh;
+  object-fit: contain;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.25);
+}
+.lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(20, 26, 36, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f4f7fb;
+}
+.lightbox-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 /* Toast */

@@ -103,6 +103,10 @@ class LanDropEngine private constructor(private val app: Context) {
     private val manualPeers: MutableSet<String> = Collections.synchronizedSet(
         LinkedHashSet(prefs.getStringSet("manual_peers", emptySet()) ?: emptySet())
     )
+    private val unpinnedPeers: MutableSet<String> = Collections.synchronizedSet(
+        LinkedHashSet(prefs.getStringSet("unpinned_peers", emptySet()) ?: emptySet())
+    )
+    @Volatile var appInForeground: Boolean = false
 
     @Volatile private var selectedId: String = prefs.getString("selected_peer", "") ?: ""
     @Volatile private var selectedUrl = prefs.getString("selected_url", "").orEmpty()
@@ -244,8 +248,16 @@ class LanDropEngine private constructor(private val app: Context) {
                         status = "done",
                     )
                 )
+                if (!appInForeground) {
+                    LanDropService.notifyReceived(app, "LanDrop · $peerName", text)
+                }
             },
-            onIncomingFileEvent = { item -> addItem(item) },
+            onIncomingFileEvent = { item ->
+                addItem(item)
+                if (!appInForeground && item.status == "done" && !item.skipped) {
+                    LanDropService.notifyReceived(app, "LanDrop · ${item.peer}", "已接收文件：${item.filename}")
+                }
+            },
             conflictPolicyProvider = { conflictPolicy() },
         )
         tunnel = TunnelClient(
@@ -268,8 +280,16 @@ class LanDropEngine private constructor(private val app: Context) {
                         status = "done",
                     )
                 )
+                if (!appInForeground) {
+                    LanDropService.notifyReceived(app, "LanDrop · $peerName", text)
+                }
             },
-            onIncomingFileEvent = { item -> addItem(item) },
+            onIncomingFileEvent = { item ->
+                addItem(item)
+                if (!appInForeground && item.status == "done" && !item.skipped) {
+                    LanDropService.notifyReceived(app, "LanDrop · ${item.peer}", "已接收文件：${item.filename}")
+                }
+            },
         )
         executor.execute { runCatching { cleanupExpiredResumableSessions() } }
         resumeNetworking()
@@ -364,8 +384,23 @@ class LanDropEngine private constructor(private val app: Context) {
         return true
     }
 
+    fun unpinnedPeersList(): List<String> = synchronized(unpinnedPeers) { unpinnedPeers.toList() }
+
+    @Synchronized fun setPeerPinned(deviceId: String, pinned: Boolean) {
+        if (deviceId.isBlank()) return
+        synchronized(unpinnedPeers) {
+            if (pinned) unpinnedPeers.remove(deviceId) else unpinnedPeers.add(deviceId)
+            prefs.edit().putStringSet("unpinned_peers", HashSet(unpinnedPeers)).apply()
+        }
+        bump()
+    }
+
     @Synchronized fun revokeTrust(deviceId: String) {
         trustStore.revoke(deviceId)
+        synchronized(unpinnedPeers) {
+            unpinnedPeers.remove(deviceId)
+            prefs.edit().putStringSet("unpinned_peers", HashSet(unpinnedPeers)).apply()
+        }
         bump()
     }
 
@@ -654,6 +689,21 @@ class LanDropEngine private constructor(private val app: Context) {
         true
     }
 
+    fun selectPeerById(deviceId: String): Boolean {
+        val online = livePeers().firstOrNull { it.deviceId == deviceId }
+        if (online != null) return selectPeer(online)
+        val trusted = trustStore.list().firstOrNull { it.deviceId == deviceId } ?: return false
+        synchronized(lock) {
+            selectedId = trusted.deviceId
+            selectedUrl = ""
+            selectedFingerprint = trusted.fingerprint
+            prefs.edit().putString("selected_peer", selectedId).putString("selected_url", "")
+                .putString("selected_fingerprint", selectedFingerprint).apply()
+        }
+        bump()
+        return true
+    }
+
     fun rescanNow() {
         discovery.execute {
             if (started) {
@@ -823,7 +873,11 @@ class LanDropEngine private constructor(private val app: Context) {
 
     fun uiState(): UiState {
         val currentPeers = livePeers()
-        val selected = synchronized(lock) { chooseSelected(currentPeers)?.deviceId }
+        val trustedList = trustStore.list()
+        val selected = synchronized(lock) {
+            chooseSelected(currentPeers)?.deviceId
+                ?: selectedId.takeIf { id -> id.isNotBlank() && trustedList.any { it.deviceId == id } }
+        }
         val selfIps = localIps()
         val copy: List<TimelineItem>
         synchronized(lock) { copy = timeline.toList() }
@@ -834,12 +888,22 @@ class LanDropEngine private constructor(private val app: Context) {
             port = httpPort,
             discoveryPort = DISCOVERY_PORT,
             fingerprint = fingerprint,
-            trusted = trustStore.list(),
+            trusted = trustedList,
             peers = currentPeers,
             selectedPeerId = selected,
             timeline = copy,
             shared = sharedCache.toList(),
+            unpinnedPeers = unpinnedPeersList(),
         )
+    }
+
+    fun clearPeerHistory(peerId: String) {
+        if (peerId.isBlank()) return
+        synchronized(lock) {
+            timeline.removeAll { it.peerId == peerId && it.status != "active" && it.status != "paused" }
+            persistHistoryLocked()
+        }
+        bump()
     }
 
     // ---------------- timeline persistence ----------------
@@ -877,6 +941,7 @@ class LanDropEngine private constructor(private val app: Context) {
                     savedPath = o.optString("savedPath", ""),
                     skipped = o.optBoolean("skipped", false),
                     peerId = o.optString("peerId", ""),
+                    sourceUri = o.optString("sourceUri", ""),
                 )
                 if (item.id > maxId) maxId = item.id
                 timeline.add(item)
@@ -895,6 +960,7 @@ class LanDropEngine private constructor(private val app: Context) {
         .put("error", it.error).put("timestamp", it.timestamp)
         .put("savedUri", it.savedUri).put("savedPath", it.savedPath)
         .put("skipped", it.skipped).put("peerId", it.peerId)
+        .put("sourceUri", it.sourceUri)
 
     // Bound serialized history even for large clipboard messages. Keep the newest
     // records and replace the file only after every byte was written successfully.
@@ -1332,6 +1398,7 @@ class LanDropEngine private constructor(private val app: Context) {
         uri: Uri,
         temp: File?,
         name: String,
+        relPath: String,
         total: Long,
         expectedSha: String,
         itemId: Long,
@@ -1339,7 +1406,7 @@ class LanDropEngine private constructor(private val app: Context) {
         epoch: Long,
     ): Boolean {
         val initBody = JSONObject()
-            .put("rel_path", name)
+            .put("rel_path", relPath.ifBlank { name })
             .put("filename", name)
             .put("size", total)
             .put("sha256", expectedSha)
@@ -1360,16 +1427,16 @@ class LanDropEngine private constructor(private val app: Context) {
         if (!initResp.optBoolean("ok", false)) {
             throw IOException(errorFromResponse(initText, "对方拒绝初始化上传"))
         }
-        val uploadId = initResp.optString("upload_id", "")
-        if (uploadId.isBlank()) throw IOException("对方未返回有效的 upload_id")
-        ctrl.uploadId.set(uploadId)
-
         if (initResp.optBoolean("skipped", false)) {
             updateItem(itemId, persist = true) {
                 it.copy(status = "done", bytes = total, total = total, speedBps = 0L, etaSec = 0L, skipped = true, error = "")
             }
             return true
         }
+
+        val uploadId = initResp.optString("upload_id", "")
+        if (uploadId.isBlank()) throw IOException("对方未返回有效的 upload_id")
+        ctrl.uploadId.set(uploadId)
 
         val chunkSize = initResp.optInt("chunk_size", DEFAULT_CHUNK_SIZE).coerceIn(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE)
         val totalChunks = initResp.optInt(
@@ -1577,6 +1644,7 @@ class LanDropEngine private constructor(private val app: Context) {
         uri: Uri,
         temp: File?,
         name: String,
+        relPath: String,
         total: Long,
         expected: String,
         itemId: Long,
@@ -1595,7 +1663,7 @@ class LanDropEngine private constructor(private val app: Context) {
                 doOutput = true
                 setRequestProperty("Content-Type", fileStore.mimeOfUri(uri, name))
                 setRequestProperty("X-Filename", Uri.encode(name))
-                setRequestProperty("X-Relative-Path", Uri.encode(name))
+                setRequestProperty("X-Relative-Path", Uri.encode(relPath.ifBlank { name }))
                 setRequestProperty("X-Sender", Uri.encode(nameCache))
                 setFixedLengthStreamingMode(total)
             }
@@ -1646,24 +1714,56 @@ class LanDropEngine private constructor(private val app: Context) {
     }
 
     fun sendFiles(peer: Peer, uris: List<Uri>) {
-        if (uris.isEmpty()) return
+        sendFilesWithRelPaths(peer, uris.map { it to "" }, allowInternalShared = false)
+    }
+
+    fun sendSharedFilesToPeer(peer: Peer, relPaths: List<String>): Int {
+        val entries = ArrayList<Pair<Uri, String>>()
+        for (rel in relPaths) {
+            val entry = fileStore.findSharedEntry(rel) ?: continue
+            val uri = entry.uri ?: entry.file?.let {
+                runCatching {
+                    androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", it)
+                }.getOrNull()
+            } ?: continue
+            entries.add(uri to rel)
+        }
+        if (entries.isNotEmpty()) {
+            sendFilesWithRelPaths(peer, entries, allowInternalShared = true)
+        }
+        return entries.size
+    }
+
+    fun sendFilesWithRelPaths(
+        peer: Peer,
+        entries: List<Pair<Uri, String>>,
+        allowInternalShared: Boolean = false,
+    ) {
+        if (entries.isEmpty()) return
         val epoch = generation
         executor.execute {
-            for (uri in uris) {
+            for ((uri, relHint) in entries) {
                 if (epoch != generation) break
                 var item: TimelineItem? = null
                 var name = "文件"
                 var temp: File? = null
                 val ctrl = TransferControl()
                 try {
-                    fileStore.requireExternalDocument(uri)
-                    name = fileStore.safeName(fileStore.displayName(uri))
+                    if (!allowInternalShared) fileStore.requireExternalDocument(uri)
+                    val cleanHint = relHint.replace('\\', '/').trimStart('/')
+                    name = if (cleanHint.contains('/')) {
+                        fileStore.safeName(cleanHint.substringAfterLast('/'))
+                    } else {
+                        fileStore.safeName(cleanHint.ifBlank { fileStore.displayName(uri) })
+                    }
+                    val finalRel = cleanHint.ifBlank { name }
                     val hash = MessageDigest.getInstance("SHA-256")
                     var total = fileStore.sizeOf(uri)
                     item = addItem(
                         TimelineItem(
                             id = 0, type = "file", direction = "sent", peer = peer.deviceName,
-                            peerId = peer.deviceId, filename = name, total = total.coerceAtLeast(0), bytes = 0, status = "active",
+                            peerId = peer.deviceId, filename = name, total = total.coerceAtLeast(0), bytes = 0,
+                            status = "active", sourceUri = uri.toString(),
                         )
                     )
                     activeTransfers[item.id] = ctrl
@@ -1731,13 +1831,13 @@ class LanDropEngine private constructor(private val app: Context) {
                         }
                     } else {
                         val usedResumable = sendFileResumable(
-                            peer = peer, uri = uri, temp = temp, name = name,
+                            peer = peer, uri = uri, temp = temp, name = name, relPath = finalRel,
                             total = total, expectedSha = expected, itemId = item.id,
                             ctrl = ctrl, epoch = epoch,
                         )
                         if (!usedResumable) {
                             sendFileLegacy(
-                                peer = peer, uri = uri, temp = temp, name = name,
+                                peer = peer, uri = uri, temp = temp, name = name, relPath = finalRel,
                                 total = total, expected = expected, itemId = item.id,
                                 ctrl = ctrl, epoch = epoch,
                             )
@@ -1967,20 +2067,23 @@ class LanDropEngine private constructor(private val app: Context) {
         return JSONObject().put("entries", arr).put("items", arr)
     }
 
-    fun receiveClipboard(text: String, sender: String): Boolean {
+    fun receiveClipboard(text: String, sender: String, senderId: String = ""): Boolean {
         val clean = text.trim()
         if (clean.isEmpty()) return false
         val who = sender.trim().ifBlank { "未知设备" }
         addItem(
             TimelineItem(
                 id = 0, type = "text", direction = "received", peer = who,
-                text = clean, status = "done",
+                peerId = senderId, text = clean, status = "done",
             )
         )
+        if (!appInForeground) {
+            LanDropService.notifyReceived(app, "LanDrop · $who", clean)
+        }
         return true
     }
 
-    internal fun handleUpload(headers: Map<String, String>, input: InputStream, length: Long, sender: String): Pair<Int, JSONObject> {
+    internal fun handleUpload(headers: Map<String, String>, input: InputStream, length: Long, sender: String, senderId: String = ""): Pair<Int, JSONObject> {
         if (length < 0) return Pair(411, errorJson("缺少 Content-Length"))
         val expected = headers["x-content-sha256"]
         if (expected == null || !expected.matches(digestPattern)) {
@@ -1998,7 +2101,7 @@ class LanDropEngine private constructor(private val app: Context) {
         val item = addItem(
             TimelineItem(
                 id = 0, type = "file", direction = "received", peer = sender,
-                filename = target.displayName, total = length, bytes = 0, status = "active",
+                peerId = senderId, filename = target.displayName, total = length, bytes = 0, status = "active",
             )
         )
         try {
@@ -2035,6 +2138,9 @@ class LanDropEngine private constructor(private val app: Context) {
                     filename = target.displayName, savedUri = target.savedUri, savedPath = target.savedPath,
                     speedBps = 0L, etaSec = 0L, error = "",
                 )
+            }
+            if (!appInForeground) {
+                LanDropService.notifyReceived(app, "LanDrop · $sender", "已接收文件：${target.displayName}")
             }
             val entry = JSONObject()
                 .put("id", item.id).put("direction", "received").put("filename", target.displayName)
@@ -2296,7 +2402,7 @@ class LanDropEngine private constructor(private val app: Context) {
             val item = addItem(
                 TimelineItem(
                     id = 0, type = "file", direction = "received", peer = sender.deviceName,
-                    filename = safeFilename, total = size, bytes = receivedBytes, status = "active",
+                    peerId = sender.deviceId, filename = safeFilename, total = size, bytes = receivedBytes, status = "active",
                     resumable = true,
                 )
             )
@@ -2489,12 +2595,16 @@ class LanDropEngine private constructor(private val app: Context) {
                 val added = addItem(
                     TimelineItem(
                         id = 0, type = "file", direction = "received", peer = sender.deviceName,
-                        filename = published.saved.name, total = session.size, bytes = session.size,
+                        peerId = sender.deviceId, filename = published.saved.name, total = session.size, bytes = session.size,
                         status = "done", savedUri = published.saved.uri, savedPath = published.saved.path,
                         skipped = published.skipped,
                     )
                 )
                 finalId = added.id
+            }
+
+            if (!appInForeground && !published.skipped) {
+                LanDropService.notifyReceived(app, "LanDrop · ${sender.deviceName}", "已接收文件：${published.saved.name}")
             }
 
             synchronized(resumableLock) { deleteSessionFilesLocked(uploadId) }

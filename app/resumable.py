@@ -19,6 +19,7 @@ from .storage import (
     PARTIAL_DIR_NAME,
     check_disk_space,
     inside,
+    open_regular,
     publish_from_path,
     sanitize_rel_path,
     target_exists,
@@ -179,6 +180,31 @@ class ResumableStore:
             }
 
         sha_lower = sha256.lower()
+        if conflict == 'overwrite' and target_exists(root, rel):
+            try:
+                with open_regular(root, rel.as_posix(), shared=False) as existing_fp:
+                    if os.fstat(existing_fp.fileno()).st_size == size:
+                        h = hashlib.sha256()
+                        while True:
+                            buf = existing_fp.read(CHUNK_SIZE)
+                            if not buf:
+                                break
+                            h.update(buf)
+                        if h.hexdigest() == sha_lower:
+                            return {
+                                'ok': True,
+                                'upload_id': '',
+                                'chunk_size': chunk_size,
+                                'total_chunks': math.ceil(size / chunk_size) if size > 0 else 0,
+                                'received_chunks': [],
+                                'received_bytes': size,
+                                'skipped': True,
+                                'identical': True,
+                                'rel_path': rel.as_posix(),
+                                'filename': rel.name,
+                            }
+            except (ValueError, OSError):
+                pass
         key_src = f'{sender_id}:{rel.as_posix()}:{size}:{sha_lower}'.encode('utf-8')
         upload_id = hashlib.sha256(key_src).hexdigest()[:32]
         total_chunks = math.ceil(size / chunk_size) if size > 0 else 0

@@ -159,7 +159,7 @@ class LanHttpServer(private val engine: LanDropEngine, private val port: Int) {
                     out.flush()
                 }
                 val length = headers["content-length"]?.toLongOrNull() ?: -1L
-                val (code, obj) = engine.handleUpload(headers, input, length, sender.deviceName)
+                val (code, obj) = engine.handleUpload(headers, input, length, sender.deviceName, sender.deviceId)
                 writeJson(out, code, obj)
                 return
             }
@@ -207,7 +207,7 @@ class LanHttpServer(private val engine: LanDropEngine, private val port: Int) {
                 val obj = readJsonBody(headers, input, out) ?: return
                 val text = obj.opt("text") as? String ?: ""
                 if (text.isBlank()) { writeJson(out, 400, errorJson("text is empty")); return }
-                engine.receiveClipboard(text, sender.deviceName)
+                engine.receiveClipboard(text, sender.deviceName, sender.deviceId)
                 writeJson(out, 200, JSONObject().put("ok", true))
                 return
             }

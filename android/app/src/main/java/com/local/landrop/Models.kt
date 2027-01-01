@@ -49,6 +49,7 @@ data class TimelineItem(
     val resumable: Boolean = false,
     val skipped: Boolean = false,
     val peerId: String = "",
+    val sourceUri: String = "",
 )
 
 data class SharedFile(
@@ -72,6 +73,7 @@ data class UiState(
     val selectedPeerId: String?,
     val timeline: List<TimelineItem>,
     val shared: List<SharedFile>,
+    val unpinnedPeers: List<String> = emptyList(),
 )
 
 fun formatSize(bytes: Long): String {

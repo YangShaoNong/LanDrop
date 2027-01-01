@@ -379,7 +379,10 @@
           <div style="font-size:11.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="mHeaderSub">点击选择附近设备开始互传</div>
         </div>
       </button>
-      <button class="pill-badge pill-ok" id="mHeaderBadge" type="button" title="查看诊断中心">正常</button>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+        <button class="btn btn-ghost btn-sm" id="mBtnClearChat" type="button" style="display:none;padding:4px 8px;font-size:12px">清空</button>
+        <button class="pill-badge pill-ok" id="mHeaderBadge" type="button" title="查看诊断中心">正常</button>
+      </div>
     </header>
 
     <main class="phone-content" id="phoneContent">
@@ -529,13 +532,9 @@
         <div class="m-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <strong style="font-size:13.5px">同名文件冲突策略</strong>
-            <select class="select-compact" id="mConflictSelect">
-              <option value="rename">自动重命名（默认）</option>
-              <option value="skip">跳过已存在文件</option>
-              <option value="overwrite">覆盖原文件</option>
-            </select>
+            <button class="btn btn-secondary btn-sm" id="mBtnConflictPolicy" type="button">自动重命名 ▾</button>
           </div>
-          <div style="font-size:11.5px;color:var(--text-secondary)">接收同名文件时的处理方式，实时生效。</div>
+          <div style="font-size:11.5px;color:var(--text-secondary)" id="mConflictHint">接收同名文件时的处理方式，实时生效。</div>
         </div>
 
         <div class="m-card">
@@ -604,6 +603,107 @@
     </div>
   </div>
 
+  <!-- Liquid Glass Action Sheet (Conflict Policy / Directories) -->
+  <div class="m-sheet-backdrop" id="mActionSheet">
+    <div class="m-sheet" style="display:flex;flex-direction:column;gap:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong style="font-size:14.5px" id="mActionSheetTitle">选择操作</strong>
+        <button class="icon-btn" id="mBtnCloseActionSheet" type="button">✕</button>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);line-height:1.45" id="mActionSheetDesc"></div>
+      <div id="mActionSheetBody" style="display:flex;flex-direction:column;gap:7px"></div>
+    </div>
+  </div>
+
+  <!-- Built-in Liquid Glass Media / Files / Shared Picker -->
+  <div class="m-sheet-backdrop" id="mFilePickerSheet">
+    <div class="m-sheet picker-sheet">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <strong style="font-size:14.5px" id="mPickerTitle">选择要发送的文件</strong>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn btn-ghost btn-sm" id="mPickerFolderBtn" type="button">发文件夹</button>
+          <button class="btn btn-ghost btn-sm" id="mPickerSystemBtn" type="button">系统文件</button>
+          <button class="icon-btn" id="mBtnClosePicker" type="button">✕</button>
+        </div>
+      </div>
+      <div class="picker-tabs" id="mPickerTabs"></div>
+      <input class="text-input" id="mPickerSearch" placeholder="搜索文件名…" autocomplete="off" style="padding:8px 11px;font-size:12.5px">
+      <div class="picker-body" id="mPickerBody"></div>
+      <div class="picker-footer" id="mPickerFooter">
+        <span style="font-size:12px;color:var(--text-secondary)" id="mPickerCount">未选择文件</span>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-secondary btn-sm" id="mPickerCancelBtn" type="button">取消</button>
+          <button class="btn btn-primary btn-sm" id="mPickerConfirmBtn" type="button" disabled>发送</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- System Share Target Bottom Sheet -->
+  <div class="m-sheet-backdrop" id="mShareSheet">
+    <div class="m-sheet" style="display:flex;flex-direction:column;gap:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <div>
+          <strong style="font-size:14.5px">发送到附近设备</strong>
+          <div style="font-size:11.5px;color:var(--text-secondary)" id="mShareSummary"></div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn btn-ghost btn-sm" id="mShareRefreshBtn" type="button">刷新</button>
+          <button class="icon-btn" id="mBtnCloseShareSheet" type="button">✕</button>
+        </div>
+      </div>
+      <div id="mShareList" style="display:flex;flex-direction:column;gap:6px;max-height:50vh;overflow-y:auto"></div>
+    </div>
+  </div>
+
+  <!-- Remote Untrusted Modal -->
+  <div class="modal-backdrop" id="mRemoteUntrustModal">
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong style="font-size:15px">对方尚未信任本机</strong>
+        <button class="icon-btn" id="mBtnCloseRemoteUntrust" type="button">✕</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.55" id="mRemoteUntrustDesc"></div>
+      <div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">本机 TLS 证书指纹 (SHA-256)</div>
+        <div class="fp-box" id="mRemoteUntrustFp" style="font-size:11.5px"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-secondary btn-sm" id="mBtnCancelRemoteUntrust" type="button">关闭</button>
+        <button class="btn btn-primary btn-sm" id="mBtnRetryRemoteUntrust" type="button">已信任，重试</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Liquid Glass Confirm Modal -->
+  <div class="modal-backdrop" id="mConfirmModal">
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong style="font-size:15px" id="mConfirmTitle">确认操作</strong>
+        <button class="icon-btn" id="mBtnCloseConfirm" type="button">✕</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.55" id="mConfirmDesc"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-secondary btn-sm" id="mBtnCancelConfirm" type="button">取消</button>
+        <button class="btn btn-danger btn-sm" id="mBtnOkConfirm" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Image Lightbox -->
+  <div class="modal-backdrop lightbox-backdrop" id="mLightbox">
+    <div class="lightbox-inner">
+      <img class="lightbox-img" id="mLightboxImg" alt="">
+      <div class="lightbox-bar">
+        <span class="lightbox-name" id="mLightboxName"></span>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button class="btn btn-secondary btn-sm" id="mBtnLightboxOpenExt" type="button" style="display:none">用其他应用打开</button>
+          <button class="btn btn-primary btn-sm" id="mBtnLightboxClose" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -629,6 +729,7 @@
         archive: (s = 20) => SVG(`<rect x="3" y="4" width="18" height="5" rx="1.2"/><path d="M5 9v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/>`, s),
         doc: (s = 20) => SVG(`<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>`, s),
         file: (s = 20) => SVG(`<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>`, s),
+        pin: (s = 14) => SVG(`<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>`, s),
       };
 
       function osIconSvg(os, size = 18) {
@@ -741,6 +842,32 @@
       let currentState = null;
       let lastTimelineLastId = -1;
       let activeTrustInfo = null;
+      let historySeeded = false;
+      const seenHistoryIds = new Set();
+      const unreadByPeer = new Map();
+      const chatThumbCache = new Map();
+      const chatThumbRequested = new Set();
+      let confirmCallback = null;
+      let lightboxItemId = 0;
+      let lightboxReqSeq = 0;
+      let shareSheetActive = false;
+      let pickerState = {
+        open: false,
+        mode: "send", // "send" | "shared" | "wallpaper"
+        tab: "media", // "media" | "images" | "downloads" | "shared"
+        query: "",
+        reqSeq: 0,
+        loading: false,
+        hasPermission: true,
+        partialAccess: false,
+        items: [],
+        selected: new Map(), // uri -> item
+      };
+      const CONFLICT_META = [
+        { value: "rename", label: "自动重命名（默认）", desc: "保留原文件，新文件自动追加编号" },
+        { value: "skip", label: "跳过已存在文件", desc: "发现同名文件时直接跳过，节省流量" },
+        { value: "overwrite", label: "覆盖原文件", desc: "用新接收的文件替换旧同名文件" },
+      ];
 
       /* ---- Diagnostics Ignore Persistence ---- */
       function getIgnoredWarnings() {
@@ -793,7 +920,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta10"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta11"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -918,6 +1045,9 @@
           nextView.scrollTop = saved != null ? saved : (name === "transfer" ? nextView.scrollHeight : 0);
         }
         moveTabLens(prev !== name);
+        if (name === "transfer" && currentState && currentState.selectedPeerId && unreadByPeer.delete(currentState.selectedPeerId)) {
+          renderDevices(currentState);
+        }
         if (name === "shared" && sharedSource === "peer") {
           requestPeerSharedIfNeeded(false);
         }
@@ -1452,35 +1582,486 @@
         }, true);
       })();
 
+      /* ---- Parity Helpers & Liquid Glass Secondary Overlays ---- */
+      function isImageName(name) {
+        return /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(String(name || ""));
+      }
+
+      function getMergedPeers(state) {
+        const online = (state && Array.isArray(state.peers)) ? state.peers : [];
+        const trusted = (state && Array.isArray(state.trusted)) ? state.trusted : [];
+        const unpinned = new Set((state && Array.isArray(state.unpinnedPeers)) ? state.unpinnedPeers : []);
+        const trustedIds = new Set(trusted.map(t => t.deviceId));
+        const onlineIds = new Set();
+        const merged = [];
+        for (const p of online) {
+          onlineIds.add(p.deviceId);
+          merged.push({
+            ...p,
+            online: true,
+            pinned: trustedIds.has(p.deviceId) && !unpinned.has(p.deviceId),
+          });
+        }
+        for (const t of trusted) {
+          if (onlineIds.has(t.deviceId)) continue;
+          if (unpinned.has(t.deviceId)) continue;
+          merged.push({
+            deviceId: t.deviceId,
+            deviceName: t.deviceName,
+            ip: "",
+            port: 0,
+            os: "",
+            source: "offline",
+            fingerprint: t.fingerprint,
+            trusted: true,
+            fingerprintMismatch: false,
+            online: false,
+            pinned: true,
+          });
+        }
+        merged.sort((a, b) => {
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+          if (a.online !== b.online) return a.online ? -1 : 1;
+          return String(a.deviceName || "").localeCompare(String(b.deviceName || ""), "zh-CN");
+        });
+        return merged;
+      }
+
+      function syncUnreadCounts(state) {
+        const list = (state && Array.isArray(state.timeline)) ? state.timeline : [];
+        if (!historySeeded) {
+          for (const m of list) {
+            if (m && m.id != null) seenHistoryIds.add(m.id);
+          }
+          historySeeded = true;
+          return;
+        }
+        for (const m of list) {
+          if (!m || m.id == null || seenHistoryIds.has(m.id)) continue;
+          seenHistoryIds.add(m.id);
+          if (m.direction === "received" && m.peerId && (m.peerId !== state.selectedPeerId || activeTab !== "transfer")) {
+            unreadByPeer.set(m.peerId, (unreadByPeer.get(m.peerId) || 0) + 1);
+          }
+        }
+      }
+
+      function openActionSheet({ title, desc, options }) {
+        $("mActionSheetTitle").textContent = title || "选择操作";
+        $("mActionSheetDesc").textContent = desc || "";
+        $("mActionSheetDesc").style.display = desc ? "block" : "none";
+        const body = $("mActionSheetBody");
+        body.innerHTML = (options || []).map((opt, idx) => `
+          <button class="m-action-opt ${opt.active ? "active" : ""} ${opt.danger ? "danger" : ""}" data-aopt="${idx}" type="button" ${opt.disabled ? "disabled" : ""}>
+            <div style="min-width:0;flex:1">
+              <div class="m-action-title">${esc(opt.label)}</div>
+              ${opt.sub ? `<div class="m-action-sub">${esc(opt.sub)}</div>` : ""}
+            </div>
+            ${opt.active ? `<span class="pill-badge pill-ok">当前</span>` : ""}
+          </button>
+        `).join("");
+        body.querySelectorAll("[data-aopt]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const opt = options[Number(btn.dataset.aopt)];
+            closeActionSheet();
+            if (opt && typeof opt.onSelect === "function") opt.onSelect();
+          });
+        });
+        $("mActionSheet").classList.add("show");
+      }
+
+      function closeActionSheet() {
+        $("mActionSheet").classList.remove("show");
+      }
+
+      function openConflictSheet() {
+        const cur = (currentState && currentState.conflictPolicy) || "rename";
+        openActionSheet({
+          title: "同名文件冲突策略",
+          desc: "接收同名文件时按此规则处理，修改后实时生效。",
+          options: CONFLICT_META.map(m => ({
+            label: m.label,
+            sub: m.desc,
+            active: cur === m.value,
+            onSelect: () => {
+              if (bridge) bridge.setConflictPolicy(m.value);
+              if (currentState) currentState.conflictPolicy = m.value;
+              renderDiagnostics(currentState);
+              toast(`已切换：${m.label}`);
+            },
+          })),
+        });
+      }
+
+      function openDirSheet(kind) {
+        const isShared = kind === "shared";
+        const label = isShared
+          ? ((currentState && currentState.sharedDirLabel) || "应用内默认共享箱")
+          : ((currentState && currentState.receiveDirLabel) || "Download/LanDrop");
+        const isCustom = Boolean(currentState && (isShared ? currentState.hasCustomSharedDir : currentState.hasCustomReceiveDir));
+        const options = [
+          {
+            label: isShared ? "选择自定义共享箱文件夹" : "选择自定义接收文件夹",
+            sub: "通过系统目录授权访问你指定的文件夹",
+            onSelect: () => {
+              if (!bridge) return;
+              if (isShared && typeof bridge.pickSharedDir === "function") bridge.pickSharedDir();
+              else if (!isShared && typeof bridge.pickReceiveDir === "function") bridge.pickReceiveDir();
+            },
+          },
+        ];
+        if (isCustom) {
+          options.push({
+            label: isShared ? "恢复默认应用内共享箱" : "恢复默认 Download/LanDrop",
+            sub: "仅重置保存位置，不会删除原有文件",
+            danger: true,
+            onSelect: () => {
+              if (!bridge) return;
+              if (isShared && typeof bridge.resetSharedDir === "function") bridge.resetSharedDir();
+              else if (!isShared && typeof bridge.resetReceiveDir === "function") bridge.resetReceiveDir();
+            },
+          });
+        }
+        openActionSheet({
+          title: isShared ? "本机共享箱目录" : "接收文件保存目录",
+          desc: `当前路径：${label}`,
+          options,
+        });
+      }
+
+      function openConfirmModal({ title, desc, okText = "确认", onConfirm }) {
+        $("mConfirmTitle").textContent = title || "确认操作";
+        $("mConfirmDesc").textContent = desc || "";
+        $("mBtnOkConfirm").textContent = okText;
+        confirmCallback = onConfirm || null;
+        $("mConfirmModal").classList.add("show");
+      }
+
+      function closeConfirmModal() {
+        $("mConfirmModal").classList.remove("show");
+        confirmCallback = null;
+      }
+
+      function openRemoteUntrustModal(data) {
+        const name = data.deviceName || (currentState && currentState.deviceName) || "本机";
+        const peerName = data.peerName || "对方设备";
+        $("mRemoteUntrustDesc").textContent = `请在「${peerName}」的附近设备中找到本机「${name}」，核对下方 64 位指纹并确认信任，再点击重试。`;
+        $("mRemoteUntrustFp").textContent = fmtFp(data.fingerprint || (currentState && currentState.fingerprint) || "");
+        $("mRemoteUntrustModal").classList.add("show");
+      }
+
+      function closeRemoteUntrustModal() {
+        $("mRemoteUntrustModal").classList.remove("show");
+      }
+
+      function openShareSheet(summary) {
+        shareSheetActive = true;
+        $("mShareSummary").textContent = summary ? `待发送：${summary}` : "选择接收设备";
+        renderShareSheet(currentState);
+        $("mShareSheet").classList.add("show");
+      }
+
+      function closeShareSheet() {
+        shareSheetActive = false;
+        $("mShareSheet").classList.remove("show");
+      }
+
+      function renderShareSheet(state) {
+        const listEl = $("mShareList");
+        if (!listEl) return;
+        const peers = (state && Array.isArray(state.peers)) ? state.peers : [];
+        if (peers.length === 0) {
+          listEl.innerHTML = `<div style="font-size:12.5px;color:var(--text-secondary);padding:10px 4px">正在寻找附近设备…请确认双方在同一 Wi-Fi 下打开 LanDrop，或点右上角「刷新」。</div>`;
+          return;
+        }
+        listEl.innerHTML = peers.map(p => {
+          const addr = p.source === "tunnel"
+            ? "HTTPS 隧道"
+            : (p.source === "wan" ? (p.wanTransport === "p2p" ? "P2P 直连" : "密文中继") : `${p.ip}:${p.port}`);
+          const badge = p.trusted
+            ? `<span class="pill-badge pill-ok">已信任</span>`
+            : `<span class="pill-badge pill-warn">需核对</span>`;
+          return `
+            <button class="device-card" data-share-peer="${esc(p.deviceId)}" type="button" style="padding:10px">
+              <div class="device-avatar" style="width:34px;height:34px">${osIconSvg(p.os, 16)}</div>
+              <div class="device-meta">
+                <div class="device-name">${esc(p.deviceName)}</div>
+                <div class="device-sub">${esc(addr)} · ${esc(p.os || "LanDrop")}</div>
+              </div>
+              ${badge}
+            </button>
+          `;
+        }).join("");
+        listEl.querySelectorAll("[data-share-peer]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const id = btn.dataset.sharePeer;
+            closeShareSheet();
+            if (bridge && typeof bridge.sendPendingShareTo === "function") bridge.sendPendingShareTo(id);
+          });
+        });
+      }
+
+      function openLightbox(item) {
+        if (!item) return;
+        const uri = item.savedUri || item.sourceUri || "";
+        const cached = uri ? (chatThumbCache.get(uri) || "") : "";
+        lightboxItemId = item.id || 0;
+        const reqId = ++lightboxReqSeq;
+        $("mLightboxName").textContent = item.filename || "图片预览";
+        $("mLightboxImg").src = cached || "";
+        const extBtn = $("mBtnLightboxOpenExt");
+        extBtn.style.display = (item.savedUri || item.savedPath) ? "inline-flex" : "none";
+        $("mLightbox").classList.add("show");
+        if (bridge && typeof bridge.requestFullImage === "function") {
+          bridge.requestFullImage(uri, item.savedPath || "", reqId);
+        }
+      }
+
+      function closeLightbox() {
+        $("mLightbox").classList.remove("show");
+        $("mLightboxImg").removeAttribute("src");
+        lightboxItemId = 0;
+      }
+
+      function openFilePicker(mode) {
+        if (mode === "send") {
+          const p = selectedPeerOf(currentState);
+          if (!p || !p.online) {
+            toast(p ? `「${p.deviceName}」当前离线，上线后即可发送` : "请先选择在线的目标设备");
+            return;
+          }
+        }
+        if (mode === "wallpaper" && (!bridge || typeof bridge.listLocalMedia !== "function")) {
+          $("mBgInput").click();
+          return;
+        }
+        if (!bridge || typeof bridge.listLocalMedia !== "function") {
+          if (mode === "shared") bridge && bridge.pickSharedFiles();
+          else bridge && bridge.pickFilesToSend();
+          return;
+        }
+        pickerState = {
+          open: true,
+          mode,
+          tab: mode === "wallpaper" ? "images" : "media",
+          query: "",
+          reqSeq: pickerState.reqSeq,
+          loading: true,
+          hasPermission: true,
+          partialAccess: false,
+          items: [],
+          selected: new Map(),
+        };
+        $("mPickerSearch").value = "";
+        $("mPickerTitle").textContent = mode === "shared"
+          ? "添加文件到本机共享箱"
+          : (mode === "wallpaper" ? "选择自定义背景图片" : "选择要发送的文件");
+        $("mPickerFolderBtn").style.display = mode === "send" ? "inline-flex" : "none";
+        $("mPickerFooter").style.display = mode === "wallpaper" ? "none" : "flex";
+        $("mPickerConfirmBtn").textContent = mode === "shared" ? "加入共享箱" : "发送";
+        renderPickerTabs();
+        renderFilePicker();
+        $("mFilePickerSheet").classList.add("show");
+        loadPickerMedia();
+      }
+
+      function closeFilePicker() {
+        pickerState.open = false;
+        $("mFilePickerSheet").classList.remove("show");
+      }
+
+      function renderPickerTabs() {
+        const tabs = pickerState.mode === "wallpaper"
+          ? [{ id: "images", label: "手机相册" }]
+          : pickerState.mode === "shared"
+            ? [{ id: "media", label: "照片与视频" }, { id: "downloads", label: "下载与文档" }]
+            : [{ id: "media", label: "照片与视频" }, { id: "downloads", label: "下载与文档" }, { id: "shared", label: "本机共享箱" }];
+        $("mPickerTabs").style.display = tabs.length > 1 ? "flex" : "none";
+        $("mPickerTabs").innerHTML = tabs.map(t =>
+          `<button class="picker-tab ${pickerState.tab === t.id ? "active" : ""}" data-ptab="${t.id}" type="button">${t.label}</button>`
+        ).join("");
+        $("mPickerTabs").querySelectorAll("[data-ptab]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            pickerState.tab = btn.dataset.ptab;
+            renderPickerTabs();
+            loadPickerMedia();
+          });
+        });
+      }
+
+      function loadPickerMedia() {
+        if (!bridge || typeof bridge.listLocalMedia !== "function") return;
+        pickerState.loading = true;
+        const reqId = ++pickerState.reqSeq;
+        renderFilePicker();
+        bridge.listLocalMedia(pickerState.tab, pickerState.query || "", reqId);
+      }
+
+      function updatePickerFooter() {
+        const count = pickerState.selected.size;
+        $("mPickerCount").textContent = count > 0 ? `已选 ${count} 个` : "未选择文件";
+        $("mPickerConfirmBtn").disabled = count === 0;
+      }
+
+      function renderFilePicker() {
+        updatePickerFooter();
+        const body = $("mPickerBody");
+        if (pickerState.loading) {
+          body.innerHTML = `<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">正在读取本地文件…</div>`;
+          return;
+        }
+        const needPerm = (pickerState.tab === "media" || pickerState.tab === "images") && !pickerState.hasPermission;
+        if (needPerm) {
+          body.innerHTML = `
+            <div class="picker-perm-card">
+              <div style="font-weight:700;font-size:13.5px">需要访问相册与视频权限</div>
+              <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">授权后即可在应用内用统一液态玻璃界面浏览并多选图片/视频，也支持直接打开系统文件管理器。</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+                <button class="btn btn-primary btn-sm" id="mPickerGrantBtn" type="button">立即授权</button>
+                <button class="btn btn-secondary btn-sm" id="mPickerSysFallbackBtn" type="button">使用系统文件</button>
+              </div>
+            </div>
+          `;
+          $("mPickerGrantBtn")?.addEventListener("click", () => {
+            if (bridge && typeof bridge.requestMediaPermission === "function") bridge.requestMediaPermission();
+          });
+          $("mPickerSysFallbackBtn")?.addEventListener("click", () => {
+            const mode = pickerState.mode;
+            closeFilePicker();
+            if (bridge && typeof bridge.openSystemFilePicker === "function") bridge.openSystemFilePicker(mode);
+          });
+          return;
+        }
+        const partialBar = (pickerState.partialAccess && (pickerState.tab === "media" || pickerState.tab === "images"))
+          ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-radius:10px;background:var(--bg-surface-2);font-size:11.5px;color:var(--text-secondary);margin-bottom:8px">
+               <span>当前仅授权了部分照片</span>
+               <button class="btn btn-ghost btn-sm" id="mPickerMorePerm" type="button" style="padding:3px 7px;font-size:11.5px">管理授权</button>
+             </div>`
+          : "";
+        const items = pickerState.items || [];
+        if (items.length === 0) {
+          body.innerHTML = `${partialBar}<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">当前分类暂无匹配文件，可切换标签或点右上角「系统文件」。</div>`;
+          $("mPickerMorePerm")?.addEventListener("click", () => bridge && bridge.requestMediaPermission());
+          return;
+        }
+        if (pickerState.tab === "media" || pickerState.tab === "images") {
+          body.innerHTML = `${partialBar}<div class="picker-grid">${items.map(it => {
+            const sel = pickerState.selected.has(it.uri);
+            const cached = chatThumbCache.get(it.uri) || "";
+            const mediaHtml = cached
+              ? `<img class="picker-thumb" src="${cached}" alt="">`
+              : `<div style="color:var(--text-secondary)">${fileIconSvg(it.kind || "image", 24)}</div>`;
+            const tag = it.kind === "video" ? `<span class="picker-tile-tag">视频</span>` : "";
+            const check = pickerState.mode === "wallpaper" ? "" : `<span class="picker-check">${sel ? "✓" : ""}</span>`;
+            return `<button class="picker-tile ${sel ? "selected" : ""}" data-pick-uri="${esc(it.uri)}" type="button">${mediaHtml}${tag}${check}</button>`;
+          }).join("")}</div>`;
+          for (const it of items) {
+            if (!chatThumbCache.has(it.uri) && !chatThumbRequested.has(it.uri) && bridge && typeof bridge.requestMediaThumb === "function") {
+              chatThumbRequested.add(it.uri);
+              bridge.requestMediaThumb(it.uri, 220);
+            }
+          }
+        } else {
+          body.innerHTML = `${partialBar}<div class="picker-list">${items.map(it => {
+            const sel = pickerState.selected.has(it.uri);
+            return `
+              <button class="picker-row ${sel ? "selected" : ""}" data-pick-uri="${esc(it.uri)}" type="button">
+                ${fileIconSvg(it.kind || fileKindFor(it.name), 20)}
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.name)}</div>
+                  <div style="font-size:11px;color:var(--text-secondary)">${esc(it.sizeText || fmtSize(it.size))}</div>
+                </div>
+                <span class="pill-badge ${sel ? "pill-ok" : "pill-neutral"}">${sel ? "已选" : "选择"}</span>
+              </button>
+            `;
+          }).join("")}</div>`;
+        }
+        $("mPickerMorePerm")?.addEventListener("click", () => bridge && bridge.requestMediaPermission());
+        const byUri = new Map(items.map(x => [x.uri, x]));
+        body.querySelectorAll("[data-pick-uri]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const uri = btn.dataset.pickUri;
+            const item = byUri.get(uri);
+            if (!item) return;
+            if (pickerState.mode === "wallpaper") {
+              closeFilePicker();
+              if (bridge && typeof bridge.applyWallpaperFromUri === "function") {
+                bridge.applyWallpaperFromUri(uri);
+              }
+              return;
+            }
+            if (pickerState.selected.has(uri)) pickerState.selected.delete(uri);
+            else pickerState.selected.set(uri, item);
+            btn.classList.toggle("selected", pickerState.selected.has(uri));
+            const chk = btn.querySelector(".picker-check");
+            if (chk) chk.textContent = pickerState.selected.has(uri) ? "✓" : "";
+            const pill = btn.querySelector(".pill-badge");
+            if (pill) {
+              const s = pickerState.selected.has(uri);
+              pill.className = `pill-badge ${s ? "pill-ok" : "pill-neutral"}`;
+              pill.textContent = s ? "已选" : "选择";
+            }
+            updatePickerFooter();
+          });
+        });
+      }
+
       /* ---- Native State Rendering ---- */
       function renderAll(state) {
         if (!state) return;
         currentState = state;
+        syncUnreadCounts(state);
         renderHeader(state);
         renderTransfer(state);
         renderDevices(state);
         renderWan(state);
         renderShared(state);
         renderDiagnostics(state);
+        if (shareSheetActive) renderShareSheet(state);
       }
 
       function selectedPeerOf(state) {
-        if (!state || !Array.isArray(state.peers)) return null;
-        return state.peers.find(p => p.deviceId === state.selectedPeerId) || null;
+        if (!state || !state.selectedPeerId) return null;
+        return getMergedPeers(state).find(p => p.deviceId === state.selectedPeerId) || null;
+      }
+
+      function renderComposerState(state) {
+        const p = selectedPeerOf(state);
+        const canSend = Boolean(p && p.online);
+        const input = $("mMsgInput");
+        const btnSend = $("mBtnSend");
+        const btnAdd = $("mBtnAddFile");
+        if (input) {
+          input.disabled = !canSend;
+          input.placeholder = !p
+            ? "请先点击顶部选择互传设备"
+            : (!p.online ? `「${p.deviceName}」离线，仅可浏览历史` : "发文字或点 + 选文件（支持断点续传）");
+        }
+        if (btnSend) btnSend.disabled = !canSend;
+        if (btnAdd) btnAdd.disabled = !canSend;
       }
 
       function renderHeader(state) {
         const p = selectedPeerOf(state);
+        renderComposerState(state);
+        const btnClear = $("mBtnClearChat");
+        if (btnClear) {
+          const hasMsgs = Boolean(p && Array.isArray(state.timeline) && state.timeline.some(m => m.peerId === p.deviceId));
+          btnClear.style.display = hasMsgs ? "inline-flex" : "none";
+        }
         if (p) {
-          $("mHeaderIcon").innerHTML = osIconSvg(p.os, 18);
+          $("mHeaderIcon").innerHTML = p.online ? osIconSvg(p.os, 18) : ICONS.mac(18);
           $("mHeaderTitle").textContent = p.deviceName;
-          const trustLabel = p.fingerprintMismatch ? "指纹变更" : (p.trusted ? "已信任" : "待核对指纹");
-          const addrLabel = p.source === "tunnel"
-            ? "跨网 · HTTPS 隧道"
-            : (p.source === "wan"
-                ? (p.wanTransport === "p2p" ? `跨公网 · P2P${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继")
-                : `${p.ip}:${p.port}`);
-          $("mHeaderSub").textContent = `${addrLabel} · ${trustLabel} · 点击切换`;
+          if (!p.online) {
+            $("mHeaderSub").textContent = "离线 · 已信任（常驻列表）· 点击切换";
+          } else {
+            const trustLabel = p.fingerprintMismatch ? "指纹变更" : (p.trusted ? "已信任" : "待核对指纹");
+            const addrLabel = p.source === "tunnel"
+              ? "跨网 · HTTPS 隧道"
+              : (p.source === "wan"
+                  ? (p.wanTransport === "p2p" ? `跨公网 · P2P${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继")
+                  : `${p.ip}:${p.port}`);
+            $("mHeaderSub").textContent = `${addrLabel} · ${trustLabel} · 点击切换`;
+          }
         } else {
           $("mHeaderIcon").innerHTML = ICONS.transfer(18);
           $("mHeaderTitle").textContent = state.peers && state.peers.length > 0 ? "选择互传设备" : "正在寻找附近设备…";
@@ -1492,13 +2073,32 @@
 
       function renderTransfer(state) {
         const container = $("mview-transfer");
-        const list = Array.isArray(state.timeline) ? state.timeline : [];
-        if (list.length === 0) {
+        const p = selectedPeerOf(state);
+        if (activeTab === "transfer" && p && unreadByPeer.has(p.deviceId)) {
+          unreadByPeer.delete(p.deviceId);
+        }
+        const allList = Array.isArray(state.timeline) ? state.timeline : [];
+        const list = p ? allList.filter(m => m.peerId === p.deviceId) : [];
+        if (!p) {
           container.innerHTML = `
             <div class="empty-state-card">
               <div style="margin-bottom:8px;opacity:0.9">${ICONS.transfer(28)}</div>
-              <div style="font-weight:700;font-size:14.5px;color:var(--text-primary);margin-bottom:4px">像聊天一样极速传文件</div>
-              <div style="font-size:12.5px">点击顶部胶囊选择附近设备，即可在局域网内端到端加密互传文字与大文件（支持分块断点续传）。</div>
+              <div style="font-weight:700;font-size:14.5px;color:var(--text-primary);margin-bottom:4px">选择设备查看对应对话</div>
+              <div style="font-size:12.5px">不同设备之间的文字与文件记录相互独立，点击顶部胶囊选择设备即可开始互传。</div>
+            </div>
+          `;
+          return;
+        }
+        if (list.length === 0) {
+          const title = p.online ? `开始向 ${esc(p.deviceName)} 发送` : `${esc(p.deviceName)}（当前离线）`;
+          const sub = p.online
+            ? "点击下方 + 选择照片/视频/文件/文件夹，或直接发送文字（支持断点续传）。"
+            : "该设备当前离线，暂无历史对话；上线后即可加密直传。";
+          container.innerHTML = `
+            <div class="empty-state-card">
+              <div style="margin-bottom:8px;opacity:0.9">${ICONS.transfer(28)}</div>
+              <div style="font-weight:700;font-size:14.5px;color:var(--text-primary);margin-bottom:4px">${title}</div>
+              <div style="font-size:12.5px">${sub}</div>
             </div>
           `;
           return;
@@ -1588,6 +2188,16 @@
             actionsHtml = `<button class="btn btn-secondary btn-sm" data-act="open" data-id="${m.id}" type="button">打开文件</button>`;
           }
 
+          const imgUri = (m.status === "done" && !m.skipped && isImageName(m.filename)) ? (m.savedUri || m.sourceUri || "") : "";
+          const cachedThumb = imgUri ? (chatThumbCache.get(imgUri) || "") : "";
+          if (imgUri && !cachedThumb && !chatThumbRequested.has(imgUri) && bridge && typeof bridge.requestMediaThumb === "function") {
+            chatThumbRequested.add(imgUri);
+            bridge.requestMediaThumb(imgUri, 240);
+          }
+          const thumbHtml = cachedThumb
+            ? `<img class="chat-img-thumb" src="${cachedThumb}" alt="${esc(m.filename)}" data-preview-id="${m.id}">`
+            : (imgUri ? `<div class="chat-img-thumb" data-preview-id="${m.id}" data-thumb-uri="${esc(imgUri)}" style="display:flex;align-items:center;justify-content:center;height:110px;color:var(--text-secondary)">${fileIconSvg("image", 24)}</div>` : "");
+
           return `
             <div class="msg-row ${dir}">
               <div class="file-card">
@@ -1599,6 +2209,7 @@
                   </div>
                   <span class="pill-badge ${pillCls}">${pillText}</span>
                 </div>
+                ${thumbHtml}
                 ${(m.status === "active" || m.status === "paused" || m.status === "done") ? `<div class="progress-track"><div class="progress-fill ${barCls}" style="width:${m.status === "done" ? 100 : pct}%"></div></div>` : ""}
                 <div class="file-card-actions">
                   <span>${m.resumable ? "分块断点续传" : "TLS 1.3 直传"}</span>
@@ -1610,6 +2221,13 @@
           `;
         }).join("");
 
+        container.querySelectorAll("[data-preview-id]").forEach(el => {
+          el.addEventListener("click", () => {
+            const id = Number(el.dataset.previewId);
+            const item = list.find(x => x.id === id);
+            if (item) openLightbox(item);
+          });
+        });
         container.querySelectorAll("[data-copy-text]").forEach(el => {
           el.addEventListener("click", () => {
             const t = el.getAttribute("data-copy-text") || "";
@@ -1645,36 +2263,71 @@
         $("mSelfAddrText").textContent = state.port > 0 ? `https://${state.ip}:${state.port}` : "等待网络…";
         $("mSelfFpBox").textContent = fmtFp(state.fingerprint);
 
-        const peers = Array.isArray(state.peers) ? state.peers : [];
-        const peerRowsHtml = peers.length === 0
-          ? `<div style="font-size:12.5px;color:var(--text-secondary);padding:8px 4px">暂未发现附近设备。请确保手机与电脑处于同一 Wi-Fi 或热点，或下方手动添加 IP:Port。</div>`
-          : peers.map(p => {
-              const selected = p.deviceId === state.selectedPeerId;
-              const badge = p.fingerprintMismatch
-                ? `<span class="pill-badge pill-danger">指纹变更</span>`
-                : (p.trusted
-                    ? (selected ? `<span class="pill-badge pill-ok">当前</span>` : `<span class="pill-badge pill-ok">已信任</span>`)
-                    : `<span class="pill-badge pill-warn">待核对</span>`);
-              return `
-                <div class="peer-row-wrap">
-                  <button class="device-card ${selected ? "selected" : ""}" data-select-peer="${esc(p.deviceId)}" type="button" style="padding:9px 10px">
-                    <div class="device-avatar" style="width:34px;height:34px">${osIconSvg(p.os, 16)}</div>
-                    <div class="device-meta">
-                      <div class="device-name">${esc(p.deviceName)}</div>
-                      <div class="device-sub">${p.source === "tunnel" ? "跨网 · HTTPS 隧道" : (p.source === "wan" ? (p.wanTransport === "p2p" ? `跨公网 · P2P 直连${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继") : `${esc(p.ip)}:${p.port}`)} · ${esc(p.os || "LanDrop")}</div>
-                    </div>
-                    ${badge}
-                  </button>
-                  <button class="btn btn-secondary btn-sm" data-inspect-peer="${esc(p.deviceId)}" type="button" style="padding:7px 9px">指纹</button>
+        const peers = getMergedPeers(state);
+        const trustedList = Array.isArray(state.trusted) ? state.trusted : [];
+        const trustedIds = new Set(trustedList.map(t => t.deviceId));
+        const unpinnedSet = new Set(Array.isArray(state.unpinnedPeers) ? state.unpinnedPeers : []);
+        const pinnedList = peers.filter(p => p.pinned);
+        const nearbyList = peers.filter(p => !p.pinned);
+
+        const renderRow = (p) => {
+          const selected = p.deviceId === state.selectedPeerId;
+          const unread = unreadByPeer.get(p.deviceId) || 0;
+          const unreadHtml = unread > 0 ? `<span class="unread-badge">${unread > 99 ? "99+" : unread}</span>` : "";
+          const badge = !p.online
+            ? `<span class="pill-badge pill-neutral">离线</span>`
+            : p.fingerprintMismatch
+              ? `<span class="pill-badge pill-danger">指纹变更</span>`
+              : (p.trusted
+                  ? (selected ? `<span class="pill-badge pill-ok">当前</span>` : `<span class="pill-badge pill-ok">已信任</span>`)
+                  : `<span class="pill-badge pill-warn">待核对</span>`);
+          const subText = !p.online
+            ? "离线 · 已信任（常驻列表）"
+            : `${p.source === "tunnel" ? "跨网 · HTTPS 隧道" : (p.source === "wan" ? (p.wanTransport === "p2p" ? `跨公网 · P2P 直连${p.wanRttMs > 0 ? ` ${p.wanRttMs}ms` : ""}` : "跨公网 · 密文中继") : `${esc(p.ip)}:${p.port}`)} · ${esc(p.os || "LanDrop")}`;
+          const pinBtn = trustedIds.has(p.deviceId)
+            ? `<button class="pin-btn ${p.pinned ? "pinned" : ""}" data-pin-peer="${esc(p.deviceId)}" data-next-pinned="${p.pinned ? "0" : "1"}" type="button" title="${p.pinned ? "取消固定" : "固定到列表"}">${ICONS.pin(13)}</button>`
+            : "";
+          return `
+            <div class="peer-row-wrap">
+              <button class="device-card ${selected ? "selected" : ""} ${p.online ? "" : "is-offline"}" data-select-peer="${esc(p.deviceId)}" type="button" style="padding:9px 10px">
+                <div class="device-avatar" style="width:34px;height:34px">${p.online ? osIconSvg(p.os, 16) : ICONS.mac(16)}</div>
+                <div class="device-meta">
+                  <div class="device-name">${esc(p.deviceName)}</div>
+                  <div class="device-sub">${subText}</div>
                 </div>
-              `;
-            }).join("");
+                ${unreadHtml}
+                ${badge}
+              </button>
+              ${pinBtn}
+              <button class="btn btn-secondary btn-sm" data-inspect-peer="${esc(p.deviceId)}" type="button" style="padding:7px 9px">指纹</button>
+            </div>
+          `;
+        };
+
+        let peerRowsHtml = "";
+        if (peers.length === 0) {
+          peerRowsHtml = `<div style="font-size:12.5px;color:var(--text-secondary);padding:8px 4px">暂未发现附近设备。请确保手机与电脑处于同一 Wi-Fi 或热点，或下方手动添加 IP:Port。</div>`;
+        } else {
+          if (pinnedList.length) {
+            peerRowsHtml += `<div class="device-group-label"><span>已固定</span><span>${pinnedList.length}</span></div>` + pinnedList.map(renderRow).join("");
+          }
+          if (nearbyList.length) {
+            peerRowsHtml += `<div class="device-group-label"><span>附近发现</span><span>${nearbyList.length}</span></div>` + nearbyList.map(renderRow).join("");
+          }
+        }
 
         $("mDeviceList").innerHTML = peerRowsHtml;
         $("mSheetList").innerHTML = peerRowsHtml;
 
         document.querySelectorAll("[data-select-peer]").forEach(btn => {
           btn.addEventListener("click", () => handlePeerClick(btn.dataset.selectPeer));
+        });
+        document.querySelectorAll("[data-pin-peer]").forEach(btn => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const nextPinned = btn.dataset.nextPinned === "1";
+            if (bridge && typeof bridge.setPeerPinned === "function") bridge.setPeerPinned(btn.dataset.pinPeer, nextPinned);
+          });
         });
         document.querySelectorAll("[data-inspect-peer]").forEach(btn => {
           btn.addEventListener("click", (e) => {
@@ -1683,20 +2336,32 @@
           });
         });
 
-        const trusted = Array.isArray(state.trusted) ? state.trusted : [];
-        $("mTrustedCount").textContent = `${trusted.length} 台`;
-        $("mTrustedList").innerHTML = trusted.length === 0
+        $("mTrustedCount").textContent = `${trustedList.length} 台`;
+        $("mTrustedList").innerHTML = trustedList.length === 0
           ? `<div style="font-size:12px;color:var(--text-secondary)">暂无已信任设备。选择附近设备并核对 64 位指纹后即可建立互信。</div>`
-          : trusted.map(t => `
-              <div class="self-card" style="padding:8px 10px">
-                <div class="self-info" style="min-width:0;flex:1;margin-right:8px">
-                  <div class="self-name">${esc(t.deviceName)}</div>
-                  <div class="self-ip" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.fingerprint.slice(0, 24))}…</div>
+          : trustedList.map(t => {
+              const isPinned = !unpinnedSet.has(t.deviceId);
+              return `
+                <div class="self-card" style="padding:8px 10px">
+                  <div class="self-info" style="min-width:0;flex:1;margin-right:8px">
+                    <div class="self-name">${esc(t.deviceName)}</div>
+                    <div class="self-ip" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.fingerprint.slice(0, 24))}…</div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-shrink:0">
+                    <button class="btn btn-secondary btn-sm" data-toggle-pin="${esc(t.deviceId)}" data-next-pinned="${isPinned ? "0" : "1"}" type="button">${isPinned ? "取消固定" : "固定"}</button>
+                    <button class="btn btn-danger btn-sm" data-revoke-id="${esc(t.deviceId)}" type="button">撤销</button>
+                  </div>
                 </div>
-                <button class="btn btn-danger btn-sm" data-revoke-id="${esc(t.deviceId)}" type="button">撤销</button>
-              </div>
-            `).join("");
+              `;
+            }).join("");
 
+        $("mTrustedList").querySelectorAll("[data-toggle-pin]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            if (bridge && typeof bridge.setPeerPinned === "function") {
+              bridge.setPeerPinned(btn.dataset.togglePin, btn.dataset.nextPinned === "1");
+            }
+          });
+        });
         $("mTrustedList").querySelectorAll("[data-revoke-id]").forEach(btn => {
           btn.addEventListener("click", () => {
             if (bridge) bridge.revokePeer(btn.dataset.revokeId);
@@ -1801,16 +2466,17 @@
       }
 
       function handlePeerClick(deviceId) {
-        const p = (currentState && currentState.peers || []).find(x => x.deviceId === deviceId);
+        const p = getMergedPeers(currentState).find(x => x.deviceId === deviceId);
         if (!p) return;
         $("mPeerSheet").classList.remove("show");
-        if (!p.trusted || p.fingerprintMismatch) {
+        if (p.online && (!p.trusted || p.fingerprintMismatch)) {
           openTrustModal(deviceId);
           return;
         }
+        unreadByPeer.delete(deviceId);
         if (bridge) bridge.selectPeer(deviceId);
         switchTab("transfer");
-        toast(`已切换互传设备：${p.deviceName}`);
+        toast(p.online ? `已切换互传设备：${p.deviceName}` : `已打开离线对话：${p.deviceName}`);
       }
 
       function openTrustModal(deviceId) {
@@ -1822,10 +2488,13 @@
           return;
         }
         activeTrustInfo = info;
+        const isOffline = info.online === false;
         $("mTrustTitle").textContent = info.fingerprintMismatch
           ? "警告：设备指纹已变更"
-          : (info.trusted ? "已信任设备指纹" : "核对设备指纹并建立信任");
-        $("mTrustSub").textContent = `${info.deviceName} · ${info.source === "wan" ? (info.wanTransport === "p2p" ? "跨公网 P2P 直连" : "跨公网密文中继") : `${info.ip}:${info.port}`} (${info.os || "LanDrop"})`;
+          : (isOffline ? "离线 · 已信任设备" : (info.trusted ? "已信任设备指纹" : "核对设备指纹并建立信任"));
+        $("mTrustSub").textContent = isOffline
+          ? `${info.deviceName} · 当前离线（可随时撤销信任）`
+          : `${info.deviceName} · ${info.source === "tunnel" ? "跨网 HTTPS 隧道" : (info.source === "wan" ? (info.wanTransport === "p2p" ? "跨公网 P2P 直连" : "跨公网密文中继") : `${info.ip}:${info.port}`)} (${info.os || "LanDrop"})`;
         $("mTrustPeerFp").textContent = fmtFp(info.fingerprint);
         $("mTrustOwnFp").textContent = fmtFp(info.ownFingerprint);
 
@@ -1842,6 +2511,13 @@
             <button class="btn btn-secondary btn-sm" id="mActCancelTrust" type="button">关闭</button>
             <button class="btn btn-danger btn-sm" id="mActRevokeTrust" type="button">撤销旧信任</button>
           `;
+        } else if (isOffline) {
+          warnBox.style.display = "none";
+          checkRow.style.display = "none";
+          $("mTrustActions").innerHTML = `
+            <button class="btn btn-danger btn-sm" id="mActRevokeTrust" type="button">撤销信任</button>
+            <button class="btn btn-primary btn-sm" id="mActCancelTrust" type="button">关闭</button>
+          `;
         } else if (info.trusted) {
           warnBox.style.display = "none";
           checkRow.style.display = "none";
@@ -1854,7 +2530,7 @@
           checkRow.style.display = "flex";
           $("mTrustActions").innerHTML = `
             <button class="btn btn-secondary btn-sm" id="mActCancelTrust" type="button">取消</button>
-            <button class="btn btn-primary btn-sm" id="mActConfirmTrust" type="button" disabled style="opacity:0.55">信任并选择</button>
+            <button class="btn btn-primary btn-sm" id="mActConfirmTrust" type="button" disabled>信任并选择</button>
           `;
         }
 
@@ -1878,7 +2554,6 @@
         if (btnConfirm) {
           checkbox.onchange = () => {
             btnConfirm.disabled = !checkbox.checked;
-            btnConfirm.style.opacity = checkbox.checked ? "1" : "0.55";
           };
           btnConfirm.addEventListener("click", () => {
             if (!checkbox.checked) return;
@@ -1999,7 +2674,10 @@
       /* ---- Diagnostics Center with Per-Warning Ignore Toggle ---- */
       function renderDiagnostics(state) {
         if (!state) return;
-        $("mConflictSelect").value = state.conflictPolicy || "rename";
+        const pol = state.conflictPolicy || "rename";
+        const polMeta = CONFLICT_META.find(m => m.value === pol) || CONFLICT_META[0];
+        const polBtn = $("mBtnConflictPolicy");
+        if (polBtn) polBtn.textContent = `${polMeta.label.replace("（默认）", "")} ▾`;
 
         const checks = buildAllDiagChecks(state);
         const ignored = getIgnoredWarnings();
@@ -2069,6 +2747,60 @@
         } catch (_) {}
       };
 
+      window.__onLocalMedia = function (payload) {
+        try {
+          const data = typeof payload === "string" ? JSON.parse(payload) : payload;
+          if (!data || !pickerState.open || data.reqId !== pickerState.reqSeq) return;
+          pickerState.loading = false;
+          pickerState.hasPermission = Boolean(data.hasPermission);
+          pickerState.partialAccess = Boolean(data.partialAccess);
+          pickerState.items = Array.isArray(data.items) ? data.items : [];
+          renderFilePicker();
+        } catch (_) {}
+      };
+
+      window.__onMediaThumb = function (payload) {
+        try {
+          const data = typeof payload === "string" ? JSON.parse(payload) : payload;
+          if (!data || !data.uri || !data.dataUrl) return;
+          chatThumbCache.set(data.uri, data.dataUrl);
+          if (pickerState.open) {
+            const tile = $("mPickerBody").querySelector(`[data-pick-uri="${CSS.escape ? CSS.escape(data.uri) : data.uri.replace(/"/g, '\\"')}"]`);
+            if (tile && !tile.querySelector("img.picker-thumb")) {
+              const oldPh = tile.querySelector("div");
+              const img = document.createElement("img");
+              img.className = "picker-thumb";
+              img.src = data.dataUrl;
+              img.alt = "";
+              if (oldPh) tile.replaceChild(img, oldPh);
+              else tile.insertBefore(img, tile.firstChild);
+            }
+          }
+          const ph = $("mview-transfer").querySelector(`[data-thumb-uri="${CSS.escape ? CSS.escape(data.uri) : data.uri.replace(/"/g, '\\"')}"]`);
+          if (ph) {
+            const img = document.createElement("img");
+            img.className = "chat-img-thumb";
+            img.src = data.dataUrl;
+            img.alt = "";
+            img.dataset.previewId = ph.dataset.previewId || "";
+            img.addEventListener("click", () => {
+              const id = Number(img.dataset.previewId);
+              const item = currentState && Array.isArray(currentState.timeline) ? currentState.timeline.find(x => x.id === id) : null;
+              if (item) openLightbox(item);
+            });
+            ph.replaceWith(img);
+          }
+        } catch (_) {}
+      };
+
+      window.__onFullImage = function (payload) {
+        try {
+          const data = typeof payload === "string" ? JSON.parse(payload) : payload;
+          if (!data || data.reqId !== lightboxReqSeq) return;
+          if (data.dataUrl) $("mLightboxImg").src = data.dataUrl;
+        } catch (_) {}
+      };
+
       window.__onNativeEvent = function (ev) {
         try {
           const data = typeof ev === "string" ? JSON.parse(ev) : ev;
@@ -2078,7 +2810,16 @@
             tunnelConnecting = String(data.active) === "true" || data.active === true;
             renderWan(currentState);
           } else if (data.type === "openTrust" && data.deviceId) openTrustModal(data.deviceId);
-          else if (data.type === "manualAdded" && data.deviceId) {
+          else if (data.type === "remoteUntrusted") openRemoteUntrustModal(data);
+          else if (data.type === "openShareSheet") openShareSheet(data.summary || "");
+          else if (data.type === "mediaPermissionResult") {
+            if (pickerState.open) loadPickerMedia();
+          } else if (data.type === "wallpaperApplied" && data.dataUrl) {
+            customBg = String(data.dataUrl);
+            try { localStorage.setItem("landrop-mobile-custom-bg", customBg); } catch (_) {}
+            applyThemeAndWp();
+            toast("已应用自定义背景图");
+          } else if (data.type === "manualAdded" && data.deviceId) {
             $("mManualInput").value = "";
             toast(`已添加设备：${data.deviceName || data.deviceId}`);
             openTrustModal(data.deviceId);
@@ -2095,14 +2836,22 @@
       };
 
       window.__onNativeBack = function () {
-        if ($("mTrustModal").classList.contains("show")) {
-          closeTrustModal();
+        if ($("mLightbox").classList.contains("show")) { closeLightbox(); return true; }
+        if ($("mConfirmModal").classList.contains("show")) { closeConfirmModal(); return true; }
+        if ($("mRemoteUntrustModal").classList.contains("show")) {
+          closeRemoteUntrustModal();
+          if (bridge && typeof bridge.cancelRemoteTrust === "function") bridge.cancelRemoteTrust();
           return true;
         }
-        if ($("mPeerSheet").classList.contains("show")) {
-          $("mPeerSheet").classList.remove("show");
+        if ($("mShareSheet").classList.contains("show")) {
+          closeShareSheet();
+          if (bridge && typeof bridge.cancelPendingShare === "function") bridge.cancelPendingShare();
           return true;
         }
+        if ($("mFilePickerSheet").classList.contains("show")) { closeFilePicker(); return true; }
+        if ($("mActionSheet").classList.contains("show")) { closeActionSheet(); return true; }
+        if ($("mTrustModal").classList.contains("show")) { closeTrustModal(); return true; }
+        if ($("mPeerSheet").classList.contains("show")) { $("mPeerSheet").classList.remove("show"); return true; }
         if (activeTab !== "transfer") {
           switchTab("transfer");
           return true;
@@ -2130,7 +2879,97 @@
       $("mBtnCloseTrust").addEventListener("click", closeTrustModal);
       $("mTrustModal").addEventListener("click", (e) => { if (e.target === $("mTrustModal")) closeTrustModal(); });
 
-      $("mBtnAddFile").addEventListener("click", () => { if (bridge) bridge.pickFilesToSend(); });
+      $("mBtnClearChat").addEventListener("click", () => {
+        const p = selectedPeerOf(currentState);
+        if (!p) return;
+        openConfirmModal({
+          title: "清空当前设备对话",
+          desc: `仅清除与「${p.deviceName}」的聊天与传输记录，不会删除已接收的文件，也不会影响其他设备。`,
+          okText: "清空记录",
+          onConfirm: () => { if (bridge && typeof bridge.clearPeerHistory === "function") bridge.clearPeerHistory(p.deviceId); },
+        });
+      });
+
+      $("mBtnCloseActionSheet").addEventListener("click", closeActionSheet);
+      $("mActionSheet").addEventListener("click", (e) => { if (e.target === $("mActionSheet")) closeActionSheet(); });
+
+      $("mBtnClosePicker").addEventListener("click", closeFilePicker);
+      $("mPickerCancelBtn").addEventListener("click", closeFilePicker);
+      $("mFilePickerSheet").addEventListener("click", (e) => { if (e.target === $("mFilePickerSheet")) closeFilePicker(); });
+      $("mPickerSearch").addEventListener("input", (e) => {
+        pickerState.query = e.target.value || "";
+        clearTimeout(pickerState._searchT);
+        pickerState._searchT = setTimeout(loadPickerMedia, 180);
+      });
+      $("mPickerSystemBtn").addEventListener("click", () => {
+        const mode = pickerState.mode;
+        closeFilePicker();
+        if (bridge && typeof bridge.openSystemFilePicker === "function") bridge.openSystemFilePicker(mode);
+      });
+      $("mPickerFolderBtn").addEventListener("click", () => {
+        closeFilePicker();
+        if (bridge && typeof bridge.pickFolderToSend === "function") bridge.pickFolderToSend();
+      });
+      $("mPickerConfirmBtn").addEventListener("click", () => {
+        const picked = Array.from(pickerState.selected.values());
+        if (!picked.length) return;
+        const mode = pickerState.mode;
+        closeFilePicker();
+        if (!bridge) return;
+        if (mode === "shared") {
+          bridge.importPickedToShared(JSON.stringify(picked.map(x => x.uri)));
+        } else {
+          bridge.sendPickedItems(JSON.stringify(picked.map(x => ({ uri: x.uri, source: x.source, relPath: x.relPath }))));
+        }
+      });
+
+      $("mBtnCloseShareSheet").addEventListener("click", () => {
+        closeShareSheet();
+        if (bridge && typeof bridge.cancelPendingShare === "function") bridge.cancelPendingShare();
+      });
+      $("mShareSheet").addEventListener("click", (e) => {
+        if (e.target === $("mShareSheet")) {
+          closeShareSheet();
+          if (bridge && typeof bridge.cancelPendingShare === "function") bridge.cancelPendingShare();
+        }
+      });
+      $("mShareRefreshBtn").addEventListener("click", () => { if (bridge) bridge.refreshPeers(); toast("正在刷新附近设备…"); });
+
+      $("mBtnCloseRemoteUntrust").addEventListener("click", () => {
+        closeRemoteUntrustModal();
+        if (bridge && typeof bridge.cancelRemoteTrust === "function") bridge.cancelRemoteTrust();
+      });
+      $("mBtnCancelRemoteUntrust").addEventListener("click", () => {
+        closeRemoteUntrustModal();
+        if (bridge && typeof bridge.cancelRemoteTrust === "function") bridge.cancelRemoteTrust();
+      });
+      $("mBtnRetryRemoteUntrust").addEventListener("click", () => {
+        closeRemoteUntrustModal();
+        if (bridge && typeof bridge.retryRemoteTrust === "function") bridge.retryRemoteTrust();
+      });
+      $("mRemoteUntrustModal").addEventListener("click", (e) => {
+        if (e.target === $("mRemoteUntrustModal")) {
+          closeRemoteUntrustModal();
+          if (bridge && typeof bridge.cancelRemoteTrust === "function") bridge.cancelRemoteTrust();
+        }
+      });
+
+      $("mBtnCloseConfirm").addEventListener("click", closeConfirmModal);
+      $("mBtnCancelConfirm").addEventListener("click", closeConfirmModal);
+      $("mConfirmModal").addEventListener("click", (e) => { if (e.target === $("mConfirmModal")) closeConfirmModal(); });
+      $("mBtnOkConfirm").addEventListener("click", () => {
+        const cb = confirmCallback;
+        closeConfirmModal();
+        if (typeof cb === "function") cb();
+      });
+
+      $("mBtnLightboxClose").addEventListener("click", closeLightbox);
+      $("mLightbox").addEventListener("click", (e) => { if (e.target === $("mLightbox")) closeLightbox(); });
+      $("mBtnLightboxOpenExt").addEventListener("click", () => {
+        if (lightboxItemId && bridge) bridge.openReceivedFile(lightboxItemId);
+      });
+
+      $("mBtnAddFile").addEventListener("click", () => openFilePicker("send"));
       $("mBtnSend").addEventListener("click", () => {
         const v = $("mMsgInput").value.trim();
         if (!v) return;
@@ -2193,10 +3032,10 @@
         else if (bridge && typeof bridge.refreshShared === "function") { bridge.refreshShared(); toast("已刷新本机共享箱"); }
         else if (bridge) { bridge.refreshPeers(); toast("已刷新本机共享箱"); }
       });
-      $("mBtnSharedAdd").addEventListener("click", () => { if (bridge) bridge.pickSharedFiles(); });
-      $("mBtnPickSharedDir").addEventListener("click", () => { if (bridge && typeof bridge.pickSharedDir === "function") bridge.pickSharedDir(); });
+      $("mBtnSharedAdd").addEventListener("click", () => openFilePicker("shared"));
+      $("mBtnPickSharedDir").addEventListener("click", () => openDirSheet("shared"));
       $("mBtnResetSharedDir").addEventListener("click", () => { if (bridge && typeof bridge.resetSharedDir === "function") bridge.resetSharedDir(); });
-      $("mBtnPickReceiveDir").addEventListener("click", () => { if (bridge) bridge.pickReceiveDir(); });
+      $("mBtnPickReceiveDir").addEventListener("click", () => openDirSheet("receive"));
       $("mBtnResetReceiveDir").addEventListener("click", () => { if (bridge) bridge.resetReceiveDir(); });
 
       document.querySelectorAll("[data-mtheme]").forEach(btn => {
@@ -2227,7 +3066,7 @@
         $("mBlurVal").textContent = `${glassBlur}px`;
       });
 
-      $("mBtnUploadBg").addEventListener("click", () => $("mBgInput").click());
+      $("mBtnUploadBg").addEventListener("click", () => openFilePicker("wallpaper"));
       $("mBgInput").addEventListener("change", (e) => {
         const f = e.target.files && e.target.files[0];
         if (!f) return;
@@ -2241,10 +3080,7 @@
         r.readAsDataURL(f);
       });
 
-      $("mConflictSelect").addEventListener("change", (e) => {
-        if (bridge) bridge.setConflictPolicy(e.target.value);
-        toast("同名文件冲突策略已更新");
-      });
+      $("mBtnConflictPolicy").addEventListener("click", openConflictSheet);
 
       $("mBtnCopyDiag").addEventListener("click", () => {
         const report = buildSanitizedReport(currentState);

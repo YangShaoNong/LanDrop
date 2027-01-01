@@ -119,6 +119,79 @@ function esc(str) {
     .replaceAll('"', "&quot;");
 }
 
+function isImageName(name) {
+  return /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(String(name || ""));
+}
+
+let lightboxRevealRel = "";
+function openLightbox(src, title, revealRelPath = "") {
+  const modal = $("imgLightbox");
+  const img = $("lightboxImg");
+  if (!modal || !img || !src) return;
+  img.src = src;
+  const nameEl = $("lightboxName");
+  if (nameEl) nameEl.textContent = title || "";
+  lightboxRevealRel = revealRelPath || "";
+  const revBtn = $("btnLightboxReveal");
+  if (revBtn) revBtn.style.display = lightboxRevealRel ? "" : "none";
+  modal.classList.add("show");
+}
+
+function closeLightbox() {
+  const modal = $("imgLightbox");
+  if (modal) modal.classList.remove("show");
+  const img = $("lightboxImg");
+  if (img) img.removeAttribute("src");
+  lightboxRevealRel = "";
+}
+
+let confirmCallback = null;
+function openConfirmModal({ title = "确认操作", desc = "", okText = "确认", onConfirm = null }) {
+  const modal = $("confirmModal");
+  if (!modal) {
+    if (typeof onConfirm === "function") onConfirm();
+    return;
+  }
+  const t = $("confirmTitle");
+  const d = $("confirmDesc");
+  const ok = $("btnOkConfirm");
+  if (t) t.textContent = title;
+  if (d) d.textContent = desc;
+  if (ok) ok.textContent = okText;
+  confirmCallback = onConfirm;
+  modal.classList.add("show");
+}
+
+function closeConfirmModal() {
+  const modal = $("confirmModal");
+  if (modal) modal.classList.remove("show");
+  confirmCallback = null;
+}
+
+function maybeRequestNotificationPermission() {
+  if (state.notifAsked) return;
+  state.notifAsked = true;
+  try {
+    if (typeof Notification !== "undefined" && Notification.permission === "default" && typeof Notification.requestPermission === "function") {
+      Promise.resolve(Notification.requestPermission()).catch(() => {});
+    }
+  } catch {}
+}
+
+function maybeNotifyIncoming(m) {
+  try {
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    const isHidden = (typeof document !== "undefined") && (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()));
+    if (!isHidden) return;
+    const sender = m.peerName || "附近设备";
+    const body = m.type === "text" ? String(m.text || "").slice(0, 120) : `发来文件：${m.filename || "文件"}`;
+    const n = new Notification(`LanDrop · ${sender}`, { body });
+    if (n && typeof n.onclick !== "undefined") {
+      n.onclick = () => { try { window.focus?.(); n.close?.(); } catch {} };
+    }
+  } catch {}
+}
+
 function loadSavedSharedRoots() {
   if (!api.mockMode) return;
   try {
@@ -301,6 +374,9 @@ function syncUnreadCounts() {
     if (m.direction === "received" && m.peer_id && (m.peer_id !== state.selectedPeerId || state.view !== "transfer")) {
       state.unreadByPeer.set(m.peer_id, (state.unreadByPeer.get(m.peer_id) || 0) + 1);
     }
+    if (m.direction === "received" && typeof maybeNotifyIncoming === "function") {
+      maybeNotifyIncoming(m);
+    }
   }
 }
 
@@ -461,6 +537,10 @@ function renderPeers() {
 function renderHeader() {
   const peer = selectedPeer();
   renderComposerState(peer);
+  const btnClear = $("btnClearChat");
+  if (btnClear) {
+    btnClear.disabled = !peer || !api.messages.some(m => m.peer_id === peer.device_id);
+  }
   if (!peer) {
     $("headerAvatar").innerHTML = ICONS.wan(18);
     $("headerTitle").textContent = api.backendOffline ? "后端服务未连接" : "未选择设备";
@@ -542,7 +622,7 @@ function renderTimeline() {
     if (m.type === "text") {
       return `
         <div class="msg-row ${rowCls}">
-          <div class="bubble">${esc(m.text)}</div>
+          <div class="bubble" data-copy-text="${esc(m.text)}" title="点击复制文字">${esc(m.text)}</div>
           <div class="msg-meta">${metaLabel}</div>
         </div>
       `;
@@ -581,6 +661,10 @@ function renderTimeline() {
       : `<button class="btn btn-primary btn-sm" data-act="resume" data-id="${esc(m.id)}">断点重试</button>
          <button class="btn btn-danger btn-sm" data-act="cancel" data-id="${esc(m.id)}">移除</button>`;
 
+    const thumbHtml = m.status === "done" && m.previewUrl && isImageName(m.filename)
+      ? `<img class="chat-img-thumb" src="${esc(m.previewUrl)}" alt="${esc(m.filename)}" loading="lazy" data-lightbox-src="${esc(m.previewUrl)}" data-lightbox-name="${esc(m.filename)}" data-lightbox-rel="${!isMe && !api.mockMode ? esc(m.rel_path || m.filename) : ""}" onerror="this.style.display='none'">`
+      : "";
+
     return `
       <div class="msg-row ${rowCls}">
         <div class="file-card">
@@ -592,6 +676,7 @@ function renderTimeline() {
             </div>
             <span class="pill-badge ${m.status === "done" ? "pill-ok" : m.status === "paused" ? "pill-warn" : m.status === "error" ? "pill-danger" : "pill-neutral"}">${pct}%</span>
           </div>
+          ${thumbHtml}
           <div class="progress-track">
             <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
           </div>
@@ -604,6 +689,28 @@ function renderTimeline() {
       </div>
     `;
   }).join("");
+
+  box.querySelectorAll(".bubble[data-copy-text]").forEach(bubble => {
+    bubble.addEventListener("click", async () => {
+      try {
+        const sel = window.getSelection?.()?.toString();
+        if (sel) return;
+      } catch {}
+      const txt = bubble.dataset.copyText || "";
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast("已复制文字");
+      } catch {
+        toast("复制失败，请长按或划选复制");
+      }
+    });
+  });
+
+  box.querySelectorAll(".chat-img-thumb[data-lightbox-src]").forEach(img => {
+    img.addEventListener("click", () => {
+      openLightbox(img.dataset.lightboxSrc, img.dataset.lightboxName, img.dataset.lightboxRel);
+    });
+  });
 
   box.querySelectorAll("[data-act]").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -1530,6 +1637,7 @@ async function handleFilesUpload(fileList) {
     openPairModal(false);
     return;
   }
+  maybeRequestNotificationPermission();
 
   for (const f of files) {
     const relPath = f.webkitRelativePath || f.name;
@@ -1640,6 +1748,7 @@ function bindEvents() {
       openPairModal(false);
       return;
     }
+    maybeRequestNotificationPermission();
     try {
       await api.sendClipboard(peer, text);
       ta.value = "";
@@ -1695,6 +1804,58 @@ function bindEvents() {
   });
   $("btnCloseIntegrity")?.addEventListener("click", () => $("integrityModal").classList.remove("show"));
   $("btnOkIntegrity")?.addEventListener("click", () => $("integrityModal").classList.remove("show"));
+
+  $("btnClearChat")?.addEventListener("click", () => {
+    const peer = selectedPeer();
+    if (!peer) return;
+    openConfirmModal({
+      title: "清空当前设备对话",
+      desc: `仅清除与「${peer.device_name}」的聊天与传输记录，不会删除已接收的文件，也不会影响其他设备。`,
+      okText: "清空记录",
+      onConfirm: async () => {
+        try {
+          await api.clearPeerHistory(peer.device_id);
+          renderHeader();
+          renderTimeline();
+          toast("已清空该设备对话记录");
+        } catch (err) {
+          toast(`清空失败：${err.message}`);
+        }
+      },
+    });
+  });
+
+  $("btnLightboxClose")?.addEventListener("click", closeLightbox);
+  $("imgLightbox")?.addEventListener("click", (e) => {
+    if (e.target === $("imgLightbox")) closeLightbox();
+  });
+  $("btnLightboxReveal")?.addEventListener("click", async () => {
+    if (!lightboxRevealRel) return;
+    try {
+      await api.openFolder("downloads", lightboxRevealRel);
+      toast("已在系统文件管理器中定位该文件");
+    } catch (err) {
+      toast(err.message || "无法定位该文件");
+    }
+  });
+
+  $("btnCloseConfirm")?.addEventListener("click", closeConfirmModal);
+  $("btnCancelConfirm")?.addEventListener("click", closeConfirmModal);
+  $("confirmModal")?.addEventListener("click", (e) => {
+    if (e.target === $("confirmModal")) closeConfirmModal();
+  });
+  $("btnOkConfirm")?.addEventListener("click", async () => {
+    const cb = confirmCallback;
+    closeConfirmModal();
+    if (typeof cb === "function") await cb();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if ($("imgLightbox")?.classList.contains("show")) closeLightbox();
+      else if ($("confirmModal")?.classList.contains("show")) closeConfirmModal();
+    }
+  });
 
   // Integrated macOS native window dragging & double-click zoom (DSH-style titlebar)
   const macBridge = window.webkit?.messageHandlers?.landropWindow;

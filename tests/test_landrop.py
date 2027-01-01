@@ -1797,5 +1797,104 @@ class TestLanDropEndToEnd(unittest.TestCase):
             self.mac_state.tunnel.handle_bye(win_id)
             self.win_state.tunnel._test_ssl_context = None
 
+    def test_28_preview_peer_clear_and_incremental_skip(self):
+        # 1. Prepare received image & non-image files under Mac download_dir
+        dl_dir = Path(self.mac_cfg.download_dir)
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        png_bytes = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+            "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+        )
+        img_path = dl_dir / "tiny.png"
+        img_path.write_bytes(png_bytes)
+        txt_path = dl_dir / "note.txt"
+        txt_path.write_text("hello", encoding="utf-8")
+
+        self.mac_state.clear()
+        img_entry = self.mac_state.add_history({
+            "direction": "received", "filename": "tiny.png", "rel_path": "tiny.png",
+            "size": len(png_bytes), "peer": "PeerA", "peer_id": "peer-a",
+        })
+        txt_entry = self.mac_state.add_history({
+            "direction": "received", "filename": "note.txt", "rel_path": "note.txt",
+            "size": 5, "peer": "PeerA", "peer_id": "peer-a",
+        })
+        sent_entry = self.mac_state.add_history({
+            "direction": "sent", "filename": "tiny.png", "rel_path": "tiny.png",
+            "size": len(png_bytes), "peer": "PeerB", "peer_id": "peer-b",
+        })
+        self.mac_state.add_message("hi A", "PeerA", "received", peer_id="peer-a", peer_name="PeerA")
+        self.mac_state.add_message("hi B", "PeerB", "received", peer_id="peer-b", peer_name="PeerB")
+
+        mac_port = self.mac_cfg.http_port
+        def local_req(method, path, extra=None):
+            c = http.client.HTTPConnection("127.0.0.1", mac_port, timeout=5)
+            try:
+                hdrs = {"Host": f"127.0.0.1:{mac_port}"}
+                if extra:
+                    hdrs.update(extra)
+                c.request(method, path, headers=hdrs)
+                r = c.getresponse()
+                return r.status, r.getheader("Content-Type"), r.read()
+            finally:
+                c.close()
+
+        # 2. Loopback preview: valid image -> 200, non-image -> 415, sent -> 404, missing -> 404
+        st, ct, body = local_req("GET", f"/api/preview?id={img_entry['id']}")
+        self.assertEqual(st, 200)
+        self.assertEqual(ct, "image/png")
+        self.assertEqual(body, png_bytes)
+
+        st, _, _ = local_req("GET", f"/api/preview?id={txt_entry['id']}")
+        self.assertEqual(st, 415)
+
+        st, _, _ = local_req("GET", f"/api/preview?id={sent_entry['id']}")
+        self.assertEqual(st, 404)
+
+        st, _, _ = local_req("GET", "/api/preview?id=999999")
+        self.assertEqual(st, 404)
+
+        # 3. Per-peer DELETE /api/history?peer_id=peer-a leaves peer-b untouched
+        st, _, body = local_req("DELETE", "/api/history?peer_id=peer-a", {"X-LanDrop-Local": "1"})
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body.decode("utf-8"))["ok"])
+
+        snap = self.mac_state.snapshot()
+        self.assertEqual([h["peer_id"] for h in snap["history"]], ["peer-b"])
+        self.assertEqual([m["peer_id"] for m in snap["messages"]], ["peer-b"])
+
+        # 4. TLS peer request to /api/preview must be denied with 403
+        tls_ctx = ssl.create_default_context()
+        tls_ctx.check_hostname = False
+        tls_ctx.verify_mode = ssl.CERT_NONE
+        tconn = http.client.HTTPSConnection("127.0.0.1", mac_port, context=tls_ctx, timeout=5)
+        try:
+            tconn.request("GET", f"/api/preview?id={img_entry['id']}")
+            tresp = tconn.getresponse()
+            tresp.read()
+            self.assertEqual(tresp.status, 403)
+        finally:
+            tconn.close()
+
+        # 5. Incremental identical-file skip under conflict='overwrite'
+        same_sha = hashlib.sha256(png_bytes).hexdigest()
+        res_same = self.mac_state.resumable.init_session(
+            sender_id="win-test", sender_name="Win", rel_path_raw="tiny.png",
+            size=len(png_bytes), sha256=same_sha, conflict="overwrite",
+        )
+        self.assertTrue(res_same["ok"])
+        self.assertTrue(res_same["skipped"])
+        self.assertTrue(res_same.get("identical"))
+        self.assertEqual(res_same["upload_id"], "")
+
+        diff_bytes = b"changed-content"
+        res_diff = self.mac_state.resumable.init_session(
+            sender_id="win-test", sender_name="Win", rel_path_raw="tiny.png",
+            size=len(diff_bytes), sha256=hashlib.sha256(diff_bytes).hexdigest(), conflict="overwrite",
+        )
+        self.assertTrue(res_diff["ok"])
+        self.assertFalse(res_diff["skipped"])
+        self.assertTrue(res_diff["upload_id"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

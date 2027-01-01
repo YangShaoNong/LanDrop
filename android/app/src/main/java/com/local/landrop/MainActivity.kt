@@ -29,7 +29,6 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -41,6 +40,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     companion object {
@@ -51,14 +51,16 @@ class MainActivity : AppCompatActivity() {
     private val appVersion: String by lazy {
         runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.2"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "3.0.3-beta11"
     }
 
     private lateinit var engine: LanDropEngine
+    private lateinit var mediaBrowser: MediaBrowser
     private lateinit var root: FrameLayout
     private lateinit var webView: WebView
 
     private val handler = Handler(Looper.getMainLooper())
+    private val mediaPool = Executors.newFixedThreadPool(3)
     private val diagLogs = CopyOnWriteArrayList<String>()
 
     @Volatile private var pageLoaded = false
@@ -71,6 +73,10 @@ class MainActivity : AppCompatActivity() {
     private var pendingFileId: String? = null
     private var pendingFileFingerprint: String? = null
     private var pendingFileUrl: String? = null
+    private var pendingRemoteTrustRetry: (() -> Unit)? = null
+    private var pendingShareUris: List<Uri> = emptyList()
+    private var pendingShareText: String? = null
+    private var pendingShareSummary: String = ""
     private var webFileChooserCallback: ValueCallback<Array<Uri>>? = null
 
     private val ticker = object : Runnable {
@@ -148,6 +154,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val wallpaperPickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        applyWallpaperAsync(uri.toString())
+    }
+
+    private val sendFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val id = pendingFileId
+        val url = pendingFileUrl
+        val fingerprint = pendingFileFingerprint
+        pendingFileId = null
+        pendingFileUrl = null
+        pendingFileFingerprint = null
+        if (uri == null) return@registerForActivityResult
+        val target = engine.selectedPeer()
+        if (target == null || target.deviceId != id || target.url != url || target.fingerprint != fingerprint) {
+            emitEvent("toast", "原设备已离线或发生变化，未发送文件夹，请重新选择")
+            return@registerForActivityResult
+        }
+        emitEvent("toast", "正在扫描文件夹内容…")
+        mediaPool.execute {
+            val entries = mediaBrowser.collectFolderEntries(uri)
+            runOnUiThread {
+                if (entries.isEmpty()) {
+                    emitEvent("toast", "所选文件夹为空或无法读取")
+                    return@runOnUiThread
+                }
+                withMutualTrust(target) {
+                    engine.sendFilesWithRelPaths(target, entries, allowInternalShared = false)
+                    emitEvent("toast", "开始发送文件夹（${entries.size} 个文件）给 ${target.deviceName}")
+                    pushStateToWeb()
+                }
+            }
+        }
+    }
+
+    private val mediaPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val granted = mediaBrowser.hasMediaPermission()
+        val partial = mediaBrowser.isPartialMediaAccess()
+        logDiag("媒体权限状态：granted=$granted, partial=$partial")
+        emitEvent("mediaPermissionResult", "", mapOf("granted" to granted, "partial" to partial))
+    }
+
     private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         logDiag(if (granted) "通知权限已授予" else "通知权限未授予（前台保活通知可能受限）")
         pushStateToWeb()
@@ -179,6 +227,7 @@ class MainActivity : AppCompatActivity() {
 
         supportActionBar?.hide()
         engine = LanDropEngine.get(applicationContext)
+        mediaBrowser = MediaBrowser(applicationContext, engine.fileStore)
         logDiag("LanDrop Android v$appVersion 启动（API ${Build.VERSION.SDK_INT}）")
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -225,6 +274,9 @@ class MainActivity : AppCompatActivity() {
                     pageLoaded = true
                     pushSafeAreaToWeb()
                     pushStateToWeb()
+                    if (pendingShareUris.isNotEmpty() || !pendingShareText.isNullOrBlank()) {
+                        emitEvent("openShareSheet", "", mapOf("summary" to pendingShareSummary))
+                    }
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -278,6 +330,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        engine.appInForeground = true
         engine.resumeNetworking()
         engine.rescanNow()
         engine.wan.pingActiveSessions()
@@ -288,6 +341,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        engine.appInForeground = false
         super.onStop()
         handler.removeCallbacks(ticker)
     }
@@ -295,6 +349,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         webFileChooserCallback?.onReceiveValue(null)
         webFileChooserCallback = null
+        pendingRemoteTrustRetry = null
+        mediaPool.shutdownNow()
         webView.removeJavascriptInterface("AndroidBridge")
         webView.destroy()
         super.onDestroy()
@@ -422,6 +478,7 @@ class MainActivity : AppCompatActivity() {
                     .put("timeLabel", formatClock(item.timestamp))
                     .put("savedUri", item.savedUri)
                     .put("savedPath", item.savedPath)
+                    .put("sourceUri", item.sourceUri)
                     .put("speedBps", effBps)
                     .put("speedText", formatSpeed(effBps))
                     .put("etaSec", effEta)
@@ -459,6 +516,7 @@ class MainActivity : AppCompatActivity() {
             .put("conflictPolicy", engine.conflictPolicy())
             .put("peers", peersArr)
             .put("trusted", trustedArr)
+            .put("unpinnedPeers", JSONArray().apply { s.unpinnedPeers.forEach { put(it) } })
             .put("timeline", timelineArr)
             .put("shared", sharedArr)
             .put("wan", engine.wan.statusJson())
@@ -606,20 +664,25 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun selectPeer(deviceId: String) {
             runOnUiThread {
-                val peer = engine.uiState().peers.firstOrNull { it.deviceId == deviceId }
-                if (peer == null) {
-                    emitEvent("toast", "设备已离线，请刷新设备列表")
+                val s = engine.uiState()
+                val peer = s.peers.firstOrNull { it.deviceId == deviceId }
+                if (peer != null) {
+                    if (!engine.isTrusted(peer)) {
+                        emitEvent("openTrust", "", mapOf("deviceId" to peer.deviceId))
+                        return@runOnUiThread
+                    }
+                    if (engine.selectPeer(peer)) {
+                        logDiag("切换互传设备：${peer.deviceName}")
+                        pushStateToWeb()
+                    } else {
+                        emitEvent("toast", "设备状态已变更，请刷新后重试")
+                    }
                     return@runOnUiThread
                 }
-                if (!engine.isTrusted(peer)) {
-                    emitEvent("openTrust", "", mapOf("deviceId" to peer.deviceId))
-                    return@runOnUiThread
-                }
-                if (engine.selectPeer(peer)) {
-                    logDiag("切换互传设备：${peer.deviceName}")
+                if (s.trusted.any { it.deviceId == deviceId } && engine.selectPeerById(deviceId)) {
                     pushStateToWeb()
                 } else {
-                    emitEvent("toast", "设备状态已变更，请刷新后重试")
+                    emitEvent("toast", "设备已离线，请刷新设备列表")
                 }
             }
         }
@@ -628,12 +691,31 @@ class MainActivity : AppCompatActivity() {
         fun inspectPeer(deviceId: String): String {
             val s = engine.uiState()
             val peer = s.peers.firstOrNull { it.deviceId == deviceId }
-                ?: return JSONObject().put("found", false).toString()
             val trustedEntry = s.trusted.firstOrNull { it.deviceId == deviceId }
+            if (peer == null) {
+                if (trustedEntry == null) return JSONObject().put("found", false).toString()
+                return JSONObject()
+                    .put("found", true)
+                    .put("online", false)
+                    .put("deviceId", trustedEntry.deviceId)
+                    .put("deviceName", trustedEntry.deviceName)
+                    .put("ip", "")
+                    .put("port", 0)
+                    .put("os", "")
+                    .put("source", "offline")
+                    .put("wanTransport", "")
+                    .put("wanRttMs", 0)
+                    .put("fingerprint", trustedEntry.fingerprint)
+                    .put("ownFingerprint", s.fingerprint)
+                    .put("trusted", true)
+                    .put("fingerprintMismatch", false)
+                    .toString()
+            }
             val trusted = trustedEntry != null && trustedEntry.fingerprint == peer.fingerprint
             val mismatch = trustedEntry != null && trustedEntry.fingerprint != peer.fingerprint
             return JSONObject()
                 .put("found", true)
+                .put("online", true)
                 .put("deviceId", peer.deviceId)
                 .put("deviceName", peer.deviceName)
                 .put("ip", peer.ip)
@@ -647,6 +729,224 @@ class MainActivity : AppCompatActivity() {
                 .put("trusted", trusted)
                 .put("fingerprintMismatch", mismatch)
                 .toString()
+        }
+
+        @JavascriptInterface
+        fun setPeerPinned(deviceId: String, pinned: Boolean) {
+            engine.setPeerPinned(deviceId, pinned)
+            runOnUiThread {
+                emitEvent("toast", if (pinned) "已固定到设备列表" else "已取消固定（可在已信任设备管理中重新固定）")
+                pushStateToWeb()
+            }
+        }
+
+        @JavascriptInterface
+        fun clearPeerHistory(peerId: String) {
+            engine.clearPeerHistory(peerId)
+            runOnUiThread {
+                emitEvent("toast", "已清空该设备对话记录")
+                pushStateToWeb()
+            }
+        }
+
+        @JavascriptInterface
+        fun retryRemoteTrust() {
+            runOnUiThread {
+                val cb = pendingRemoteTrustRetry
+                pendingRemoteTrustRetry = null
+                cb?.invoke()
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelRemoteTrust() {
+            runOnUiThread { pendingRemoteTrustRetry = null }
+        }
+
+        @JavascriptInterface
+        fun sendPendingShareTo(deviceId: String) {
+            runOnUiThread {
+                val peer = engine.uiState().peers.firstOrNull { it.deviceId == deviceId }
+                val uris = pendingShareUris
+                val text = pendingShareText
+                if (peer == null) {
+                    emitEvent("toast", "该设备已离线，请刷新后重试")
+                    return@runOnUiThread
+                }
+                pendingShareUris = emptyList()
+                pendingShareText = null
+                pendingShareSummary = ""
+                sendSharedIntent(peer, uris, text)
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelPendingShare() {
+            runOnUiThread {
+                pendingShareUris = emptyList()
+                pendingShareText = null
+                pendingShareSummary = ""
+            }
+        }
+
+        @JavascriptInterface
+        fun hasMediaPermission(): Boolean = mediaBrowser.hasMediaPermission()
+
+        @JavascriptInterface
+        fun isPartialMediaAccess(): Boolean = mediaBrowser.isPartialMediaAccess()
+
+        @JavascriptInterface
+        fun requestMediaPermission() {
+            runOnUiThread {
+                runCatching { mediaPermissionLauncher.launch(mediaBrowser.requiredMediaPermissions()) }
+            }
+        }
+
+        @JavascriptInterface
+        fun listLocalMedia(category: String, query: String, reqId: Int) {
+            mediaPool.execute {
+                val items = mediaBrowser.listMedia(category, query, limit = 80)
+                val arr = JSONArray()
+                for (it in items) arr.put(it.toJson())
+                val payload = JSONObject()
+                    .put("reqId", reqId)
+                    .put("category", category)
+                    .put("hasPermission", mediaBrowser.hasMediaPermission())
+                    .put("partialAccess", mediaBrowser.isPartialMediaAccess())
+                    .put("items", arr)
+                    .toString()
+                runOnUiThread {
+                    if (pageLoaded && !isFinishing && !isDestroyed) {
+                        webView.evaluateJavascript("window.__onLocalMedia && window.__onLocalMedia(${JSONObject.quote(payload)})", null)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun requestMediaThumb(uri: String, maxPx: Int) {
+            if (uri.isBlank()) return
+            val clamped = maxPx.coerceIn(96, 360)
+            mediaPool.execute {
+                val dataUrl = mediaBrowser.getThumbnailDataUrl(uri, clamped) ?: return@execute
+                val payload = JSONObject().put("uri", uri).put("dataUrl", dataUrl).toString()
+                runOnUiThread {
+                    if (pageLoaded && !isFinishing && !isDestroyed) {
+                        webView.evaluateJavascript("window.__onMediaThumb && window.__onMediaThumb(${JSONObject.quote(payload)})", null)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun requestFullImage(uri: String, savedPath: String, reqId: Int) {
+            mediaPool.execute {
+                val dataUrl = mediaBrowser.getFullImageDataUrl(uri, savedPath, maxPx = 1280).orEmpty()
+                val payload = JSONObject().put("reqId", reqId).put("dataUrl", dataUrl).toString()
+                runOnUiThread {
+                    if (pageLoaded && !isFinishing && !isDestroyed) {
+                        webView.evaluateJavascript("window.__onFullImage && window.__onFullImage(${JSONObject.quote(payload)})", null)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun sendPickedItems(itemsJson: String) {
+            runOnUiThread {
+                val target = engine.selectedPeer()
+                if (target == null) {
+                    emitEvent("toast", "请先选择在线的目标设备")
+                    return@runOnUiThread
+                }
+                val arr = runCatching { JSONArray(itemsJson) }.getOrNull() ?: return@runOnUiThread
+                val sharedPaths = ArrayList<String>()
+                val externalEntries = ArrayList<Pair<Uri, String>>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val src = o.optString("source", "")
+                    val uriStr = o.optString("uri", "")
+                    val rel = o.optString("relPath", "")
+                    if (src == "shared" || uriStr.startsWith("shared:")) {
+                        val p = rel.ifBlank { uriStr.removePrefix("shared:") }
+                        if (p.isNotBlank()) sharedPaths.add(p)
+                    } else if (uriStr.isNotBlank()) {
+                        val u = runCatching { Uri.parse(uriStr) }.getOrNull() ?: continue
+                        externalEntries.add(u to rel)
+                    }
+                }
+                if (sharedPaths.isEmpty() && externalEntries.isEmpty()) return@runOnUiThread
+                withMutualTrust(target) {
+                    var totalSent = 0
+                    if (externalEntries.isNotEmpty()) {
+                        engine.sendFilesWithRelPaths(target, externalEntries, allowInternalShared = false)
+                        totalSent += externalEntries.size
+                    }
+                    if (sharedPaths.isNotEmpty()) {
+                        totalSent += engine.sendSharedFilesToPeer(target, sharedPaths)
+                    }
+                    if (totalSent > 0) {
+                        emitEvent("toast", "开始发送 $totalSent 个文件给 ${target.deviceName}")
+                        pushStateToWeb()
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun importPickedToShared(urisJson: String) {
+            val arr = runCatching { JSONArray(urisJson) }.getOrNull() ?: return
+            val uris = ArrayList<Uri>()
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "")
+                if (s.isNotBlank() && !s.startsWith("shared:")) {
+                    runCatching { Uri.parse(s) }.getOrNull()?.let { uris.add(it) }
+                }
+            }
+            if (uris.isEmpty()) return
+            emitEvent("toast", "正在加入共享箱…")
+            engine.importToShared(uris) { count, error ->
+                runOnUiThread {
+                    val msg = if (error != null) "已加入 $count 个，部分失败：$error" else "已加入共享箱：$count 个文件"
+                    logDiag("共享箱导入：$msg")
+                    emitEvent("toast", msg)
+                    pushStateToWeb()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun applyWallpaperFromUri(uriStr: String) {
+            if (uriStr.isBlank()) return
+            applyWallpaperAsync(uriStr)
+        }
+
+        @JavascriptInterface
+        fun openSystemFilePicker(mode: String) {
+            runOnUiThread {
+                when (mode) {
+                    "shared" -> sharedImportLauncher.launch(arrayOf("*/*"))
+                    "wallpaper" -> wallpaperPickerLauncher.launch("image/*")
+                    else -> pickFilesToSend()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun pickFolderToSend() {
+            runOnUiThread {
+                val peer = engine.selectedPeer()
+                if (peer == null) {
+                    emitEvent("toast", "请先选择在线的目标设备")
+                    return@runOnUiThread
+                }
+                withMutualTrust(peer) {
+                    pendingFileId = peer.deviceId
+                    pendingFileUrl = peer.url
+                    pendingFileFingerprint = peer.fingerprint
+                    sendFolderLauncher.launch(null)
+                }
+            }
         }
 
         @JavascriptInterface
@@ -1116,15 +1416,16 @@ class MainActivity : AppCompatActivity() {
                     else emitEvent("toast", "设备已离线或发生变化，请重新选择")
                 }.onFailure { error ->
                     if (error is AuthException) {
-                        AlertDialog.Builder(this)
-                            .setTitle("对方尚未信任本机")
-                            .setMessage(
-                                "请在对方设备的附近设备中选择本机「${engine.deviceName}」，核对以下本机指纹并信任，再重试。\n\n" +
-                                    engine.fingerprint.chunked(4).joinToString(" ")
-                            )
-                            .setPositiveButton("重试") { _, _ -> withMutualTrust(peer, onReady) }
-                            .setNegativeButton("取消", null)
-                            .show()
+                        pendingRemoteTrustRetry = { withMutualTrust(peer, onReady) }
+                        emitEvent(
+                            "remoteUntrusted",
+                            "",
+                            mapOf(
+                                "deviceName" to engine.deviceName,
+                                "peerName" to peer.deviceName,
+                                "fingerprint" to engine.fingerprint,
+                            ),
+                        )
                     } else {
                         emitEvent("toast", "验证失败：${friendly(error)}")
                     }
@@ -1214,42 +1515,32 @@ class MainActivity : AppCompatActivity() {
         window.decorView.post { showShareTargets(uris, text) }
     }
 
-    private fun showShareTargets(uris: List<Uri>, text: String?) {
-        if (isFinishing || isDestroyed) return
-        val peers = engine.uiState().peers
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("发送到附近设备")
-            .setNeutralButton("刷新") { _, _ ->
-                engine.rescanNow()
-                showShareTargets(uris, text)
-            }
-            .setNegativeButton("取消", null)
-        if (peers.isEmpty()) {
-            val waiting = dialog.setMessage("正在寻找设备…请在同一 Wi-Fi 下打开另一台设备的 LanDrop。").show()
-            val checkPeers = object : Runnable {
-                override fun run() {
-                    if (isFinishing || isDestroyed || !waiting.isShowing) return
-                    if (engine.uiState().peers.isEmpty()) handler.postDelayed(this, 500)
-                    else {
-                        waiting.dismiss()
-                        showShareTargets(uris, text)
-                    }
+    private fun applyWallpaperAsync(uriStr: String) {
+        mediaPool.execute {
+            val dataUrl = mediaBrowser.getFullImageDataUrl(uriStr, maxPx = 1080)
+            runOnUiThread {
+                if (dataUrl.isNullOrBlank()) {
+                    emitEvent("toast", "无法读取所选图片")
+                } else {
+                    emitEvent("wallpaperApplied", "", mapOf("dataUrl" to dataUrl))
                 }
             }
-            waiting.setOnDismissListener { handler.removeCallbacks(checkPeers) }
-            handler.postDelayed(checkPeers, 500)
-            return
         }
-        val labels = peers.map {
-            val status = if (engine.isTrusted(it)) "本机已信任" else "需核对指纹"
-            val addr = when (it.source) {
-                "tunnel" -> "HTTPS 隧道"
-                "wan" -> if (it.wanTransport == "p2p") "P2P 直连" else "密文中继"
-                else -> "${it.ip}:${it.port}"
-            }
-            "${osIconFor(it.os)}  ${it.deviceName}\n$addr · $status"
-        }.toTypedArray()
-        dialog.setItems(labels) { _, which -> sendSharedIntent(peers[which], uris, text) }.show()
+    }
+
+    private fun showShareTargets(uris: List<Uri>, text: String?) {
+        if (isFinishing || isDestroyed) return
+        pendingShareUris = uris
+        pendingShareText = text
+        val summary = buildString {
+            if (uris.isNotEmpty()) append("${uris.size} 个文件")
+            if (uris.isNotEmpty() && !text.isNullOrBlank()) append(" + ")
+            if (!text.isNullOrBlank()) append("1 段文字")
+        }
+        pendingShareSummary = summary
+        if (pageLoaded) {
+            emitEvent("openShareSheet", "", mapOf("summary" to summary))
+        }
     }
 
     private fun sendSharedIntent(peer: Peer, uris: List<Uri>, text: String?) {
