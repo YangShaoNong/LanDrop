@@ -36,7 +36,8 @@
 - `3.0.3-alpha12` / `3.0.3-beta12`：Android 端接入「所有文件访问」权限（API 30+ `MANAGE_EXTERNAL_STORAGE` / API 29 `READ+WRITE_EXTERNAL_STORAGE`），内置完整液态玻璃文件与文件夹管理器（覆盖发文件/发整文件夹、导入共享箱、选择接收与共享箱目录、新建文件夹及选壁纸，`Download/` 直接扫描全部下载文件），同时处处保留一键回退系统原生 SAF 文件/目录选择器；全面升级二级菜单与弹窗动效系统（顺滑进退场曲线、顶部手势条下拉关闭、弹窗弹性缩放、灯箱放大、选项错峰入场、选择器玻璃滑块与目录进出方向过渡、按钮微缩按压反馈，完整支持 `prefers-reduced-motion`）。
 - `3.0.3-alpha13` / `3.0.3-beta13`：修复 Android 二级菜单与弹窗弹出时先透明再突现毛玻璃的 Backdrop Root 闪烁（全程保持 `opacity: 1`、仅动画背景透明度与纯位移/缩放，移除移动端遮罩模糊）；大幅放宽底部抽屉下滑关闭手势范围（整个上部区域与列表顶部均可跟手下拉、水平滚动避让与防误触点击拦截）；将默认文件管理器选择（应用内 / 系统原生 SAF）移至「个性与诊断」设置页免去每次弹窗；文件管理器新增时间升/降序与中文首字母 A–Z / Z–A 排序持久化；内置选择器顶部新增「最近推荐 / 搜索联想」横向条（基于 LanDrop 最近使用 LRU 与可配置常用扫描目录，默认 `Download`、`Documents`，上限 6 个，避免全盘扫描）。
 - `3.0.3-alpha14` / `3.0.3-beta14`：将 Android 文件管理器排序菜单从全屏 ActionSheet 改为紧贴排序按钮的轻量内联下拉选择框（避免层级遮挡与过度弹窗），同时抬高 `#mActionSheet` 至 `z-index: 55` 防护层级；修复 CPU 渲染模式将 `.m-sheet`/`.modal-card`/`.phone-header` 等表面误设为透明的样式 bug。
-- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha15` / `3.0.3-beta15`** 起算。
+- `3.0.3-alpha15` / `3.0.3-beta15`：消除 Android 文件管理器切换排序/标签/搜索时的闪烁——将 `#mPickerBody` 拆分为常驻 `#mPickerRecSlot`（推荐条不再随排序销毁重建）与 `#mPickerMainSlot`、新增 `loadPickerMedia({ silent: true })` 静默刷新避免白屏塌陷、移除已缓存缩略图重复淡入动画（仅新加载异步缩略图使用 `.thumb-fade`），并为切换排序新增列表轻滑错峰重排动画（`.picker-anim-sort`）与按钮弹性反馈（`.picker-sort-btn.bump`）。
+- 后续新版本修 bug / 测试迭代从 **`3.0.3-alpha16` / `3.0.3-beta16`** 起算。
 
 ## 2. 打包产物存放规范
 

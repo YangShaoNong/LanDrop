@@ -500,8 +500,11 @@
       .picker-sort-menu, .picker-sort-menu.show, .picker-sort-opt,
       .btn, .icon-btn, .pin-btn, .m-action-opt, .device-card, .self-card { transition: none !important; }
       .m-sheet-backdrop.show .m-action-opt, #mPeerSheet.show .peer-row-wrap, #mShareSheet.show .device-card,
-      .picker-anim-fwd, .picker-anim-back, .picker-tile.selected .picker-check,
-      .picker-thumb, .picker-row-thumb { animation: none !important; }
+      .picker-anim-fwd, .picker-anim-back, .picker-anim-sort,
+      .picker-anim-sort .picker-tile, .picker-anim-sort .picker-row-wrap,
+      .picker-anim-sort > .picker-list > .picker-row, .picker-sort-btn.bump,
+      .picker-tile.selected .picker-check,
+      .picker-thumb, .picker-row-thumb, .thumb-fade { animation: none !important; }
     }
   </style>
 </head>
@@ -812,7 +815,10 @@
           <div class="picker-sort-menu" id="mPickerSortMenu" role="menu"></div>
         </div>
       </div>
-      <div class="picker-body" id="mPickerBody"></div>
+      <div class="picker-body" id="mPickerBody">
+        <div id="mPickerRecSlot" style="display:none"></div>
+        <div id="mPickerMainSlot"></div>
+      </div>
       <div class="picker-footer" id="mPickerFooter">
         <span style="font-size:12px;color:var(--text-secondary)" id="mPickerCount">未选择文件</span>
         <div style="display:flex;gap:8px">
@@ -1166,7 +1172,7 @@
           ? state.diagnostics.logs : [];
         const lines = [
           `LanDrop Android 脱敏诊断报告 (${new Date().toISOString()})`,
-          `应用版本: ${(state && state.version) || "3.0.3-beta14"}`,
+          `应用版本: ${(state && state.version) || "3.0.3-beta15"}`,
           `整体状态: ${overall.toUpperCase()}`,
           `渲染模式: ${renderMode.toUpperCase()} / 主题: ${themeMode}`,
           "--- 检查项 ---",
@@ -2054,10 +2060,23 @@
           opt.addEventListener("click", (e) => {
             e.stopPropagation();
             const val = opt.dataset.sortVal;
+            if (val === cur) {
+              closeSortMenu();
+              return;
+            }
             setPickerSort(val);
             pickerState.sort = val;
+            pickerState.animDir = "sort";
+            const sortBtn = $("mPickerSortBtn");
+            if (sortBtn) {
+              sortBtn.classList.remove("bump");
+              void sortBtn.offsetWidth;
+              sortBtn.classList.add("bump");
+            }
             closeSortMenu();
-            loadPickerMedia();
+            const body = $("mPickerBody");
+            if (body) body.scrollTop = 0;
+            loadPickerMedia({ silent: true });
           });
         });
       }
@@ -2267,6 +2286,13 @@
           mode === "dir-scan" ? "加入扫描目录" :
           mode === "shared" ? "加入共享箱" : "发送";
         closeSortMenu();
+        const mainSlotInit = $("mPickerMainSlot");
+        if (mainSlotInit) mainSlotInit.innerHTML = "";
+        const recSlotInit = $("mPickerRecSlot");
+        if (recSlotInit && mode !== "send" && mode !== "shared") {
+          recSlotInit.innerHTML = "";
+          recSlotInit.style.display = "none";
+        }
         renderPickerTabs(false);
         renderFilePicker();
         $("mFilePickerSheet").classList.add("show");
@@ -2341,7 +2367,7 @@
             closeSortMenu();
             bar.querySelectorAll(".picker-tab").forEach(b => b.classList.toggle("active", b.dataset.ptab === nextTab));
             movePickerTabLens(true);
-            loadPickerMedia();
+            loadPickerMedia({ silent: true });
           });
         });
         requestAnimationFrame(() => movePickerTabLens(animateLens));
@@ -2350,7 +2376,7 @@
       function navigateStorageDir(nextRel, animDir) {
         pickerState.animDir = animDir || (nextRel.length >= pickerState.storageDir.length ? "fwd" : "back");
         pickerState.storageDir = nextRel || "";
-        loadPickerMedia();
+        loadPickerMedia({ silent: true });
       }
 
       function loadPickerRecommended() {
@@ -2361,15 +2387,21 @@
         bridge.listRecommendedFiles(pickerState.query || "", reqId);
       }
 
-      function loadPickerMedia() {
+      function loadPickerMedia(opts = {}) {
         if (!bridge) return;
+        const { silent = false } = opts || {};
         const canNewFolder = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared";
-        pickerState.loading = true;
         pickerState.hasAllFilesAccess = hasAllFilesNow();
         pickerState.sort = getPickerSort();
         $("mPickerNewFolderBtn").style.display = (canNewFolder && pickerState.hasAllFilesAccess) ? "inline-flex" : "none";
+        const mainSlot = $("mPickerMainSlot");
+        const hasRendered = Boolean(mainSlot && mainSlot.children.length > 0);
+        const needImmediateRender = !silent || !hasRendered || (pickerState.tab === "storage" && !pickerState.hasAllFilesAccess);
+        if (needImmediateRender) {
+          pickerState.loading = true;
+          renderFilePicker();
+        }
         const reqId = ++pickerState.reqSeq;
-        renderFilePicker();
         if (pickerState.tab === "storage") {
           if (typeof bridge.listStorageDir === "function") {
             bridge.listStorageDir(pickerState.storageDir || "", pickerState.query || "", pickerState.mode, pickerState.sort, reqId);
@@ -2426,13 +2458,14 @@
         bc.scrollLeft = bc.scrollWidth;
       }
 
-      function applyPickerBodyAnim(body) {
-        if (!pickerState.animDir) return;
-        const cls = pickerState.animDir === "back" ? "picker-anim-back" : "picker-anim-fwd";
+      function applyPickerBodyAnim(slot) {
+        if (!slot || !pickerState.animDir) return;
+        const dir = pickerState.animDir;
         pickerState.animDir = "";
-        body.classList.remove("picker-anim-fwd", "picker-anim-back");
-        void body.offsetWidth;
-        body.classList.add(cls);
+        const cls = dir === "back" ? "picker-anim-back" : (dir === "sort" ? "picker-anim-sort" : "picker-anim-fwd");
+        slot.classList.remove("picker-anim-fwd", "picker-anim-back", "picker-anim-sort");
+        void slot.offsetWidth;
+        slot.classList.add(cls);
       }
 
       function syncPickerSelectionUI(uri) {
@@ -2525,13 +2558,10 @@
       function renderFilePicker() {
         updatePickerFooter();
         renderStorageHeaderBars();
-        const body = $("mPickerBody");
-        const recSlotHtml = (pickerState.mode === "send" || pickerState.mode === "shared")
-          ? `<div id="mPickerRecSlot" style="display:none"></div>`
-          : "";
+        const mainSlot = $("mPickerMainSlot");
+        if (!mainSlot) return;
         if (pickerState.tab === "storage" && !pickerState.hasAllFilesAccess) {
-          body.innerHTML = `
-            ${recSlotHtml}
+          mainSlot.innerHTML = `
             <div class="picker-perm-card">
               <div style="font-weight:700;font-size:14px">开启「所有文件访问」权限</div>
               <div style="font-size:12px;color:var(--text-secondary);line-height:1.55">授权后即可直接在 LanDrop 统一液态玻璃界面内浏览内部存储、多选任意文件或整个文件夹、新建目录，以及设置自定义接收/共享箱路径。</div>
@@ -2541,7 +2571,6 @@
               </div>
             </div>
           `;
-          renderPickerRecSlot();
           $("mPickerAllFilesBtn")?.addEventListener("click", () => {
             if (bridge && typeof bridge.requestAllFilesAccess === "function") bridge.requestAllFilesAccess();
           });
@@ -2553,14 +2582,12 @@
           return;
         }
         if (pickerState.loading) {
-          body.innerHTML = `${recSlotHtml}<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">正在读取本地文件…</div>`;
-          renderPickerRecSlot();
+          mainSlot.innerHTML = `<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">正在读取本地文件…</div>`;
           return;
         }
         const needPerm = (pickerState.tab === "media" || pickerState.tab === "images") && !pickerState.hasPermission;
         if (needPerm) {
-          body.innerHTML = `
-            ${recSlotHtml}
+          mainSlot.innerHTML = `
             <div class="picker-perm-card">
               <div style="font-weight:700;font-size:13.5px">需要访问相册与视频权限</div>
               <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">授权后即可在应用内用统一液态玻璃界面浏览并多选图片/视频，也支持开启「所有文件访问」或改用系统文件管理器。</div>
@@ -2570,7 +2597,6 @@
               </div>
             </div>
           `;
-          renderPickerRecSlot();
           $("mPickerGrantBtn")?.addEventListener("click", () => {
             if (bridge && typeof bridge.requestMediaPermission === "function") bridge.requestMediaPermission();
           });
@@ -2590,15 +2616,14 @@
         const items = pickerState.items || [];
         if (items.length === 0) {
           const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared" || pickerState.mode === "dir-scan";
-          body.innerHTML = `${recSlotHtml}${partialBar}${dlTipBar}<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">${isDirMode ? "此目录下暂无子文件夹，可直接选择当前目录。" : "当前分类暂无匹配文件，可切换标签或在设置中切换默认文件管理器。"}</div>`;
-          renderPickerRecSlot();
+          mainSlot.innerHTML = `${partialBar}${dlTipBar}<div style="padding:28px 10px;text-align:center;font-size:12.5px;color:var(--text-secondary)">${isDirMode ? "此目录下暂无子文件夹，可直接选择当前目录。" : "当前分类暂无匹配文件，可切换标签或在设置中切换默认文件管理器。"}</div>`;
           $("mPickerMorePerm")?.addEventListener("click", () => bridge && bridge.requestMediaPermission());
           $("mPickerUnlockFs")?.addEventListener("click", () => bridge && bridge.requestAllFilesAccess && bridge.requestAllFilesAccess());
-          applyPickerBodyAnim(body);
+          applyPickerBodyAnim(mainSlot);
           return;
         }
         if (pickerState.tab === "media" || pickerState.tab === "images") {
-          body.innerHTML = `${recSlotHtml}${partialBar}<div class="picker-grid">${items.map(it => {
+          mainSlot.innerHTML = `${partialBar}<div class="picker-grid">${items.map((it, idx) => {
             const sel = pickerState.selected.has(it.uri);
             const cached = chatThumbCache.get(it.uri) || "";
             const mediaHtml = cached
@@ -2606,7 +2631,7 @@
               : `<div style="color:var(--text-secondary)">${fileIconSvg(it.kind || "image", 24)}</div>`;
             const tag = it.kind === "video" ? `<span class="picker-tile-tag">视频</span>` : "";
             const check = pickerState.mode === "wallpaper" ? "" : `<span class="picker-check">${sel ? "✓" : ""}</span>`;
-            return `<button class="picker-tile ${sel ? "selected" : ""}" data-pick-uri="${esc(it.uri)}" type="button">${mediaHtml}${tag}${check}</button>`;
+            return `<button class="picker-tile ${sel ? "selected" : ""}" style="--item-i:${idx}" data-pick-uri="${esc(it.uri)}" type="button">${mediaHtml}${tag}${check}</button>`;
           }).join("")}</div>`;
           for (const it of items) {
             if (!chatThumbCache.has(it.uri) && !chatThumbRequested.has(it.uri) && bridge && typeof bridge.requestMediaThumb === "function") {
@@ -2617,14 +2642,14 @@
         } else {
           const isDirMode = pickerState.mode === "dir-receive" || pickerState.mode === "dir-shared" || pickerState.mode === "dir-scan";
           const canPickDir = pickerState.mode === "send";
-          body.innerHTML = `${recSlotHtml}${partialBar}${dlTipBar}<div class="picker-list">${items.map(it => {
+          mainSlot.innerHTML = `${partialBar}${dlTipBar}<div class="picker-list">${items.map((it, idx) => {
             if (it.isDir) {
               const sel = pickerState.selected.has(it.uri);
               const pickDirBtn = canPickDir
                 ? `<button class="btn ${sel ? "btn-primary" : "btn-secondary"} btn-sm" data-pick-dir-uri="${esc(it.uri)}" type="button" style="padding:6px 9px;font-size:11.5px;flex-shrink:0">${sel ? "已选" : "选目录"}</button>`
                 : "";
               return `
-                <div class="picker-row-wrap">
+                <div class="picker-row-wrap" style="--item-i:${idx}">
                   <button class="picker-row ${sel ? "selected" : ""}" data-open-dir="${esc(it.relPath)}" type="button">
                     <span style="color:var(--accent);display:inline-flex;flex-shrink:0">${ICONS.folder(20)}</span>
                     <div style="min-width:0;flex:1">
@@ -2648,7 +2673,7 @@
               bridge.requestMediaThumb(it.uri, 128);
             }
             return `
-              <button class="picker-row ${sel ? "selected" : ""}" data-pick-uri="${esc(it.uri)}" type="button">
+              <button class="picker-row ${sel ? "selected" : ""}" style="--item-i:${idx}" data-pick-uri="${esc(it.uri)}" type="button">
                 ${iconHtml}
                 <div style="min-width:0;flex:1">
                   <div style="font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.name)}</div>
@@ -2659,15 +2684,14 @@
             `;
           }).join("")}</div>`;
         }
-        renderPickerRecSlot();
-        applyPickerBodyAnim(body);
+        applyPickerBodyAnim(mainSlot);
         $("mPickerMorePerm")?.addEventListener("click", () => bridge && bridge.requestMediaPermission());
         $("mPickerUnlockFs")?.addEventListener("click", () => bridge && bridge.requestAllFilesAccess && bridge.requestAllFilesAccess());
-        body.querySelectorAll("[data-open-dir]").forEach(btn => {
+        mainSlot.querySelectorAll("[data-open-dir]").forEach(btn => {
           btn.addEventListener("click", () => navigateStorageDir(btn.dataset.openDir, "fwd"));
         });
         const byUri = new Map(items.map(x => [x.uri, x]));
-        body.querySelectorAll("[data-pick-dir-uri]").forEach(btn => {
+        mainSlot.querySelectorAll("[data-pick-dir-uri]").forEach(btn => {
           btn.addEventListener("click", (e) => {
             e.stopPropagation();
             const uri = btn.dataset.pickDirUri;
@@ -2683,7 +2707,7 @@
             updatePickerFooter();
           });
         });
-        body.querySelectorAll("[data-pick-uri]").forEach(btn => {
+        mainSlot.querySelectorAll("[data-pick-uri]").forEach(btn => {
           btn.addEventListener("click", () => {
             const uri = btn.dataset.pickUri;
             const item = byUri.get(uri);
@@ -3497,7 +3521,7 @@
             if (tile && tile.classList.contains("picker-tile") && !tile.querySelector("img.picker-thumb")) {
               const oldPh = tile.querySelector("div");
               const img = document.createElement("img");
-              img.className = "picker-thumb";
+              img.className = "picker-thumb thumb-fade";
               img.src = data.dataUrl;
               img.alt = "";
               if (oldPh) tile.replaceChild(img, oldPh);
@@ -3506,7 +3530,7 @@
             const rowIco = $("mPickerBody").querySelector(`[data-row-thumb-uri="${safeUri}"]`);
             if (rowIco) {
               const img = document.createElement("img");
-              img.className = "picker-row-thumb";
+              img.className = "picker-row-thumb thumb-fade";
               img.src = data.dataUrl;
               img.alt = "";
               rowIco.replaceWith(img);
@@ -3514,7 +3538,7 @@
             const recIco = $("mPickerBody").querySelector(`[data-rec-thumb-uri="${safeUri}"]`);
             if (recIco) {
               const img = document.createElement("img");
-              img.className = "picker-rec-thumb";
+              img.className = "picker-rec-thumb thumb-fade";
               img.src = data.dataUrl;
               img.alt = "";
               recIco.replaceWith(img);
@@ -3781,7 +3805,7 @@
         pickerState.query = e.target.value || "";
         clearTimeout(pickerState._searchT);
         pickerState._searchT = setTimeout(() => {
-          loadPickerMedia();
+          loadPickerMedia({ silent: true });
           if (pickerState.mode === "send" || pickerState.mode === "shared") loadPickerRecommended();
         }, 180);
       });

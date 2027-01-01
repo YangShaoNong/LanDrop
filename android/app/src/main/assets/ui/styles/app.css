@@ -948,7 +948,7 @@ button { cursor: pointer; border: none; background: transparent; }
 }
 .picker-body {
   flex: 1;
-  min-height: 180px;
+  min-height: 220px;
   max-height: 48vh;
   overflow-y: auto;
   overflow-x: hidden;
@@ -980,7 +980,6 @@ button { cursor: pointer; border: none; background: transparent; }
   height: 100%;
   object-fit: cover;
   display: block;
-  animation: thumbFadeIn 220ms ease both;
 }
 .picker-row-thumb {
   width: 34px;
@@ -989,7 +988,9 @@ button { cursor: pointer; border: none; background: transparent; }
   object-fit: cover;
   flex-shrink: 0;
   background: var(--bg-surface-2);
-  animation: thumbFadeIn 220ms ease both;
+}
+.thumb-fade {
+  animation: thumbFadeIn 200ms ease both;
 }
 @keyframes thumbFadeIn {
   from { opacity: 0; transform: scale(1.03); }
@@ -1076,6 +1077,31 @@ button { cursor: pointer; border: none; background: transparent; }
 @keyframes pickerSlideBack {
   from { opacity: 0.45; transform: translate3d(-20px, 0, 0); }
   to   { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+.picker-anim-sort {
+  animation: pickerSortGlide 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes pickerSortGlide {
+  from { opacity: 0.62; transform: translate3d(0, 8px, 0); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+.picker-anim-sort .picker-tile,
+.picker-anim-sort .picker-row-wrap,
+.picker-anim-sort > .picker-list > .picker-row {
+  animation: pickerItemCascade 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: calc(min(var(--item-i, 0), 10) * 14ms);
+}
+@keyframes pickerItemCascade {
+  from { transform: translate3d(0, 10px, 0) scale(0.985); }
+  to   { transform: translate3d(0, 0, 0) scale(1); }
+}
+.picker-sort-btn.bump {
+  animation: pickerSortBump 240ms cubic-bezier(0.34, 1.48, 0.64, 1);
+}
+@keyframes pickerSortBump {
+  0%   { transform: scale(1); }
+  40%  { transform: scale(0.92); }
+  100% { transform: scale(1); }
 }
 .picker-perm-card {
   padding: 16px 14px;
@@ -1296,7 +1322,6 @@ button { cursor: pointer; border: none; background: transparent; }
   height: 100%;
   object-fit: cover;
   display: block;
-  animation: thumbFadeIn 200ms ease both;
 }
 .picker-rec-card .picker-check {
   top: 4px;
